@@ -1,0 +1,171 @@
+package pdp_test
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/fastabc/fastiam/domain/authz"
+	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/pdp"
+	"github.com/fastabc/fastiam/pdp/decision"
+	"github.com/fastabc/fastiam/policy"
+	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastiam/store/memory"
+)
+
+type staticStoreAuthn struct {
+	tokens map[string]domainid.Principal
+}
+
+func (a staticStoreAuthn) AuthenticateAnyToken(_ context.Context, raw string) (domainid.Principal, error) {
+	p, ok := a.tokens[raw]
+	if !ok {
+		return domainid.Principal{}, decision.ErrUnauthorized
+	}
+	return p, nil
+}
+
+func (a staticStoreAuthn) AuthenticateAnyTokenOnStore(ctx context.Context, _ store.Store, raw string) (domainid.Principal, error) {
+	return a.AuthenticateAnyToken(ctx, raw)
+}
+
+func makeSPIFFEState(t *testing.T, spiffe string, notAfter time.Time) *tls.ConnectionState {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(spiffe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "workload"},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     notAfter,
+		URIs:         []*url.URL{u},
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		PeerCertificates:  []*x509.Certificate{cert},
+		VerifiedChains:    [][]*x509.Certificate{{cert}},
+	}
+}
+
+func TestPDPRealmIsolationRevisionLagAndForwardRoute(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	now := time.Now().UTC()
+	const uri = "spiffe://example.test/ns/gw/sa/edge"
+
+	_ = st.CreateRealm(ctx, domainid.Realm{ID: "r1", Name: "R1", Enabled: true, RootScopeID: authz.RootScopeID, Boundary: []string{"app:*"}, CreatedAt: now, UpdatedAt: now})
+	_ = st.CreateRealm(ctx, domainid.Realm{ID: "r2", Name: "R2", Enabled: true, RootScopeID: authz.RootScopeID, Boundary: []string{"app:*"}, CreatedAt: now, UpdatedAt: now})
+	_ = st.CreateAccount(ctx, domainid.Account{ID: "u1", RealmID: "r1", Kind: domainid.AccountKindHuman, Email: "u1@example.test", AdminState: domainid.AccountAdminEnabled, CreatedAt: now, UpdatedAt: now})
+	_ = st.CreateAccount(ctx, domainid.Account{ID: "u2", RealmID: "r2", Kind: domainid.AccountKindHuman, Email: "u2@example.test", AdminState: domainid.AccountAdminEnabled, CreatedAt: now, UpdatedAt: now})
+	_ = st.CreateClient(ctx, domainid.Client{ID: "gw", RealmID: "r1", Name: "GW", Kind: domainid.ClientKindService, Enabled: true, WorkloadSPIFFEURI: uri, AllowedPermissions: []string{"app:doc.read"}, Revision: 1, CreatedAt: now, UpdatedAt: now})
+	_, _ = st.WithPolicyTx(ctx, func(tx store.Store) error {
+		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_r", RealmID: "r1", ScopeID: authz.RootScopeID, Name: "Reader", Rules: map[string]string{"app:doc.read": authz.EffectAllow}})
+		return tx.CreateBinding(ctx, authz.PolicyBinding{ID: "b1", ScopeID: authz.RootScopeID, RealmID: "r1", SubjectType: authz.SubjectTypeAccount, SubjectID: "u1", RoleID: "role_r", Inheritable: true})
+	})
+
+	eng := policy.NewEngine(st, nil)
+	svc, err := pdp.NewStoreService(st, eng, staticStoreAuthn{tokens: map[string]domainid.Principal{
+		"tok_r1": {RealmID: "r1", AccountID: "u1"},
+		"tok_r2": {RealmID: "r2", AccountID: "u2"},
+	}}, pdp.WithLegacyDecisionHeader(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// R1: cross-realm token MUST be rejected with ErrUnauthorized.
+	if _, err := svc.Check(ctx, uri, "tok_r2", decision.CheckInput{ScopeID: authz.RootScopeID, Permission: "app:doc.read"}); !errors.Is(err, decision.ErrUnauthorized) {
+		t.Fatalf("R1 cross-realm err = %v, want ErrUnauthorized", err)
+	}
+	// R5: lagging revision MUST fail closed with ErrUnavailable.
+	if _, err := svc.Check(ctx, uri, "tok_r1", decision.CheckInput{ScopeID: authz.RootScopeID, Permission: "app:doc.read", AtLeastRevision: 9999}); !errors.Is(err, decision.ErrUnavailable) {
+		t.Fatalf("R5 revision lag err = %v, want ErrUnavailable", err)
+	}
+	// R2: disabling account MUST deny immediately even with unchanged PolicyVersion.
+	out, err := svc.Check(ctx, uri, "tok_r1", decision.CheckInput{ScopeID: authz.RootScopeID, Permission: "app:doc.read"})
+	if err != nil || out.Decision != decision.Allow {
+		t.Fatalf("expected allow before disable: %+v err=%v", out, err)
+	}
+	acc, _ := st.GetAccount(ctx, "r1", "u1")
+	acc.AdminState = domainid.AccountAdminDisabled
+	_ = st.UpdateAccount(ctx, acc)
+	outAfter, err := svc.Check(ctx, uri, "tok_r1", decision.CheckInput{ScopeID: authz.RootScopeID, Permission: "app:doc.read"})
+	if err != nil || outAfter.Decision != decision.Deny {
+		t.Fatalf("R2 disabled account must deny immediately: %+v err=%v", outAfter, err)
+	}
+	acc.AdminState = domainid.AccountAdminEnabled
+	_ = st.UpdateAccount(ctx, acc)
+
+	// R5: HTTP /api/v1/pdp/forward literal match + forged headers rejected.
+	h, err := svc.Handler(decision.ForwardRoute{
+		URI: uri, Method: http.MethodGet, Path: "/docs/report",
+		Target: decision.CheckInput{ScopeID: authz.RootScopeID, Permission: "app:doc.read"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validTLS := makeSPIFFEState(t, uri, time.Now().Add(time.Hour))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/pdp/forward", nil)
+	req.TLS = validTLS
+	req.Header.Set("Authorization", "Bearer tok_r1")
+	req.Header.Set("X-Forwarded-Method", "GET")
+	req.Header.Set("X-Forwarded-Uri", "/docs/report")
+	req.Header.Set("X-Forwarded-User", "spoofed-admin")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || rec.Header().Get(pdp.DecisionIDHeader) == "" || rec.Header().Get(pdp.LegacyDecisionIDHeader) == "" {
+		t.Fatalf("forward allow failed: code=%d headers=%v", rec.Code, rec.Header())
+	}
+
+	// Non-literal path MUST be forbidden.
+	reqWild := httptest.NewRequest(http.MethodGet, "/api/v1/pdp/forward", nil)
+	reqWild.TLS = validTLS
+	reqWild.Header.Set("Authorization", "Bearer tok_r1")
+	reqWild.Header.Set("X-Forwarded-Method", "GET")
+	reqWild.Header.Set("X-Forwarded-Uri", "/docs/report/sub")
+	recWild := httptest.NewRecorder()
+	h.ServeHTTP(recWild, reqWild)
+	if recWild.Code != http.StatusForbidden {
+		t.Fatalf("non-literal forward path expected 403, got %d", recWild.Code)
+	}
+
+	// Expired client cert MUST be rejected (401).
+	reqExp := httptest.NewRequest(http.MethodGet, "/api/v1/pdp/forward", nil)
+	reqExp.TLS = makeSPIFFEState(t, uri, time.Now().Add(-time.Second))
+	reqExp.Header.Set("Authorization", "Bearer tok_r1")
+	reqExp.Header.Set("X-Forwarded-Method", "GET")
+	reqExp.Header.Set("X-Forwarded-Uri", "/docs/report")
+	recExp := httptest.NewRecorder()
+	h.ServeHTTP(recExp, reqExp)
+	if recExp.Code != http.StatusUnauthorized {
+		t.Fatalf("expired cert expected 401, got %d", recExp.Code)
+	}
+}

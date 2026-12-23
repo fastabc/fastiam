@@ -1,0 +1,235 @@
+package audit_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fastabc/fastiam/audit"
+	"github.com/fastabc/fastiam/store/memory"
+
+	domainaudit "github.com/fastabc/fastiam/domain/audit"
+	"github.com/fastabc/fastiam/domain/authz"
+	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/domain"
+	storage "github.com/fastabc/fastiam/store"
+)
+
+func TestAuditRecorder(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	now := t0
+	rec := audit.NewRecorder(st).WithNow(func() time.Time { return now })
+
+	metaCtx := domain.WithRequestMeta(ctx, domain.RequestMeta{
+		IP:        "203.0.113.10",
+		HTTPS:     true,
+		UserAgent: "Mozilla/5.0\x00\r\nBadAgent",
+		RequestID: "req_abc",
+	})
+
+	// Record operational event inheriting IP & RequestID from reqmeta.
+	if err := rec.Record(metaCtx, domainaudit.Input{
+		RealmID:      domainid.SystemRealmID,
+		ActorID:      "acc_admin",
+		ActorName:    "Admin",
+		ScopeID:      authz.RootScopeID,
+		ResourceType: "realm",
+		ResourceID:   "customers",
+		Action:       "realm.create",
+		Target:       "customers",
+		Before:       map[string]any{"enabled": false},
+		After:        map[string]any{"enabled": true},
+	}); err != nil {
+		t.Fatalf("Record failed: %v", err)
+	}
+
+	// RecordOnTx writes inside a storage transaction and rolls back on error.
+	now = t0.Add(time.Second)
+	if err := st.WithTx(ctx, func(tx storage.Store) error {
+		return rec.RecordOnTx(metaCtx, tx, domainaudit.Input{
+			RealmID: domainid.SystemRealmID,
+			ActorID: "acc_admin",
+			ScopeID: authz.RootScopeID,
+			Action:  "tx.commit",
+			Target:  "obj1",
+		})
+	}); err != nil {
+		t.Fatalf("RecordOnTx failed: %v", err)
+	}
+
+	// Advance clock by 40 days and record a recent event.
+	now = t0.Add(40 * 24 * time.Hour)
+	if err := rec.Record(ctx, domainaudit.Input{
+		RealmID: domainid.SystemRealmID,
+		ActorID: "acc_admin",
+		ScopeID: authz.RootScopeID,
+		Action:  "recent.op",
+		IP:      "10.0.0.5:443",
+		Result:  domainaudit.OutcomeDenied,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := rec.Page(ctx, domainaudit.Filter{RealmID: domainid.SystemRealmID})
+	if err != nil || page.Total != 3 {
+		t.Fatalf("expected 3 audit events, got total=%d err=%v", page.Total, err)
+	}
+	if page.Items[0].IP != "10.0.0.5" || page.Items[0].Result != domainaudit.OutcomeDenied {
+		t.Fatalf("unexpected newest audit event: %+v", page.Items[0])
+	}
+	if page.Items[2].RequestID != "req_abc" || page.Items[2].IP != "203.0.113.10" || !strings.Contains(page.Items[2].AfterJSON, `"enabled":true`) {
+		t.Fatalf("unexpected inherited audit event: %+v", page.Items[2])
+	}
+
+	// Login events via unified Recorder.
+	now = t0
+	if err := rec.AppendLoginEvent(metaCtx, domainaudit.LoginInput{
+		RealmID:    domainid.SystemRealmID,
+		AccountID:  "acc_admin",
+		SessionID:  "sess_1",
+		Identifier: "admin@fastdash.local",
+		Method:     "password",
+		Result:     domainaudit.LoginOutcomeSuccess,
+	}); err != nil {
+		t.Fatalf("AppendLoginEvent failed: %v", err)
+	}
+
+	now = t0.Add(40 * 24 * time.Hour)
+	if err := rec.AppendLoginEvent(metaCtx, domainaudit.LoginInput{
+		RealmID:       domainid.SystemRealmID,
+		Identifier:    "admin@fastdash.local",
+		Method:        "password",
+		Result:        domainaudit.LoginOutcomeFailure,
+		FailureReason: "invalid_password",
+	}); err != nil {
+		t.Fatalf("AppendLoginEvent failure entry failed: %v", err)
+	}
+
+	lp, err := rec.PageLoginEvents(ctx, storage.LoginEventFilter{RealmID: domainid.SystemRealmID})
+	if err != nil || lp.Total != 2 {
+		t.Fatalf("expected 2 login events, got total=%d err=%v", lp.Total, err)
+	}
+	if strings.ContainsAny(lp.Items[0].UserAgent, "\x00\r\n") {
+		t.Fatalf("control characters leaked into UserAgent: %q", lp.Items[0].UserAgent)
+	}
+
+	// Retention pruning drops events older than 30 days while keeping recent ones.
+	now = t0.Add(40 * 24 * time.Hour)
+	audPruned, loginPruned, err := rec.PruneRetention(ctx, 30*24*time.Hour, 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("PruneRetention failed: %v", err)
+	}
+	if audPruned != 2 || loginPruned != 1 {
+		t.Fatalf("PruneRetention = (%d, %d), want (2, 1)", audPruned, loginPruned)
+	}
+
+	// CleanUserAgent truncates safely on UTF-8 rune boundaries.
+	longUA := strings.Repeat("中", 100) // 300 bytes
+	cleaned := audit.CleanUserAgent(longUA)
+	if len(cleaned) > 256 || len(cleaned)%3 != 0 {
+		t.Fatalf("unsafe UTF-8 truncation: len=%d", len(cleaned))
+	}
+
+	// Cover direct Prune, PruneLoginEvents, PageLoginEvents, and nil safety.
+	if p, err := rec.PageLoginEvents(ctx, storage.LoginEventFilter{}); err != nil || p.Total != 1 {
+		t.Fatalf("PageLoginEvents: total=%d err=%v", p.Total, err)
+	}
+	if n, err := rec.Prune(ctx, t0.Add(100*24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("Prune: n=%d err=%v", n, err)
+	}
+	if n, err := rec.PruneLoginEvents(ctx, t0.Add(100*24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("PruneLoginEvents: n=%d err=%v", n, err)
+	}
+	var nilRec *audit.Recorder
+	if err := nilRec.Record(ctx, domainaudit.Input{}); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := nilRec.Page(ctx, domainaudit.Filter{}); err != nil || p.Total != 0 {
+		t.Fatal(err)
+	}
+	if err := nilRec.AppendLoginEvent(ctx, domainaudit.LoginInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := nilRec.PageLoginEvents(ctx, storage.LoginEventFilter{}); err != nil || p.Total != 0 {
+		t.Fatal(err)
+	}
+}
+
+type testSink struct {
+	events []domainaudit.Event
+}
+
+func (s *testSink) OnAuditEvent(_ context.Context, ev domainaudit.Event) {
+	s.events = append(s.events, ev)
+}
+
+func TestAuditSinkPostCommitBehavior(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	rec := audit.NewRecorder(st)
+	sink := &testSink{}
+	rec.AddSink(sink)
+
+	// Direct Record invokes sink upon persistence.
+	if err := rec.Record(ctx, domainaudit.Input{
+		RealmID: domainid.SystemRealmID,
+		ScopeID: authz.RootScopeID,
+		Action:  "direct.op",
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	if len(sink.events) != 1 || sink.events[0].Action != "direct.op" {
+		t.Fatalf("expected 1 sink event after Record, got %+v", sink.events)
+	}
+
+	// RecordOnTx does NOT invoke sink until caller invokes NotifySinks post-commit.
+	var ev domainaudit.Event
+	if err := st.WithTx(ctx, func(tx storage.Store) error {
+		var err error
+		ev, err = rec.RecordOnTxEvent(ctx, tx, domainaudit.Input{
+			RealmID: domainid.SystemRealmID,
+			ScopeID: authz.RootScopeID,
+			Action:  "tx.op",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("WithTx: %v", err)
+	}
+	if len(sink.events) != 1 {
+		t.Fatalf("sink should not fire before NotifySinks, got %d events", len(sink.events))
+	}
+	rec.NotifySinks(ctx, ev)
+	if len(sink.events) != 2 || sink.events[1].Action != "tx.op" {
+		t.Fatalf("expected tx.op after NotifySinks, got %+v", sink.events)
+	}
+}
+
+type panickingSink struct{}
+
+func (panickingSink) OnAuditEvent(context.Context, domainaudit.Event) {
+	panic("boom from broken audit sink")
+}
+
+func TestAuditSinkPanicIsolation(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	rec := audit.NewRecorder(st)
+	healthy := &testSink{}
+	rec.AddSink(panickingSink{})
+	rec.AddSink(healthy)
+
+	if err := rec.Record(ctx, domainaudit.Input{
+		RealmID: domainid.SystemRealmID,
+		ScopeID: authz.RootScopeID,
+		Action:  "sink.panic.test",
+	}); err != nil {
+		t.Fatalf("Record returned error: %v", err)
+	}
+	if len(healthy.events) != 1 || healthy.events[0].Action != "sink.panic.test" {
+		t.Fatalf("healthy sink missed event after panic: %+v", healthy.events)
+	}
+}

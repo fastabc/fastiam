@@ -1,0 +1,541 @@
+package iam
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/fastabc/fastiam/authkit/ldap"
+	"github.com/fastabc/fastiam/authkit/oauth2"
+	"github.com/fastabc/fastiam/domain"
+	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastkit/cryptox"
+	storage "github.com/fastabc/fastiam/store"
+)
+
+// OAuthIdPConfig holds the full (secret-bearing) configuration encrypted in IdentityProvider.ConfigCipher.
+type OAuthIdPConfig struct {
+	ClientID        string   `json:"client_id"`
+	ClientSecret    string   `json:"client_secret,omitempty"`
+	Tenant          string   `json:"tenant,omitempty"`
+	Issuer          string   `json:"issuer,omitempty"`
+	AuthURL         string   `json:"auth_url,omitempty"`
+	TokenURL        string   `json:"token_url,omitempty"`
+	UserInfoURL     string   `json:"user_info_url,omitempty"`
+	JWKSURL         string   `json:"jwks_url,omitempty"`
+	GitHubEmailsURL string   `json:"github_emails_url,omitempty"`
+	QQOpenIDURL     string   `json:"qq_openid_url,omitempty"`
+	RedirectURL     string   `json:"redirect_url,omitempty"`
+	Scopes          []string `json:"scopes,omitempty"`
+	PKCE            *bool    `json:"pkce,omitempty"`
+	AllowedDomains  []string `json:"allowed_domains,omitempty"`
+}
+
+// OAuthIdPInput is the admin input for creating or updating a Realm-scoped OAuth2/OIDC IdentityProvider.
+type OAuthIdPInput struct {
+	ID             string           `json:"id"`
+	Name           string           `json:"name,omitempty"`
+	Kind           domainid.IdPKind `json:"kind"` // github|google|microsoft|apple|wechat|qq|oidc
+	Enabled        bool             `json:"enabled"`
+	AutoRegister   bool             `json:"auto_register"`
+	DefaultRoleIDs []string         `json:"default_role_ids,omitempty"`
+	Config         OAuthIdPConfig   `json:"config"`
+}
+
+// LDAPIdPInput is the admin input for creating or updating a Realm-scoped LDAPv3 IdentityProvider.
+type LDAPIdPInput struct {
+	ID             string      `json:"id"`
+	Name           string      `json:"name,omitempty"`
+	Enabled        bool        `json:"enabled"`
+	AutoRegister   bool        `json:"auto_register"`
+	DefaultRoleIDs []string    `json:"default_role_ids,omitempty"`
+	Config         ldap.Config `json:"config"`
+}
+
+// IdPService manages per-realm OAuth2/OIDC and LDAPv3 Identity Providers with SecretBox AAD encryption.
+type IdPService struct {
+	store           storage.Store
+	realms          *RealmRegistry
+	secretBox       *cryptox.SecretBox
+	allowPrivateIPs bool
+}
+
+// NewIdPService creates an IdPService.
+func NewIdPService(store storage.Store, realms *RealmRegistry, box *cryptox.SecretBox, allowPrivateIPs bool) (*IdPService, error) {
+	if store == nil || realms == nil || box == nil {
+		return nil, errors.New("iam: store, realm registry, and secretbox are required")
+	}
+	return &IdPService{
+		store:           store,
+		realms:          realms,
+		secretBox:       box,
+		allowPrivateIPs: allowPrivateIPs,
+	}, nil
+}
+
+func idpConfigAAD(realmID, idpID string) string {
+	return "idp_config:" + realmID + ":" + idpID
+}
+
+// UpsertOAuthProviderOnTx validates, encrypts with AAD, and persists an OAuth2/OIDC IdP on an existing transaction.
+func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Store, realmID string, in OAuthIdPInput) (domainid.IdentityProvider, error) {
+	rm, err := tx.GetRealm(ctx, strings.TrimSpace(realmID))
+	if errors.Is(err, domain.ErrNotFound) {
+		return domainid.IdentityProvider{}, ErrRealmNotFound
+	}
+	if err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+	id := strings.ToLower(strings.TrimSpace(in.ID))
+	if !realmIDPattern.MatchString(id) {
+		return domainid.IdentityProvider{}, fmt.Errorf("%w: invalid idp id %q", ErrInvalidIdP, in.ID)
+	}
+	kind := domainid.IdPKind(strings.ToLower(strings.TrimSpace(string(in.Kind))))
+	if kind == "" {
+		kind = domainid.IdPKind(id)
+	}
+	if !isOAuthIdPKind(kind) {
+		return domainid.IdentityProvider{}, fmt.Errorf("%w: unsupported oauth idp kind %q", ErrInvalidIdP, kind)
+	}
+
+	cfg := in.Config
+	cfg.ClientID = strings.TrimSpace(cfg.ClientID)
+	cfg.ClientSecret = strings.TrimSpace(cfg.ClientSecret)
+	cfg.Tenant = strings.TrimSpace(cfg.Tenant)
+	cfg.Issuer = strings.TrimSpace(cfg.Issuer)
+	cfg.AuthURL = strings.TrimSpace(cfg.AuthURL)
+	cfg.TokenURL = strings.TrimSpace(cfg.TokenURL)
+	cfg.UserInfoURL = strings.TrimSpace(cfg.UserInfoURL)
+	cfg.JWKSURL = strings.TrimSpace(cfg.JWKSURL)
+	cfg.GitHubEmailsURL = strings.TrimSpace(cfg.GitHubEmailsURL)
+	cfg.QQOpenIDURL = strings.TrimSpace(cfg.QQOpenIDURL)
+	cfg.RedirectURL = strings.TrimSpace(cfg.RedirectURL)
+	cfg.Scopes = cleanStringSlice(cfg.Scopes)
+	cfg.AllowedDomains = cleanLowerSlice(cfg.AllowedDomains)
+
+	// Preserve existing secret on update ONLY when endpoints and client_id have not changed.
+	if cfg.ClientSecret == "" {
+		if existing, err := tx.GetIdentityProvider(ctx, rm.ID, id); err == nil && existing.ConfigCipher != "" && existing.Kind == kind {
+			if prev, err := s.DecryptOAuthConfig(existing); err == nil && prev.ClientSecret != "" {
+				if prev.ClientID != cfg.ClientID ||
+					prev.Tenant != cfg.Tenant ||
+					prev.AuthURL != cfg.AuthURL ||
+					prev.TokenURL != cfg.TokenURL ||
+					prev.UserInfoURL != cfg.UserInfoURL ||
+					prev.JWKSURL != cfg.JWKSURL {
+					return domainid.IdentityProvider{}, fmt.Errorf("%w: changing provider endpoints or client_id requires an explicit client_secret", ErrInvalidIdP)
+				}
+				cfg.ClientSecret = prev.ClientSecret
+			}
+		}
+	}
+
+	if cfg.RedirectURL != "" {
+		if err := oauth2.ValidateEndpointURLWithOptions(cfg.RedirectURL, s.allowPrivateIPs); err != nil {
+			return domainid.IdentityProvider{}, fmt.Errorf("%w: invalid redirect_url: %v", ErrInvalidIdP, err)
+		}
+	}
+
+	// Validate using authkit/oauth2 whenever enabled or when client_id is set.
+	var resolved *oauth2.Provider
+	if in.Enabled || cfg.ClientID != "" {
+		resolved, err = oauth2.NewProviderWithOptions(oauth2.ProviderConfig{
+			ID:              id,
+			Kind:            string(kind),
+			DisplayName:     strings.TrimSpace(in.Name),
+			ClientID:        cfg.ClientID,
+			ClientSecret:    cfg.ClientSecret,
+			Tenant:          cfg.Tenant,
+			Issuer:          cfg.Issuer,
+			AuthURL:         cfg.AuthURL,
+			TokenURL:        cfg.TokenURL,
+			UserInfoURL:     cfg.UserInfoURL,
+			JWKSURL:         cfg.JWKSURL,
+			GitHubEmailsURL: cfg.GitHubEmailsURL,
+			QQOpenIDURL:     cfg.QQOpenIDURL,
+			Scopes:          cfg.Scopes,
+			PKCE:            cfg.PKCE,
+		}, s.allowPrivateIPs)
+		if err != nil {
+			return domainid.IdentityProvider{}, fmt.Errorf("%w: %v", ErrInvalidIdP, err)
+		}
+	}
+
+	rawJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+	cipher, err := s.secretBox.Seal(rawJSON, []byte(idpConfigAAD(rm.ID, id)))
+	if err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+
+	name := strings.TrimSpace(in.Name)
+	if name == "" && resolved != nil {
+		name = resolved.DisplayName()
+	}
+	if name == "" {
+		name = id
+	}
+
+	pub := map[string]string{
+		"client_id":  cfg.ClientID,
+		"has_secret": strconv.FormatBool(cfg.ClientSecret != ""),
+	}
+	if cfg.Tenant != "" {
+		pub["tenant"] = cfg.Tenant
+	}
+	if cfg.Issuer != "" {
+		pub["issuer"] = cfg.Issuer
+	} else if resolved != nil {
+		pub["issuer"] = resolved.Issuer()
+	}
+	if cfg.AuthURL != "" {
+		pub["auth_url"] = cfg.AuthURL
+	}
+	if cfg.TokenURL != "" {
+		pub["token_url"] = cfg.TokenURL
+	}
+	if cfg.UserInfoURL != "" {
+		pub["user_info_url"] = cfg.UserInfoURL
+	}
+	if cfg.RedirectURL != "" {
+		pub["redirect_url"] = cfg.RedirectURL
+	}
+	if len(cfg.Scopes) > 0 {
+		pub["scopes"] = strings.Join(cfg.Scopes, " ")
+	}
+	if len(cfg.AllowedDomains) > 0 {
+		pub["allowed_domains"] = strings.Join(cfg.AllowedDomains, ",")
+	}
+
+	rec := domainid.IdentityProvider{
+		RealmID:        rm.ID,
+		ID:             id,
+		Name:           name,
+		Kind:           kind,
+		Enabled:        in.Enabled,
+		AutoRegister:   in.AutoRegister,
+		DefaultRoleIDs: cleanStringSlice(in.DefaultRoleIDs),
+		ConfigCipher:   cipher,
+		PublicConfig:   pub,
+	}
+
+	if err := tx.UpsertIdentityProvider(ctx, rec); err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+	return tx.GetIdentityProvider(ctx, rm.ID, id)
+}
+
+// UpsertOAuthProvider validates, encrypts with AAD (realm_id, idp_id, "idp_config"), and persists an OAuth2/OIDC IdP.
+func (s *IdPService) UpsertOAuthProvider(ctx context.Context, realmID string, in OAuthIdPInput) (domainid.IdentityProvider, error) {
+	var saved domainid.IdentityProvider
+	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+		var err error
+		saved, err = s.UpsertOAuthProviderOnTx(ctx, tx, realmID, in)
+		return err
+	})
+	if err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+	return saved, nil
+}
+
+// UpsertLDAPProviderOnTx validates, encrypts with AAD, and persists an LDAPv3 IdP on an existing transaction.
+func (s *IdPService) UpsertLDAPProviderOnTx(ctx context.Context, tx storage.Store, realmID string, in LDAPIdPInput) (domainid.IdentityProvider, error) {
+	rm, err := tx.GetRealm(ctx, strings.TrimSpace(realmID))
+	if errors.Is(err, domain.ErrNotFound) {
+		return domainid.IdentityProvider{}, ErrRealmNotFound
+	}
+	if err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+	id := strings.ToLower(strings.TrimSpace(in.ID))
+	if id == "" {
+		id = "ldap"
+	}
+	if !realmIDPattern.MatchString(id) {
+		return domainid.IdentityProvider{}, fmt.Errorf("%w: invalid idp id %q", ErrInvalidIdP, in.ID)
+	}
+
+	cfg := in.Config.Normalized()
+	cfg.Enabled = in.Enabled
+
+	// Preserve existing BindPassword on update ONLY if host/port/bind_dn/TLS mode did not change.
+	if cfg.BindPassword == "" && cfg.BindDN != "" {
+		if existing, err := tx.GetIdentityProvider(ctx, rm.ID, id); err == nil && existing.ConfigCipher != "" && existing.Kind == domainid.IdPKindLDAP {
+			if prev, err := s.DecryptLDAPConfig(existing); err == nil && prev.BindPassword != "" {
+				if prev.Host != cfg.Host || prev.Port != cfg.Port || prev.BindDN != cfg.BindDN || prev.UseTLS != cfg.UseTLS || prev.StartTLS != cfg.StartTLS {
+					return domainid.IdentityProvider{}, fmt.Errorf("%w: changing LDAP host, TLS mode, or bind_dn requires an explicit bind_password", ErrInvalidIdP)
+				}
+				cfg.BindPassword = prev.BindPassword
+			}
+		}
+	}
+
+	if in.Enabled || cfg.Host != "" {
+		if err := cfg.Validate(); err != nil {
+			return domainid.IdentityProvider{}, fmt.Errorf("%w: %v", ErrInvalidIdP, err)
+		}
+	}
+
+	rawJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+	cipher, err := s.secretBox.Seal(rawJSON, []byte(idpConfigAAD(rm.ID, id)))
+	if err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = "LDAP Directory"
+	}
+	pub := map[string]string{
+		"host":              cfg.Host,
+		"port":              strconv.Itoa(cfg.Port),
+		"use_tls":           strconv.FormatBool(cfg.UseTLS),
+		"start_tls":         strconv.FormatBool(cfg.StartTLS),
+		"base_dn":           cfg.BaseDN,
+		"bind_dn":           cfg.BindDN,
+		"has_bind_password": strconv.FormatBool(cfg.BindPassword != ""),
+		"user_filter":       cfg.UserFilter,
+		"email_attr":        cfg.EmailAttr,
+		"name_attr":         cfg.NameAttr,
+		"group_attr":        cfg.GroupAttr,
+	}
+	if cfg.GroupBaseDN != "" {
+		pub["group_base_dn"] = cfg.GroupBaseDN
+	}
+	if cfg.GroupFilter != "" {
+		pub["group_filter"] = cfg.GroupFilter
+	}
+
+	rec := domainid.IdentityProvider{
+		RealmID:        rm.ID,
+		ID:             id,
+		Name:           name,
+		Kind:           domainid.IdPKindLDAP,
+		Enabled:        in.Enabled,
+		AutoRegister:   in.AutoRegister,
+		DefaultRoleIDs: cleanStringSlice(in.DefaultRoleIDs),
+		ConfigCipher:   cipher,
+		PublicConfig:   pub,
+	}
+
+	if err := tx.UpsertIdentityProvider(ctx, rec); err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+	return tx.GetIdentityProvider(ctx, rm.ID, id)
+}
+
+// UpsertLDAPProvider validates, encrypts with AAD (realm_id, idp_id, "idp_config"), and persists an LDAPv3 IdP.
+func (s *IdPService) UpsertLDAPProvider(ctx context.Context, realmID string, in LDAPIdPInput) (domainid.IdentityProvider, error) {
+	var saved domainid.IdentityProvider
+	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+		var err error
+		saved, err = s.UpsertLDAPProviderOnTx(ctx, tx, realmID, in)
+		return err
+	})
+	if err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+	return saved, nil
+}
+
+// Get retrieves an IdentityProvider scoped to realmID.
+func (s *IdPService) Get(ctx context.Context, realmID, id string) (domainid.IdentityProvider, error) {
+	p, err := s.store.GetIdentityProvider(ctx, strings.TrimSpace(realmID), strings.ToLower(strings.TrimSpace(id)))
+	if errors.Is(err, domain.ErrNotFound) {
+		return domainid.IdentityProvider{}, ErrIdPNotFound
+	}
+	return p, err
+}
+
+// List returns all IdentityProviders configured for realmID.
+func (s *IdPService) List(ctx context.Context, realmID string) ([]domainid.IdentityProvider, error) {
+	if _, err := s.realms.Get(ctx, realmID); err != nil {
+		return nil, err
+	}
+	return s.store.ListIdentityProviders(ctx, strings.TrimSpace(realmID))
+}
+
+// ListEnabledOAuth returns enabled OAuth2/OIDC providers for realmID sorted in canonical preset order.
+func (s *IdPService) ListEnabledOAuth(ctx context.Context, realmID string) ([]domainid.IdentityProvider, error) {
+	all, err := s.List(ctx, realmID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domainid.IdentityProvider, 0, len(all))
+	for _, p := range all {
+		if p.Enabled && isOAuthIdPKind(p.Kind) {
+			out = append(out, p)
+		}
+	}
+	slices.SortFunc(out, func(a, b domainid.IdentityProvider) int {
+		oa, ob := oauth2.CanonicalOrder(string(a.Kind)), oauth2.CanonicalOrder(string(b.Kind))
+		if oa != ob {
+			if oa < ob {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
+}
+
+// DeleteOnTx removes an IdentityProvider on an existing transaction and returns the deleted record.
+func (s *IdPService) DeleteOnTx(ctx context.Context, tx storage.Store, realmID, id string) (domainid.IdentityProvider, error) {
+	realmID = strings.TrimSpace(realmID)
+	id = strings.ToLower(strings.TrimSpace(id))
+	existing, err := tx.GetIdentityProvider(ctx, realmID, id)
+	if errors.Is(err, domain.ErrNotFound) {
+		return domainid.IdentityProvider{}, ErrIdPNotFound
+	}
+	if err != nil {
+		return domainid.IdentityProvider{}, err
+	}
+	if err := tx.DeleteIdentityProvider(ctx, realmID, id); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return domainid.IdentityProvider{}, ErrIdPNotFound
+		}
+		return domainid.IdentityProvider{}, err
+	}
+	return existing, nil
+}
+
+// Delete removes an IdentityProvider inside WithPolicyTx.
+func (s *IdPService) Delete(ctx context.Context, realmID, id string) error {
+	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+		_, err := s.DeleteOnTx(ctx, tx, realmID, id)
+		return err
+	})
+	return err
+}
+
+// DecryptOAuthConfig opens the AAD-authenticated ConfigCipher for an OAuth2/OIDC IdentityProvider.
+func (s *IdPService) DecryptOAuthConfig(idp domainid.IdentityProvider) (OAuthIdPConfig, error) {
+	if idp.ConfigCipher == "" {
+		return OAuthIdPConfig{}, fmt.Errorf("%w: missing encrypted config", ErrInvalidIdP)
+	}
+	plain, err := s.secretBox.Open(idp.ConfigCipher, []byte(idpConfigAAD(idp.RealmID, idp.ID)))
+	if err != nil {
+		return OAuthIdPConfig{}, fmt.Errorf("%w: failed to decrypt provider config", ErrInvalidIdP)
+	}
+	var cfg OAuthIdPConfig
+	if err := json.Unmarshal([]byte(plain), &cfg); err != nil {
+		return OAuthIdPConfig{}, fmt.Errorf("%w: corrupted provider config", ErrInvalidIdP)
+	}
+	return cfg, nil
+}
+
+// DecryptLDAPConfig opens the AAD-authenticated ConfigCipher for an LDAP IdentityProvider.
+func (s *IdPService) DecryptLDAPConfig(idp domainid.IdentityProvider) (ldap.Config, error) {
+	if idp.ConfigCipher == "" {
+		return ldap.Config{}, fmt.Errorf("%w: missing encrypted ldap config", ErrInvalidIdP)
+	}
+	plain, err := s.secretBox.Open(idp.ConfigCipher, []byte(idpConfigAAD(idp.RealmID, idp.ID)))
+	if err != nil {
+		return ldap.Config{}, fmt.Errorf("%w: failed to decrypt ldap config", ErrInvalidIdP)
+	}
+	var cfg ldap.Config
+	if err := json.Unmarshal([]byte(plain), &cfg); err != nil {
+		return ldap.Config{}, fmt.Errorf("%w: corrupted ldap config", ErrInvalidIdP)
+	}
+	cfg.Enabled = idp.Enabled
+	return cfg.Normalized(), nil
+}
+
+// TestLDAPConnection verifies connectivity and service bind for a persisted Realm LDAP IdP.
+func (s *IdPService) TestLDAPConnection(ctx context.Context, realmID, idpID string) error {
+	idp, err := s.Get(ctx, realmID, idpID)
+	if err != nil {
+		return err
+	}
+	if idp.Kind != domainid.IdPKindLDAP {
+		return fmt.Errorf("%w: provider %q is not an LDAP identity provider", ErrInvalidIdP, idp.ID)
+	}
+	cfg, err := s.DecryptLDAPConfig(idp)
+	if err != nil {
+		return err
+	}
+	return ldap.TestConnection(ctx, cfg)
+}
+
+// TestLDAPConfig verifies connectivity and service bind for an unsaved LDAP Config.
+func (s *IdPService) TestLDAPConfig(ctx context.Context, cfg ldap.Config) error {
+	return ldap.TestConnection(ctx, cfg)
+}
+
+func (s *IdPService) buildOAuthProvider(idp domainid.IdentityProvider, cfg OAuthIdPConfig) (*oauth2.Provider, error) {
+	return oauth2.NewProviderWithOptions(oauth2.ProviderConfig{
+		ID:              idp.ID,
+		Kind:            string(idp.Kind),
+		DisplayName:     idp.Name,
+		ClientID:        cfg.ClientID,
+		ClientSecret:    cfg.ClientSecret,
+		Tenant:          cfg.Tenant,
+		Issuer:          cfg.Issuer,
+		AuthURL:         cfg.AuthURL,
+		TokenURL:        cfg.TokenURL,
+		UserInfoURL:     cfg.UserInfoURL,
+		JWKSURL:         cfg.JWKSURL,
+		GitHubEmailsURL: cfg.GitHubEmailsURL,
+		QQOpenIDURL:     cfg.QQOpenIDURL,
+		Scopes:          cfg.Scopes,
+		PKCE:            cfg.PKCE,
+	}, s.allowPrivateIPs)
+}
+
+func isOAuthIdPKind(kind domainid.IdPKind) bool {
+	switch kind {
+	case domainid.IdPKindOIDC, domainid.IdPKindGitHub, domainid.IdPKindGoogle, domainid.IdPKindMicrosoft, domainid.IdPKindApple, domainid.IdPKind("facebook"), domainid.IdPKindWeChat, domainid.IdPKindQQ:
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func cleanLowerSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}

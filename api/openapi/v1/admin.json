@@ -1,0 +1,32 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "fastiam Admin API",
+    "version": "0.1.0-alpha.1"
+  },
+  "paths": {
+    "/api/v1/realms": {
+      "get": { "summary": "List realms", "responses": { "200": { "description": "Realms" } } },
+      "post": { "summary": "Create realm", "responses": { "201": { "description": "Created" } } }
+    },
+    "/api/v1/scopes": {
+      "get": { "summary": "List scope nodes", "responses": { "200": { "description": "Scope tree" } } },
+      "post": { "summary": "Create scope node", "responses": { "201": { "description": "Created" } } }
+    },
+    "/api/v1/roles": {
+      "get": { "summary": "List policy roles", "responses": { "200": { "description": "Roles" } } },
+      "post": { "summary": "Create or update policy role", "responses": { "200": { "description": "Saved" } } }
+    },
+    "/api/v1/bindings": {
+      "get": { "summary": "Page policy bindings", "responses": { "200": { "description": "Bindings" } } },
+      "post": { "summary": "Create policy binding", "responses": { "201": { "description": "Created" } } }
+    },
+    "/api/v1/grants": {
+      "get": { "summary": "Page resource grants", "responses": { "200": { "description": "Grants" } } },
+      "post": { "summary": "Create resource grant", "responses": { "201": { "description": "Created" } } }
+    },
+    "/api/v1/audit": {
+      "get": { "summary": "Query operational audit events", "responses": { "200": { "description": "Audit events" } } }
+    }
+  }
+}

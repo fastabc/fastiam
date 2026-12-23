@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package fastiam.authz.v1;
+
+option go_package = "github.com/fastabc/fastiam/sdk/pdpclient/authzv1;authzv1";
+
+// The calling workload identity comes exclusively from the verified mTLS client certificate (SPIFFE URI).
+// Subject credentials travel in authorization: Bearer metadata, never in target payloads.
+service AuthorizationService {
+  rpc Check(CheckRequest) returns (CheckResponse);
+  // 1..200 requests in order, evaluated against one consistent policy revision. No partial results.
+  rpc BatchCheck(BatchCheckRequest) returns (BatchCheckResponse);
+}
+
+message CheckRequest {
+  string scope_id = 1;
+  string permission = 2;
+  string resource_type = 3;
+  string resource_id = 4;
+  map<string, string> resource_attributes = 5;
+  int64 at_least_revision = 6;
+}
+
+enum Decision {
+  DECISION_UNSPECIFIED = 0;
+  DECISION_DENY = 1;
+  DECISION_ALLOW = 2;
+}
+
+message CheckResponse {
+  Decision decision = 1;
+  string decision_id = 2;
+  int64 evaluated_revision = 3;
+}
+
+message BatchCheckRequest {
+  repeated CheckRequest checks = 1;
+}
+
+message BatchCheckResponse {
+  repeated CheckResponse results = 1;
+}
