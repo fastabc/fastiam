@@ -33,6 +33,7 @@ func (s *Store) CreateRealm(ctx context.Context, r domainid.Realm) error {
 		r.UpdatedAt = now
 	}
 	st.realms[r.ID] = r.Clone()
+	s.markDirty()
 	return nil
 }
 
@@ -78,6 +79,7 @@ func (s *Store) UpdateRealm(ctx context.Context, r domainid.Realm) error {
 		r.UpdatedAt = time.Now().UTC()
 	}
 	st.realms[r.ID] = r.Clone()
+	s.markDirty()
 	return nil
 }
 
@@ -99,6 +101,7 @@ func (s *Store) DeleteRealm(ctx context.Context, id string) error {
 	}
 	delete(st.realms, id)
 	st.retiredRealms[id] = time.Now().UTC()
+	s.markDirty()
 	return nil
 }
 

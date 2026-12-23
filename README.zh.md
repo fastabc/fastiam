@@ -98,8 +98,24 @@ func main() {
 }
 ```
 
+## KV 存储与升级
+
+每个存储使用独立前缀。引入 `github.com/fastabc/fastiam/store/kv` 后即可创建实例。
+
+```go
+st := kv.NewStore(kv.NewMemoryBackend(), kv.WithPrefix("app/iam"))
+```
+
+自定义 `kv.Backend` 必须新增 `CommitCAS(ctx context.Context, prefix string, expected map[string]int64, changes map[string][]byte) error`。`List` 应返回前缀的一致快照。提交时在同一事务中比对全部完整键及版本，包括新增和删除，再一次写入实体和策略版本。值为 nil 表示删除。拒绝写入前缀外的键，快照冲突返回 `domain.ErrConflict`。任何失败都不能留下写入或发布事件。存储层不会自动重试回调。
+
+升级前先停用旧版写入端。记录键保持不变，KV 数据与 `ExportRecords` 输出均须按敏感数据保护。旧记录可能缺失凭证哈希、登录失败计数或身份提供方配置密文。升级无法还原未保存的字段，请从可信备份恢复，或按需重置凭证、重新签发令牌及配置身份提供方。
+
+`WatchRevisions` 接收策略版本，与后端事件游标分开计算。慢订阅者遇到流关闭时，可用最后收到的策略版本重新订阅，补到最新已存版本。
+
 ## 安全不变量
 
+- `/auth` 下的登出、会话、PAT、MFA 和 Step-Up 自助操作要求人类账号会话。`GET /auth/me` 仍接受支持的其他 Bearer 凭证。`AuthService.RevokeOwnCredential` 仅允许撤销本人的会话或 PAT。目标不存在、属于他人或类型错误时，HTTP 接口统一返回 403。
+- 策略变更使用 `WithPolicyTx` 或 `WithPolicyFence`。`UpdateGroup` 收到 nil 的 `MemberIDs` 时保留成员，收到空切片时清空成员。绑定和授权在开始时刻生效，在到期时刻失效。快照读取或提交失败时丢弃授权结果。
 - **Realm 隔离**：Token 按 Realm 与凭证类型进行 HMAC 域隔离；PDP 强制校验 `client.RealmID != "" && principal.RealmID == client.RealmID`。
 - **即时撤销**：账号禁用/锁定/过期状态绝不跨请求缓存；策略写事务单调递增 `PolicyVersion` 围栏。
 - **HTTPS Cookie 与 CSRF 防护**：HTTPS 下严格读取 `__Host-` Cookie 且绝不回退；Cookie 鉴权写请求强制同源或 CSRF 校验。

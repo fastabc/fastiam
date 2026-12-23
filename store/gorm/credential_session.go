@@ -47,6 +47,9 @@ func (s *Store) UpsertCredential(ctx context.Context, c domainid.Credential) err
 func (s *Store) GetCredential(ctx context.Context, realmID, id string) (domainid.Credential, error) {
 	var m credentialModel
 	q := s.db.WithContext(ctx).Where("id = ?", id)
+	if s.writeTx {
+		q = s.withRowUpdateLock(q)
+	}
 	if realmID != "" {
 		q = q.Where("realm_id = ?", realmID)
 	}
@@ -155,6 +158,9 @@ func (s *Store) CreateSession(ctx context.Context, sess domainid.Session) error 
 func (s *Store) GetSession(ctx context.Context, realmID, id string) (domainid.Session, error) {
 	var m sessionModel
 	q := s.db.WithContext(ctx).Where("id = ?", id)
+	if s.writeTx {
+		q = s.withRowUpdateLock(q)
+	}
 	if realmID != "" {
 		q = q.Where("realm_id = ?", realmID)
 	}

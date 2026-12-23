@@ -2,12 +2,14 @@ package memory
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/fastabc/fastiam/domain"
+	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
 )
@@ -242,11 +244,25 @@ func (s *Store) DeleteAccount(ctx context.Context, realmID, accountID string) er
 		return domain.ErrNotFound
 	}
 	delete(st.accounts, accountID)
-	for mk := range st.groupMembers {
-		if mk.accountID == accountID {
-			delete(st.groupMembers, mk)
-		}
-	}
+	maps.DeleteFunc(st.groupMembers, func(k memberKey, _ struct{}) bool { return k.accountID == accountID })
+	maps.DeleteFunc(st.credentials, func(_ string, v domainid.Credential) bool { return v.RealmID == realmID && v.AccountID == accountID })
+	maps.DeleteFunc(st.sessions, func(_ string, v domainid.Session) bool { return v.RealmID == realmID && v.AccountID == accountID })
+	maps.DeleteFunc(st.passwordResets, func(_ string, v domainid.PasswordReset) bool { return v.RealmID == realmID && v.AccountID == accountID })
+	maps.DeleteFunc(st.authCodes, func(_ string, v domainid.OAuthAuthCode) bool { return v.RealmID == realmID && v.AccountID == accountID })
+	maps.DeleteFunc(st.accessTokens, func(_ string, v domainid.OAuthAccessToken) bool {
+		return v.RealmID == realmID && v.AccountID == accountID
+	})
+	maps.DeleteFunc(st.extIDs, func(_ string, v domainid.ExternalIdentity) bool {
+		return v.RealmID == realmID && v.AccountID == accountID
+	})
+	maps.DeleteFunc(st.invitations, func(_ string, v domainid.Invitation) bool { return v.RealmID == realmID && v.AccountID == accountID })
+	maps.DeleteFunc(st.bindings, func(_ string, v authz.PolicyBinding) bool {
+		return v.RealmID == realmID && v.SubjectType == authz.SubjectTypeAccount && v.SubjectID == accountID
+	})
+	maps.DeleteFunc(st.grants, func(_ string, v authz.ResourceGrant) bool {
+		return v.RealmID == realmID && v.SubjectType == authz.SubjectTypeAccount && v.SubjectID == accountID
+	})
+	s.markDirty()
 	return nil
 }
 
@@ -310,11 +326,20 @@ func (s *Store) CreateGroup(ctx context.Context, g domainid.Group) error {
 	if g.UpdatedAt.IsZero() {
 		g.UpdatedAt = now
 	}
-	st.groups[g.ID] = g.Clone()
-	for _, mid := range g.MemberIDs {
-		st.groupMembers[memberKey{g.ID, mid}] = struct{}{}
-	}
+	st.setGroup(g)
+	s.markDirty()
 	return nil
+}
+
+func (st *state) setGroup(g domainid.Group) {
+	if g.MemberIDs != nil {
+		maps.DeleteFunc(st.groupMembers, func(k memberKey, _ struct{}) bool { return k.groupID == g.ID })
+		for _, mid := range g.MemberIDs {
+			st.groupMembers[memberKey{g.ID, mid}] = struct{}{}
+		}
+		g.MemberIDs = nil
+	}
+	st.groups[g.ID] = g
 }
 
 func populateGroupMembers(st *state, g *domainid.Group) {
@@ -382,7 +407,8 @@ func (s *Store) UpdateGroup(ctx context.Context, g domainid.Group) error {
 	if g.UpdatedAt.IsZero() {
 		g.UpdatedAt = time.Now().UTC()
 	}
-	st.groups[g.ID] = g.Clone()
+	st.setGroup(g)
+	s.markDirty()
 	return nil
 }
 
@@ -412,6 +438,7 @@ func (s *Store) DeleteGroup(ctx context.Context, realmID, groupID string) error 
 		}
 	}
 	delete(st.groups, groupID)
+	s.markDirty()
 	for mk := range st.groupMembers {
 		if mk.groupID == groupID {
 			delete(st.groupMembers, mk)
@@ -431,6 +458,7 @@ func (s *Store) AddGroupMember(ctx context.Context, realmID, groupID, accountID 
 		return domain.ErrNotFound
 	}
 	st.groupMembers[memberKey{groupID, accountID}] = struct{}{}
+	s.markDirty()
 	return nil
 }
 
@@ -445,6 +473,7 @@ func (s *Store) RemoveGroupMember(ctx context.Context, realmID, groupID, account
 		return domain.ErrNotFound
 	}
 	delete(st.groupMembers, memberKey{groupID, accountID})
+	s.markDirty()
 	return nil
 }
 
@@ -578,7 +607,7 @@ func (s *Store) TouchCredentialUsage(ctx context.Context, id string, at, cutoff 
 	st, unlock := s.writeLock()
 	defer unlock()
 	c, ok := st.credentials[id]
-	if !ok {
+	if !ok || c.RevokedAt != nil || (c.ExpiresAt != nil && !at.Before(*c.ExpiresAt)) {
 		return nil
 	}
 	if c.LastUsedAt == nil || c.LastUsedAt.Before(cutoff) {
@@ -695,7 +724,7 @@ func (s *Store) TouchSession(ctx context.Context, id string, at, cutoff time.Tim
 	st, unlock := s.writeLock()
 	defer unlock()
 	sess, ok := st.sessions[id]
-	if !ok {
+	if !ok || sess.RevokedAt != nil || !at.Before(sess.ExpiresAt) {
 		return nil
 	}
 	if sess.LastSeenAt == nil || sess.LastSeenAt.Before(cutoff) {
@@ -886,18 +915,27 @@ func (s *Store) PageInvitations(ctx context.Context, f store.InvitationFilter, n
 	return p, nil
 }
 
+func (st *state) pendingInvitation(inv domainid.Invitation, now time.Time) (domainid.Invitation, error) {
+	cur, ok := st.invitations[inv.ID]
+	if !ok || cur.RealmID != inv.RealmID {
+		return domainid.Invitation{}, domain.ErrNotFound
+	}
+	if cur.StatusAt(now) != domainid.InvitationPending || cur.RevokedAt != nil || cur.TokenHash != inv.TokenHash ||
+		cur.UsedCount != inv.UsedCount || cur.MaxUses != inv.MaxUses || cur.UsedCount >= cur.MaxUses {
+		return domainid.Invitation{}, domain.ErrConflict
+	}
+	return cur, nil
+}
+
 func (s *Store) ConsumeInvitation(ctx context.Context, inv domainid.Invitation, now time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	st, unlock := s.writeLock()
 	defer unlock()
-	cur, ok := st.invitations[inv.ID]
-	if !ok || cur.RealmID != inv.RealmID {
-		return domain.ErrNotFound
-	}
-	if cur.Status != domainid.InvitationPending || !now.Before(cur.ExpiresAt) || cur.UsedCount >= cur.MaxUses {
-		return domain.ErrConflict
+	cur, err := st.pendingInvitation(inv, now)
+	if err != nil {
+		return err
 	}
 	cur.UsedCount++
 	if cur.UsedCount >= cur.MaxUses {
@@ -913,12 +951,9 @@ func (s *Store) RevokeInvitation(ctx context.Context, inv domainid.Invitation, n
 	}
 	st, unlock := s.writeLock()
 	defer unlock()
-	cur, ok := st.invitations[inv.ID]
-	if !ok || cur.RealmID != inv.RealmID {
-		return domain.ErrNotFound
-	}
-	if cur.Status != domainid.InvitationPending {
-		return domain.ErrConflict
+	cur, err := st.pendingInvitation(inv, now)
+	if err != nil {
+		return err
 	}
 	ts := now.UTC()
 	cur.Status = domainid.InvitationRevoked

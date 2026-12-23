@@ -19,6 +19,53 @@ import (
 // realm retirement, scope tree mutations, invitations, and audit pruning.
 func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Helper()
+	t.Run("PolicyRevocation", func(t *testing.T) { checkPolicyRevocation(t, newStore(t)) })
+	t.Run("AccountDeletion", func(t *testing.T) { checkAccountDeletion(t, newStore(t)) })
+	t.Run("InvitationCAS", func(t *testing.T) { checkInvitationCAS(t, newStore(t)) })
+	t.Run("ExpiredUsage", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		seedAccount(t, st)
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		must(t, st.CreateSession(ctx, domainid.Session{ID: "s", RealmID: "app", AccountID: "alice", TokenHash: "session", ExpiresAt: now}))
+		must(t, st.CreateCredential(ctx, domainid.Credential{ID: "c", RealmID: "app", AccountID: "alice", Type: domainid.CredentialTypePAT, SecretHash: "pat", ExpiresAt: &now}))
+		must(t, st.TouchSession(ctx, "s", now, now))
+		must(t, st.TouchCredentialUsage(ctx, "c", now, now))
+		if s, err := st.GetSession(ctx, "app", "s"); err != nil || s.LastSeenAt != nil {
+			t.Errorf("expired session usage changed: %v", err)
+		}
+		if c, err := st.GetCredential(ctx, "app", "c"); err != nil || c.LastUsedAt != nil {
+			t.Errorf("expired credential usage changed: %v", err)
+		}
+	})
+	t.Run("NestedPolicyRollback", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		before, err := st.PolicyVersion(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		abort := errors.New("abort")
+		err = st.WithTx(ctx, func(tx store.Store) error {
+			_, err := tx.WithPolicyTx(ctx, func(inner store.Store) error {
+				if err := inner.UpsertRole(ctx, authz.PolicyRole{ID: "rolled-back", ScopeID: authz.RootScopeID, Name: "Rolled back"}); err != nil {
+					return err
+				}
+				return abort
+			})
+			if !errors.Is(err, abort) {
+				t.Fatalf("nested transaction error = %v", err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.GetRole(ctx, "rolled-back"); !errors.Is(err, domain.ErrNotFound) {
+			t.Errorf("aborted role persisted: %v", err)
+		}
+		if after, err := st.PolicyVersion(ctx); err != nil || after != before {
+			t.Errorf("aborted revision persisted: %d -> %d, err=%v", before, after, err)
+		}
+	})
 	t.Run("RealmsAndTxRollback", func(t *testing.T) {
 		ctx := context.Background()
 		st := newStore(t)
@@ -65,9 +112,13 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		bumped, err := st.BumpPolicyVersion(ctx)
+		if err != nil || bumped <= v0 {
+			t.Errorf("first BumpPolicyVersion: v0=%d bumped=%d err=%v", v0, bumped, err)
+		}
 		v1, err := st.WithPolicyTx(ctx, func(store.Store) error { return nil })
-		if err != nil || v1 <= v0 {
-			t.Fatalf("WithPolicyTx: v0=%d v1=%d err=%v", v0, v1, err)
+		if err != nil || v1 <= bumped {
+			t.Fatalf("WithPolicyTx: bumped=%d v1=%d err=%v", bumped, v1, err)
 		}
 		// Unmodified fence returns 0 and leaves version unchanged.
 		f0, err := st.WithPolicyFence(ctx, func(store.Store) error { return nil })
@@ -135,6 +186,13 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 		if err != nil || locked.ID != "acc1" {
 			t.Fatalf("LockAccountForLogin: %+v err=%v", locked, err)
 		}
+		if err := st.SetAccountLoginAttempts(ctx, "r1", "acc1", 2, &now, nil); err != nil {
+			t.Fatal(err)
+		}
+		locked, err = st.LockAccountForLogin(ctx, "r1", "alice")
+		if err != nil || locked.FailedLoginAttempts != 2 || locked.LastLoginFailureAt == nil || !locked.LastLoginFailureAt.Equal(now) {
+			t.Errorf("login failure state not preserved: %v", err)
+		}
 		// Group & member.
 		if err := st.CreateGroup(ctx, domainid.Group{ID: "grp1", RealmID: "r1", ScopeID: "org2", Name: "Team", CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
@@ -153,9 +211,18 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 		if err := st.CreateSession(ctx, domainid.Session{ID: "sess1", RealmID: "r1", AccountID: "acc1", BindingKey: "default", TokenHash: "hash_sess_1", ExpiresAt: now.Add(time.Hour), CreatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
-		inv := domainid.Invitation{ID: "inv1", RealmID: "r1", ScopeID: "org2", Email: "bob@example.test", TokenHash: "hash_inv_1", InvitedBy: "acc1", MaxUses: 1, Status: domainid.InvitationPending, IssuedAt: now, ExpiresAt: now.Add(time.Hour)}
+		if c, err := st.GetCredentialBySecretHash(ctx, domainid.CredentialTypePAT, "hash_pat_1"); err != nil || c.ID != "cred1" || c.SecretHash != "hash_pat_1" {
+			t.Errorf("credential hash lookup: %v", err)
+		}
+		if s, err := st.GetSessionByTokenHash(ctx, "hash_sess_1"); err != nil || s.ID != "sess1" || s.TokenHash != "hash_sess_1" {
+			t.Errorf("session hash lookup: %v", err)
+		}
+		inv := domainid.Invitation{ID: "inv1", RealmID: "r1", ScopeID: "org2", Email: "bob@example.test", TokenHash: "hash_inv_1", RoleDigest: "digest", InvitedBy: "acc1", MaxUses: 1, Status: domainid.InvitationPending, IssuedAt: now, ExpiresAt: now.Add(time.Hour)}
 		if err := st.CreateInvitation(ctx, inv); err != nil {
 			t.Fatal(err)
+		}
+		if got, err := st.GetInvitationByTokenHash(ctx, inv.TokenHash); err != nil || got.ID != inv.ID || got.RoleDigest != inv.RoleDigest || got.TokenHash != inv.TokenHash {
+			t.Errorf("invitation hash lookup or role digest: %v", err)
 		}
 		if err := st.ConsumeInvitation(ctx, inv, now); err != nil {
 			t.Fatal(err)
@@ -164,20 +231,32 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 			t.Fatalf("second ConsumeInvitation = %v, want ErrConflict", err)
 		}
 		// Client + OAuth AuthCode single-use consume.
-		if err := st.CreateClient(ctx, domainid.Client{ID: "cli1", RealmID: "r1", Name: "Web", Kind: domainid.ClientKindWeb, Enabled: true, WorkloadSPIFFEURI: "spiffe://example.test/ns/app/sa/gw", AllowedPermissions: []string{"app:*"}, Revision: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
+		if err := st.CreateClient(ctx, domainid.Client{ID: "cli1", RealmID: "r1", Name: "Web", Kind: domainid.ClientKindWeb, SecretHash: "client_hash", Enabled: true, WorkloadSPIFFEURI: "spiffe://example.test/ns/app/sa/gw", AllowedPermissions: []string{"app:*"}, Revision: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
-		if cli, err := st.GetClientBySPIFFEURI(ctx, "spiffe://example.test/ns/app/sa/gw"); err != nil || cli.ID != "cli1" {
-			t.Fatalf("GetClientBySPIFFEURI: %+v err=%v", cli, err)
+		if cli, err := st.GetClientBySPIFFEURI(ctx, "spiffe://example.test/ns/app/sa/gw"); err != nil || cli.ID != "cli1" || cli.SecretHash != "client_hash" {
+			t.Errorf("client lookup or secret hash: %v", err)
+		}
+		if err := st.UpsertIdentityProvider(ctx, domainid.IdentityProvider{RealmID: "r1", ID: "provider", Kind: domainid.IdPKindOIDC, ConfigCipher: "cipher"}); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := st.GetIdentityProvider(ctx, "r1", "provider"); err != nil || p.ConfigCipher != "cipher" {
+			t.Errorf("IdP config not preserved: %v", err)
 		}
 		if err := st.CreateOAuthAuthCode(ctx, domainid.OAuthAuthCode{CodeHash: "code_h1", RealmID: "r1", ClientID: "cli1", AccountID: "acc1", ExpiresAt: now.Add(time.Minute), CreatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.ConsumeOAuthAuthCode(ctx, "code_h1", now); err != nil {
-			t.Fatal(err)
+		if code, err := st.ConsumeOAuthAuthCode(ctx, "code_h1", now); err != nil || code.CodeHash != "code_h1" {
+			t.Errorf("authorization code hash not preserved: %v", err)
 		}
 		if _, err := st.ConsumeOAuthAuthCode(ctx, "code_h1", now); !errors.Is(err, domain.ErrNotFound) {
 			t.Fatalf("second ConsumeOAuthAuthCode = %v", err)
+		}
+		if err := st.CreateOAuthAccessToken(ctx, domainid.OAuthAccessToken{TokenHash: "access_h1", RealmID: "r1", ClientID: "cli1", AccountID: "acc1", ExpiresAt: now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		if tok, err := st.GetOAuthAccessToken(ctx, "access_h1"); err != nil || tok.TokenHash != "access_h1" {
+			t.Errorf("access token hash not preserved: %v", err)
 		}
 		// Policy Role, Binding, Grant (including ConstraintJSON round-trip).
 		if err := st.UpsertRole(ctx, authz.PolicyRole{ID: "role1", RealmID: "r1", ScopeID: "org2", Name: "Reader", Rules: map[string]string{"app:doc.read": authz.EffectAllow}, CreatedAt: now, UpdatedAt: now}); err != nil {

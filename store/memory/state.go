@@ -218,8 +218,13 @@ func (s *Store) writeLock() (*state, func()) {
 	if s.tx != nil {
 		return s.tx, func() {}
 	}
+	// A root write must not be overwritten by a transaction's older draft.
+	s.root.writeMu.Lock()
 	s.root.mu.Lock()
-	return s.root.cur, s.root.mu.Unlock
+	return s.root.cur, func() {
+		s.root.mu.Unlock()
+		s.root.writeMu.Unlock()
+	}
 }
 
 func extIDHash(realmID, providerID, issuer, subject string) string {

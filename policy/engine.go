@@ -170,7 +170,7 @@ func (e *Engine) Check(ctx context.Context, req authz.PolicyRequest) (bool, erro
 		allowed = dec.Allowed
 		return evalErr
 	})
-	return allowed, err
+	return allowed && err == nil, err
 }
 
 // CheckDecision executes the no-trace fast path returning Allowed and (on deny) Reason without
@@ -188,7 +188,10 @@ func (e *Engine) CheckDecision(ctx context.Context, req authz.PolicyRequest) (au
 		e.observeDecision(dec, evalErr, cacheState)
 		return evalErr
 	})
-	return dec, err
+	if err != nil {
+		return authz.PolicyDecision{}, err
+	}
+	return dec, nil
 }
 
 // CheckOnTx evaluates a single boolean authorization check on an active transaction using the
@@ -220,7 +223,10 @@ func (e *Engine) Evaluate(ctx context.Context, req authz.PolicyRequest) (authz.P
 		e.observeDecision(dec, evalErr, cacheState)
 		return evalErr
 	})
-	return dec, err
+	if err != nil {
+		return authz.PolicyDecision{}, err
+	}
+	return dec, nil
 }
 
 // EvaluateOnTx evaluates a single request directly against an active transaction without touching the global cache.
@@ -278,7 +284,10 @@ func (e *Engine) BatchCheck(ctx context.Context, reqs []authz.PolicyRequest) ([]
 		out, _, evalErr = e.EvaluateBatchOnSnapshot(ctx, tx, reqs)
 		return evalErr
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Effective returns all registered permissions currently allowed for principal at target
@@ -313,7 +322,10 @@ func (e *Engine) Effective(ctx context.Context, principal domainid.Principal, ta
 		}
 		return nil
 	})
-	return allowed, err
+	if err != nil {
+		return nil, err
+	}
+	return allowed, nil
 }
 
 type accountCacheKey struct {
@@ -596,7 +608,7 @@ func isTimeActive(now time.Time, startsAt, expiresAt *time.Time) bool {
 	if startsAt != nil && now.Before(*startsAt) {
 		return false
 	}
-	if expiresAt != nil && now.After(*expiresAt) {
+	if expiresAt != nil && !now.Before(*expiresAt) {
 		return false
 	}
 	return true

@@ -21,7 +21,7 @@ const policyVersionSuffix = "meta/policy_version"
 
 // Store adapts any versioned Backend to the full 12-port store.Store contract.
 // Each IAM entity is stored under "<prefix><collection>/<id>" so backends can
-// apply native Watch notifications and per-key optimistic CAS.
+// apply native Watch notifications and atomic optimistic commits.
 type Store struct {
 	backend Backend
 	prefix  string
@@ -61,22 +61,49 @@ func (s *Store) Close() error { return nil }
 
 func (s *Store) revKey() string { return s.prefix + policyVersionSuffix }
 
-// WatchRevisions streams policy revision bumps observed on the underlying Backend.
-func (s *Store) WatchRevisions(ctx context.Context, afterVersion int64) (<-chan int64, error) {
-	rawCh, err := s.backend.Watch(ctx, s.revKey(), afterVersion)
+// WatchRevisions emits the latest stored revision if newer than afterRevision,
+// then streams subsequent bumps. Resume after closure with the last revision
+// received. Backend versions are separate watch cursors.
+func (s *Store) WatchRevisions(ctx context.Context, afterRevision int64) (<-chan int64, error) {
+	_, cursor, err := s.readRevision(ctx)
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	rawCh, err := s.backend.Watch(ctx, s.revKey(), cursor)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	// A bump can leave the backend's bounded history between Get and Watch.
+	// Read again after subscribing and deduplicate queued events below.
+	current, _, err := s.readRevision(ctx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	out := make(chan int64, 16)
+	if current > afterRevision && current > 0 {
+		out <- current
+		afterRevision = current
+	}
 	go func() {
 		defer close(out)
+		defer cancel()
 		for ev := range rawCh {
-			if ev.Kind != EventPut || len(ev.Entry.Value) != 8 {
+			if ev.Kind != EventPut || ev.Entry.Key != s.revKey() {
 				continue
 			}
-			rev := int64(binary.BigEndian.Uint64(ev.Entry.Value))
+			rev, err := decodeRevision(ev.Entry.Value)
+			if err != nil {
+				return
+			}
+			if rev <= afterRevision {
+				continue
+			}
 			select {
 			case out <- rev:
+				afterRevision = rev
 			case <-ctx.Done():
 				return
 			}
@@ -87,9 +114,15 @@ func (s *Store) WatchRevisions(ctx context.Context, afterVersion int64) (<-chan 
 
 type loadedState struct {
 	mem      *memory.Store
-	records  map[string][]byte
 	versions map[string]int64
 	rev      int64
+}
+
+func decodeRevision(value []byte) (int64, error) {
+	if len(value) != 8 || int64(binary.BigEndian.Uint64(value)) <= 0 {
+		return 0, errors.New("kv: invalid policy revision")
+	}
+	return int64(binary.BigEndian.Uint64(value)), nil
 }
 
 func (s *Store) load(ctx context.Context) (*loadedState, error) {
@@ -101,69 +134,22 @@ func (s *Store) load(ctx context.Context) (*loadedState, error) {
 	versions := make(map[string]int64, len(entries))
 	var rev int64 = 1
 	for _, e := range entries {
+		versions[e.Key] = e.Version
 		rel := strings.TrimPrefix(e.Key, s.prefix)
 		if rel == policyVersionSuffix {
-			if len(e.Value) == 8 {
-				rev = int64(binary.BigEndian.Uint64(e.Value))
+			rev, err = decodeRevision(e.Value)
+			if err != nil {
+				return nil, err
 			}
 			continue
 		}
 		records[rel] = e.Value
-		versions[rel] = e.Version
 	}
 	mem := memory.New()
 	if err := mem.ImportRecords(records, rev); err != nil {
 		return nil, err
 	}
-	return &loadedState{mem: mem, records: records, versions: versions, rev: rev}, nil
-}
-
-func (s *Store) commitDiff(ctx context.Context, base *loadedState) (int64, error) {
-	after, afterRev, err := base.mem.ExportRecords()
-	if err != nil {
-		return 0, err
-	}
-	for k, oldVal := range base.records {
-		if _, still := after[k]; !still {
-			if err := s.backend.DeleteCAS(ctx, s.prefix+k, base.versions[k]); err != nil {
-				return 0, err
-			}
-		} else if !bytes.Equal(oldVal, after[k]) {
-			if _, err := s.backend.PutCAS(ctx, s.prefix+k, after[k], base.versions[k]); err != nil {
-				return 0, err
-			}
-		}
-	}
-	for k, newVal := range after {
-		if _, existed := base.records[k]; !existed {
-			if _, err := s.backend.PutCAS(ctx, s.prefix+k, newVal, 0); err != nil {
-				return 0, err
-			}
-		}
-	}
-	if afterRev > base.rev {
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], uint64(afterRev))
-		if e, err := s.backend.Get(ctx, s.revKey()); errors.Is(err, domain.ErrNotFound) {
-			if _, err := s.backend.PutCAS(ctx, s.revKey(), buf[:], 0); err != nil {
-				return 0, err
-			}
-			return afterRev, nil
-		} else if err != nil {
-			return 0, err
-		} else {
-			_ = e
-		}
-		var rev int64
-		for i := base.rev; i < afterRev; i++ {
-			rev, err = s.backend.NextRevision(ctx, s.revKey())
-			if err != nil {
-				return 0, err
-			}
-		}
-		return rev, nil
-	}
-	return afterRev, nil
+	return &loadedState{mem: mem, versions: versions, rev: rev}, nil
 }
 
 func (s *Store) readOp(ctx context.Context, fn func(store.Store) error) error {
@@ -177,15 +163,42 @@ func (s *Store) readOp(ctx context.Context, fn func(store.Store) error) error {
 func (s *Store) writeOp(ctx context.Context, fn func(store.Store) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	l, err := s.load(ctx)
+	base, err := s.load(ctx)
 	if err != nil {
 		return err
 	}
-	if err := fn(l.mem); err != nil {
+	// Diff only records owned by the codec. Unknown keys under the prefix
+	// (including nested namespaces) must never be interpreted as deletions.
+	before, _, err := base.mem.ExportRecords()
+	if err != nil {
 		return err
 	}
-	_, err = s.commitDiff(ctx, l)
-	return err
+	if err := fn(base.mem); err != nil {
+		return err
+	}
+	after, rev, err := base.mem.ExportRecords()
+	if err != nil {
+		return err
+	}
+	if rev < base.rev {
+		return errors.New("kv: policy revision decreased")
+	}
+	changes := make(map[string][]byte)
+	for k := range before {
+		if _, ok := after[k]; !ok {
+			changes[s.prefix+k] = nil
+		}
+	}
+	for k, value := range after {
+		key := s.prefix + k
+		if base.versions[key] == 0 || !bytes.Equal(before[k], value) {
+			changes[key] = value
+		}
+	}
+	if rev != base.rev {
+		changes[s.revKey()] = binary.BigEndian.AppendUint64(nil, uint64(rev))
+	}
+	return s.backend.CommitCAS(ctx, s.prefix, base.versions, changes)
 }
 
 func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
@@ -201,55 +214,53 @@ func (s *Store) WithSnapshot(ctx context.Context, fn func(store.Store) error) er
 }
 
 func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	l, err := s.load(ctx)
+	var rev int64
+	err := s.writeOp(ctx, func(m store.Store) error {
+		var err error
+		rev, err = m.WithPolicyTx(ctx, fn)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	if _, err := l.mem.WithPolicyTx(ctx, fn); err != nil {
-		return 0, err
-	}
-	return s.commitDiff(ctx, l)
+	return rev, nil
 }
 
 func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	l, err := s.load(ctx)
+	var rev int64
+	err := s.writeOp(ctx, func(m store.Store) error {
+		var err error
+		rev, err = m.WithPolicyFence(ctx, fn)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	rev, err := l.mem.WithPolicyFence(ctx, fn)
+	return rev, nil
+}
+
+func (s *Store) readRevision(ctx context.Context) (revision, cursor int64, err error) {
+	e, err := s.backend.Get(ctx, s.revKey())
+	if errors.Is(err, domain.ErrNotFound) {
+		return 0, 0, nil
+	}
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	committed, err := s.commitDiff(ctx, l)
-	if err != nil {
-		return 0, err
-	}
-	if rev == 0 {
-		return 0, nil
-	}
-	return committed, nil
+	revision, err = decodeRevision(e.Value)
+	return revision, e.Version, err
 }
 
 func (s *Store) PolicyVersion(ctx context.Context) (int64, error) {
-	e, err := s.backend.Get(ctx, s.revKey())
-	if errors.Is(err, domain.ErrNotFound) {
+	rev, _, err := s.readRevision(ctx)
+	if err == nil && rev == 0 {
 		return 1, nil
 	}
-	if err != nil {
-		return 0, err
-	}
-	if len(e.Value) != 8 {
-		return 1, nil
-	}
-	return int64(binary.BigEndian.Uint64(e.Value)), nil
+	return rev, err
 }
 
 func (s *Store) BumpPolicyVersion(ctx context.Context) (int64, error) {
-	return s.backend.NextRevision(ctx, s.revKey())
+	return s.WithPolicyTx(ctx, func(store.Store) error { return nil })
 }
 
 // --- Delegated 12-port methods ---

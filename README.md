@@ -101,8 +101,24 @@ func main() {
 }
 ```
 
+## KV storage and upgrades
+
+Use a dedicated prefix for each store. This example imports `github.com/fastabc/fastiam/store/kv` as `kv`.
+
+```go
+st := kv.NewStore(kv.NewMemoryBackend(), kv.WithPrefix("app/iam"))
+```
+
+Custom `kv.Backend` implementations must now provide `CommitCAS(ctx context.Context, prefix string, expected map[string]int64, changes map[string][]byte) error`. `List` must return a consistent prefix snapshot. In one transaction, compare all full keys and versions, including additions and removals, then apply the complete batch including the policy revision. A nil value deletes a key. Reject writes outside the prefix. Return `domain.ErrConflict` for stale snapshots. On error publish no writes or events. The store never retries callbacks.
+
+Stop old writers before upgrading. Record keys are unchanged. Protect KV data and `ExportRecords` as sensitive storage. Older records may lack credential hashes, login counters or encrypted provider settings. Restore missing data from a trusted backup or reset affected credentials, reissue tokens and reconfigure providers as needed. The upgrade cannot recover omitted fields.
+
+`WatchRevisions` takes a policy revision, distinct from the backend event cursor. If a slow reader's stream closes, reconnect using the last received revision to catch up to the latest stored value.
+
 ## Security Invariants
 
+- Account self-service under `/auth` requires a human session for logout, sessions, PATs, MFA and step-up. `GET /auth/me` also accepts supported bearer credentials. `AuthService.RevokeOwnCredential` restricts revocation to the caller's sessions and PATs. Missing, foreign and wrong-type targets all return HTTP 403.
+- Use `WithPolicyTx` or `WithPolicyFence` for policy changes. `UpdateGroup` preserves members for nil `MemberIDs` and clears them for an empty slice. Bindings and grants are active from the start time until just before expiry. Snapshot errors discard authorization results.
 - **Realm isolation**: Tokens are HMAC-domain-separated per realm and credential kind; PDP checks enforce `client.RealmID != "" && principal.RealmID == client.RealmID`.
 - **Immediate revocation**: Account enabled/locked/expired state is never cached across requests; policy updates advance a monotonic `PolicyVersion` fence.
 - **HTTPS cookie & CSRF hygiene**: HTTPS requests strictly require `__Host-` session cookies without falling back to unprefixed names; cookie-authenticated writes enforce same-origin or CSRF validation.

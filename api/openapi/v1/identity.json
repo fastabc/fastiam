@@ -2,7 +2,17 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fastiam Identity API",
-    "version": "0.1.0-alpha.1"
+    "version": "0.1.0-alpha.1",
+    "description": "Login and registration are public. GET /auth/me accepts supported authenticated credentials. All other operations require a human account session. Cookie-authenticated writes require CSRF protection."
+  },
+  "components": {
+    "parameters": {
+      "TargetID": { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } }
+    },
+    "responses": {
+      "Forbidden": { "description": "A human session is required or the request is forbidden" },
+      "ForbiddenTarget": { "description": "Forbidden session or missing, foreign or wrong-type target" }
+    }
   },
   "paths": {
     "/auth/login": {
@@ -14,7 +24,7 @@
     "/auth/logout": {
       "post": {
         "summary": "Revoke current session and clear cookie",
-        "responses": { "204": { "description": "Logged out" } }
+        "responses": { "204": { "description": "Logged out" }, "403": { "$ref": "#/components/responses/Forbidden" } }
       }
     },
     "/auth/register": {
@@ -26,34 +36,42 @@
     "/auth/me": {
       "get": {
         "summary": "Return the authenticated principal",
-        "responses": { "200": { "description": "Principal" }, "401": { "description": "Unauthorized" } }
+        "responses": { "200": { "description": "Principal with account_id" }, "401": { "description": "Unauthorized" } }
       }
     },
     "/auth/sessions": {
       "get": {
         "summary": "List active sessions for the caller",
-        "responses": { "200": { "description": "Sessions" } }
+        "responses": { "200": { "description": "Sessions" }, "403": { "$ref": "#/components/responses/Forbidden" } }
       }
     },
     "/auth/sessions/{id}": {
       "delete": {
-        "summary": "Revoke a session by ID",
-        "responses": { "204": { "description": "Revoked" } }
+        "summary": "Revoke one of the caller's sessions",
+        "parameters": [{ "$ref": "#/components/parameters/TargetID" }],
+        "responses": { "204": { "description": "Revoked" }, "403": { "$ref": "#/components/responses/ForbiddenTarget" } }
       }
     },
     "/auth/step-up": {
       "post": {
         "summary": "Issue a single-use 5-minute step-up proof",
-        "responses": { "200": { "description": "Step-up proof" } }
+        "description": "Supply action and target_id with password or with method set to totp and a live totp_code.",
+        "responses": { "200": { "description": "Step-up result with proof" }, "403": { "$ref": "#/components/responses/Forbidden" } }
       }
     },
-    "/auth/mfa/enroll": { "post": { "summary": "Begin TOTP enrollment", "responses": { "200": { "description": "Provisioning URI" } } } },
-    "/auth/mfa/confirm": { "post": { "summary": "Confirm TOTP enrollment and receive recovery codes", "responses": { "200": { "description": "Recovery codes" } } } },
-    "/auth/mfa/disable": { "post": { "summary": "Disable TOTP MFA", "responses": { "204": { "description": "Disabled" } } } },
+    "/auth/mfa/enroll": { "post": { "summary": "Begin TOTP enrollment", "responses": { "200": { "description": "Provisioning URI and secret" }, "403": { "$ref": "#/components/responses/Forbidden" } } } },
+    "/auth/mfa/confirm": { "post": { "summary": "Confirm TOTP enrollment with secret and code", "responses": { "200": { "description": "Recovery codes" }, "403": { "$ref": "#/components/responses/Forbidden" } } } },
+    "/auth/mfa/disable": { "post": { "summary": "Disable TOTP MFA with a code", "responses": { "204": { "description": "Disabled" }, "403": { "$ref": "#/components/responses/Forbidden" } } } },
     "/auth/tokens": {
-      "get": { "summary": "List personal access tokens", "responses": { "200": { "description": "Tokens" } } },
-      "post": { "summary": "Issue a personal access token", "responses": { "201": { "description": "Issued token" } } }
+      "get": { "summary": "List personal access tokens", "responses": { "200": { "description": "Tokens" }, "403": { "$ref": "#/components/responses/Forbidden" } } },
+      "post": { "summary": "Issue a personal access token", "responses": { "201": { "description": "Raw token and credential metadata in token and credential" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
     },
-    "/auth/tokens/{id}": { "delete": { "summary": "Revoke a personal access token", "responses": { "204": { "description": "Revoked" } } } }
+    "/auth/tokens/{id}": {
+      "delete": {
+        "summary": "Revoke one of the caller's personal access tokens",
+        "parameters": [{ "$ref": "#/components/parameters/TargetID" }],
+        "responses": { "204": { "description": "Revoked" }, "403": { "$ref": "#/components/responses/ForbiddenTarget" } }
+      }
+    }
   }
 }

@@ -172,6 +172,43 @@ func (s *AuthService) authenticateSessionOnStore(
 	}, sess, nil
 }
 
+// RevokeOwnCredential lets an authenticated human session revoke its account's
+// sessions or PATs. Missing and foreign targets both return ErrForbidden.
+func (s *AuthService) RevokeOwnCredential(ctx context.Context, kind domainid.AuthenticatedCredentialKind, id string) error {
+	p, ok := domainid.PrincipalFrom(ctx)
+	if !ok || p.Kind != domainid.AccountKindHuman || p.CredentialKind != domainid.AuthenticatedSession || p.SessionID == "" || id == "" {
+		return ErrForbidden
+	}
+	return s.store.WithTx(ctx, func(tx storage.Store) error {
+		actor, err := s.VerifyDeferredCredentialOnStore(ctx, tx, p, "")
+		if err != nil {
+			return err
+		}
+		switch kind {
+		case domainid.AuthenticatedSession:
+			sess, err := tx.GetSession(ctx, actor.RealmID, id)
+			if errors.Is(err, domain.ErrNotFound) || (err == nil && sess.AccountID != actor.AccountID) {
+				return ErrForbidden
+			}
+			if err != nil {
+				return err
+			}
+			return tx.RevokeSession(ctx, actor.RealmID, sess.ID)
+		case domainid.AuthenticatedPAT:
+			cred, err := tx.GetCredential(ctx, actor.RealmID, id)
+			if errors.Is(err, domain.ErrNotFound) || (err == nil && (cred.AccountID != actor.AccountID || cred.Type != domainid.CredentialTypePAT)) {
+				return ErrForbidden
+			}
+			if err != nil {
+				return err
+			}
+			return tx.RevokeCredential(ctx, actor.RealmID, cred.ID)
+		default:
+			return ErrForbidden
+		}
+	})
+}
+
 // RevokeSession revokes a single session scoped to realmID.
 func (s *AuthService) RevokeSession(ctx context.Context, realmID, sessionID string) error {
 	err := s.store.RevokeSession(ctx, strings.TrimSpace(realmID), strings.TrimSpace(sessionID))

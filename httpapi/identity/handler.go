@@ -41,20 +41,30 @@ func NewHandler(cfg Config) (*Handler, error) {
 	allowed := domainid.NewRealmSet(h.realmID)
 	authn := middleware.Authenticate(h.auth, allowed, true)
 	csrf := middleware.CSRF(cfg.CSRF)
+	session := func(next http.HandlerFunc) http.Handler {
+		return authn(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, ok := domainid.PrincipalFrom(r.Context())
+			if !ok || p.Kind != domainid.AccountKindHuman || p.CredentialKind != domainid.AuthenticatedSession || p.SessionID == "" {
+				writeIAMError(w, iam.ErrForbidden)
+				return
+			}
+			next(w, r)
+		}))
+	}
 
 	h.mux.Handle("POST /auth/login", http.HandlerFunc(h.handleLogin))
 	h.mux.Handle("POST /auth/register", http.HandlerFunc(h.handleRegister))
-	h.mux.Handle("POST /auth/logout", csrf(authn(http.HandlerFunc(h.handleLogout))))
+	h.mux.Handle("POST /auth/logout", csrf(session(h.handleLogout)))
 	h.mux.Handle("GET /auth/me", authn(http.HandlerFunc(h.handleMe)))
-	h.mux.Handle("GET /auth/sessions", authn(http.HandlerFunc(h.handleListSessions)))
-	h.mux.Handle("DELETE /auth/sessions/{id}", csrf(authn(http.HandlerFunc(h.handleRevokeSession))))
-	h.mux.Handle("POST /auth/step-up", csrf(authn(http.HandlerFunc(h.handleStepUp))))
-	h.mux.Handle("POST /auth/mfa/enroll", csrf(authn(http.HandlerFunc(h.handleMFAEnroll))))
-	h.mux.Handle("POST /auth/mfa/confirm", csrf(authn(http.HandlerFunc(h.handleMFAConfirm))))
-	h.mux.Handle("POST /auth/mfa/disable", csrf(authn(http.HandlerFunc(h.handleMFADisable))))
-	h.mux.Handle("POST /auth/tokens", csrf(authn(http.HandlerFunc(h.handleCreateToken))))
-	h.mux.Handle("GET /auth/tokens", authn(http.HandlerFunc(h.handleListTokens)))
-	h.mux.Handle("DELETE /auth/tokens/{id}", csrf(authn(http.HandlerFunc(h.handleRevokeToken))))
+	h.mux.Handle("GET /auth/sessions", session(h.handleListSessions))
+	h.mux.Handle("DELETE /auth/sessions/{id}", csrf(session(h.handleRevokeSession)))
+	h.mux.Handle("POST /auth/step-up", csrf(session(h.handleStepUp)))
+	h.mux.Handle("POST /auth/mfa/enroll", csrf(session(h.handleMFAEnroll)))
+	h.mux.Handle("POST /auth/mfa/confirm", csrf(session(h.handleMFAConfirm)))
+	h.mux.Handle("POST /auth/mfa/disable", csrf(session(h.handleMFADisable)))
+	h.mux.Handle("POST /auth/tokens", csrf(session(h.handleCreateToken)))
+	h.mux.Handle("GET /auth/tokens", session(h.handleListTokens))
+	h.mux.Handle("DELETE /auth/tokens/{id}", csrf(session(h.handleRevokeToken)))
 	return h, nil
 }
 
@@ -148,9 +158,7 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
-	p, _ := domainid.PrincipalFrom(r.Context())
-	id := r.PathValue("id")
-	if err := h.auth.RevokeSession(r.Context(), p.RealmID, id); err != nil {
+	if err := h.auth.RevokeOwnCredential(r.Context(), domainid.AuthenticatedSession, r.PathValue("id")); err != nil {
 		writeIAMError(w, err)
 		return
 	}
@@ -265,8 +273,7 @@ func (h *Handler) handleListTokens(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
-	p, _ := domainid.PrincipalFrom(r.Context())
-	if err := h.auth.RevokeCredential(r.Context(), p.RealmID, r.PathValue("id")); err != nil {
+	if err := h.auth.RevokeOwnCredential(r.Context(), domainid.AuthenticatedPAT, r.PathValue("id")); err != nil {
 		writeIAMError(w, err)
 		return
 	}

@@ -203,7 +203,10 @@ func (e *Engine) CandidateScopes(ctx context.Context, principal domainid.Princip
 		allScopes, scopeIDs = candidateScopesOnSnapshot(snap, principal, now)
 		return nil
 	})
-	return allScopes, scopeIDs, rev, err
+	if err != nil {
+		return false, nil, 0, err
+	}
+	return allScopes, scopeIDs, rev, nil
 }
 
 // WithEvalSession opens one compiled policy snapshot and one account read for principal,

@@ -12,8 +12,41 @@ import (
 	domainid "github.com/fastabc/fastiam/domain/identity"
 )
 
-// ExportRecords serializes the store contents into per-entity JSON records keyed by "<collection>/<id>".
-// It is used by store/kv to store each entity independently with minimal code duplication.
+// Storage records include fields deliberately omitted from public JSON.
+type clientRecord struct {
+	domainid.Client
+	SecretHash string `json:"secret_hash,omitempty"`
+}
+
+type providerRecord struct {
+	domainid.IdentityProvider
+	ConfigCipher string `json:"config_cipher,omitempty"`
+}
+
+type accountRecord struct {
+	domainid.Account
+	FailedLoginAttempts int        `json:"failed_login_attempts,omitempty"`
+	LastLoginFailureAt  *time.Time `json:"last_login_failure_at,omitempty"`
+}
+
+type credentialRecord struct {
+	domainid.Credential
+	SecretHash string `json:"secret_hash,omitempty"`
+}
+
+type sessionRecord struct {
+	domainid.Session
+	TokenHash string `json:"token_hash,omitempty"`
+}
+
+type invitationRecord struct {
+	domainid.Invitation
+	RoleDigest string `json:"role_digest,omitempty"`
+	TokenHash  string `json:"token_hash,omitempty"`
+}
+
+// ExportRecords serializes sensitive storage records keyed by "<collection>/<id>".
+// The result contains credential hashes and encrypted secrets. Never log or serve it.
 func (s *Store) ExportRecords() (map[string][]byte, int64, error) {
 	st, unlock := s.readLock()
 	defer unlock()
@@ -37,7 +70,7 @@ func (s *Store) ExportRecords() (map[string][]byte, int64, error) {
 		}
 	}
 	for k, c := range st.clients {
-		if err := put("clients/"+k.realmID+"/"+k.id, c); err != nil {
+		if err := put("clients/"+k.realmID+"/"+k.id, clientRecord{c, c.SecretHash}); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -57,7 +90,7 @@ func (s *Store) ExportRecords() (map[string][]byte, int64, error) {
 		}
 	}
 	for k, p := range st.idps {
-		if err := put("idps/"+k.realmID+"/"+k.id, p); err != nil {
+		if err := put("idps/"+k.realmID+"/"+k.id, providerRecord{p, p.ConfigCipher}); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -67,7 +100,7 @@ func (s *Store) ExportRecords() (map[string][]byte, int64, error) {
 		}
 	}
 	for id, a := range st.accounts {
-		if err := put("accounts/"+id, a); err != nil {
+		if err := put("accounts/"+id, accountRecord{a, a.FailedLoginAttempts, a.LastLoginFailureAt}); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -82,17 +115,17 @@ func (s *Store) ExportRecords() (map[string][]byte, int64, error) {
 		}
 	}
 	for id, c := range st.credentials {
-		if err := put("credentials/"+id, c); err != nil {
+		if err := put("credentials/"+id, credentialRecord{c, c.SecretHash}); err != nil {
 			return nil, 0, err
 		}
 	}
 	for id, sess := range st.sessions {
-		if err := put("sessions/"+id, sess); err != nil {
+		if err := put("sessions/"+id, sessionRecord{sess, sess.TokenHash}); err != nil {
 			return nil, 0, err
 		}
 	}
 	for id, inv := range st.invitations {
-		if err := put("invitations/"+id, inv); err != nil {
+		if err := put("invitations/"+id, invitationRecord{inv, inv.RoleDigest, inv.TokenHash}); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -173,35 +206,40 @@ func (s *Store) ImportRecords(records map[string][]byte, policyVersion int64) er
 			}
 			next.retiredRealms[rest] = v
 		case "clients":
-			var v domainid.Client
+			var v clientRecord
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return fmt.Errorf("memory: decode %s: %w", k, err)
 			}
-			next.clients[realmKey{v.RealmID, v.ID}] = v
+			v.Client.SecretHash = v.SecretHash
+			next.clients[realmKey{v.RealmID, v.ID}] = v.Client
 		case "auth_codes":
 			var v domainid.OAuthAuthCode
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return fmt.Errorf("memory: decode %s: %w", k, err)
 			}
+			v.CodeHash = rest
 			next.authCodes[rest] = v
 		case "access_tokens":
 			var v domainid.OAuthAccessToken
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return fmt.Errorf("memory: decode %s: %w", k, err)
 			}
+			v.TokenHash = rest
 			next.accessTokens[rest] = v
 		case "password_resets":
 			var v domainid.PasswordReset
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return fmt.Errorf("memory: decode %s: %w", k, err)
 			}
+			v.TokenHash = rest
 			next.passwordResets[rest] = v
 		case "idps":
-			var v domainid.IdentityProvider
+			var v providerRecord
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return fmt.Errorf("memory: decode %s: %w", k, err)
 			}
-			next.idps[realmKey{v.RealmID, v.ID}] = v
+			v.IdentityProvider.ConfigCipher = v.ConfigCipher
+			next.idps[realmKey{v.RealmID, v.ID}] = v.IdentityProvider
 		case "ext_ids":
 			var v domainid.ExternalIdentity
 			if err := json.Unmarshal(raw, &v); err != nil {
@@ -209,11 +247,13 @@ func (s *Store) ImportRecords(records map[string][]byte, policyVersion int64) er
 			}
 			next.extIDs[rest] = v
 		case "accounts":
-			var v domainid.Account
+			var v accountRecord
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return fmt.Errorf("memory: decode %s: %w", k, err)
 			}
-			next.accounts[rest] = v
+			v.Account.FailedLoginAttempts = v.FailedLoginAttempts
+			v.Account.LastLoginFailureAt = v.LastLoginFailureAt
+			next.accounts[rest] = v.Account
 		case "groups":
 			var v domainid.Group
 			if err := json.Unmarshal(raw, &v); err != nil {
@@ -226,23 +266,27 @@ func (s *Store) ImportRecords(records map[string][]byte, policyVersion int64) er
 				next.groupMembers[memberKey{gid, aid}] = struct{}{}
 			}
 		case "credentials":
-			var v domainid.Credential
+			var v credentialRecord
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return fmt.Errorf("memory: decode %s: %w", k, err)
 			}
-			next.credentials[rest] = v
+			v.Credential.SecretHash = v.SecretHash
+			next.credentials[rest] = v.Credential
 		case "sessions":
-			var v domainid.Session
+			var v sessionRecord
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return fmt.Errorf("memory: decode %s: %w", k, err)
 			}
-			next.sessions[rest] = v
+			v.Session.TokenHash = v.TokenHash
+			next.sessions[rest] = v.Session
 		case "invitations":
-			var v domainid.Invitation
+			var v invitationRecord
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return fmt.Errorf("memory: decode %s: %w", k, err)
 			}
-			next.invitations[rest] = v
+			v.Invitation.RoleDigest = v.RoleDigest
+			v.Invitation.TokenHash = v.TokenHash
+			next.invitations[rest] = v.Invitation
 		case "scopes":
 			var v authz.ScopeNode
 			if err := json.Unmarshal(raw, &v); err != nil {
@@ -281,6 +325,8 @@ func (s *Store) ImportRecords(records map[string][]byte, policyVersion int64) er
 			next.loginEvents = append(next.loginEvents, v)
 		}
 	}
+	s.root.writeMu.Lock()
+	defer s.root.writeMu.Unlock()
 	s.root.mu.Lock()
 	s.root.cur = next
 	s.root.mu.Unlock()

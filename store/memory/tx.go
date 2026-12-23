@@ -61,13 +61,16 @@ func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (i
 		return 0, err
 	}
 	if s.tx != nil {
-		s.tx.policyVersion++
-		rev := s.tx.policyVersion
-		s.markDirty()
-		if err := fn(s); err != nil {
+		err := s.WithTx(ctx, func(tx store.Store) error {
+			child := tx.(*Store)
+			child.tx.policyVersion++
+			child.markDirty()
+			return fn(child)
+		})
+		if err != nil {
 			return 0, err
 		}
-		return rev, nil
+		return s.tx.policyVersion, nil
 	}
 	s.root.writeMu.Lock()
 	defer s.root.writeMu.Unlock()
