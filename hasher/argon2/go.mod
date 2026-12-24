@@ -8,7 +8,7 @@ require (
 )
 
 require (
-	github.com/fastabc/fastkit v0.1.0-alpha.1 // indirect
+	github.com/fastabc/fastkit v0.1.0-alpha.2 // indirect
 	golang.org/x/sys v0.47.0 // indirect
 )
 

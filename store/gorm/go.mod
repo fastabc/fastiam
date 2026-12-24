@@ -10,7 +10,7 @@ require (
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
-	github.com/fastabc/fastkit v0.1.0-alpha.1 // indirect
+	github.com/fastabc/fastkit v0.1.0-alpha.2 // indirect
 	github.com/glebarez/go-sqlite v1.21.2 // indirect
 	github.com/google/uuid v1.3.0 // indirect
 	github.com/jinzhu/inflection v1.0.0 // indirect

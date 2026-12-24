@@ -5,21 +5,14 @@ GOPRIVATE ?= github.com/fastabc/*
 SUBMODULES := $(patsubst %/go.mod,%,$(wildcard */go.mod */*/go.mod */*/*/go.mod))
 
 check-zero-deps:
-	@mods="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -m all)"; \
-	echo "$$mods"; \
-	count="$$(echo "$$mods" | wc -l | tr -d ' ')"; \
-	if [ "$$count" -ne 2 ]; then \
-		echo "ERROR: root module must have zero third-party deps (expected 2 lines, got $$count)"; \
-		exit 1; \
-	fi
+	@set -eu; mods="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -m -f '{{.Path}}' all)"; \
+	test "$$(printf '%s\n' "$$mods" | LC_ALL=C sort)" = "$$(printf '%s\n' github.com/fastabc/fastiam github.com/fastabc/fastkit)" || \
+	{ printf 'unexpected root module graph:\n%s\n' "$$mods" >&2; exit 1; }
 
 check-no-reverse-deps:
-	@if GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -deps ./... | grep -E 'fastmesh|fastworkq'; then \
-		echo "ERROR: forbidden reverse dependency detected"; \
-		exit 1; \
-	else \
-		echo "OK: no reverse deps"; \
-	fi
+	@set -eu; deps="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -deps ./...)"; \
+	if printf '%s\n' "$$deps" | grep -E '^github\.com/fastabc/(fastmesh|fastworkq|fastui|fastcert|fastdash|fastgate)(/|$$)'; then \
+		echo "ERROR: forbidden reverse dependency" >&2; exit 1; fi
 
 vet-all:
 	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go vet ./...
