@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -104,12 +101,7 @@ func Open(backend Backend, opts ...Option) (*Store, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("%w: kv backend is required", domain.ErrInvalid)
 	}
-	s := &Store{backend: backend, prefix: DefaultPrefix}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
+	s := newStore(backend, opts...)
 	if s.initErr != nil {
 		return nil, s.initErr
 	}
@@ -119,6 +111,10 @@ func Open(backend Backend, opts ...Option) (*Store, error) {
 // NewStore wraps backend as a full 12-port store.Store.
 // Prefer Open when handling untrusted prefixes so validation errors are returned upfront.
 func NewStore(backend Backend, opts ...Option) *Store {
+	return newStore(backend, opts...)
+}
+
+func newStore(backend Backend, opts ...Option) *Store {
 	s := &Store{backend: backend, prefix: DefaultPrefix}
 	for _, opt := range opts {
 		if opt != nil {
@@ -134,212 +130,7 @@ func NewStore(backend Backend, opts ...Option) *Store {
 // Prefix returns the validated KV namespace prefix (always ending with '/').
 func (s *Store) Prefix() string { return s.prefix }
 
-// Close cancels the mirror Watch stream cleanly.
-func (s *Store) Close() error {
-	s.mirrorMu.Lock()
-	s.closed = true
-	cancel := s.mirrorCancel
-	s.mirrorCancel = nil
-	s.mirrorWatch = nil
-	s.mirrorSynced = false
-	s.mirrorMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	return nil
-}
-
 func (s *Store) revKey() string { return s.prefix + policyVersionSuffix }
-
-// WatchRevisions emits the latest stored revision if newer than afterRevision,
-// then streams subsequent bumps. Resume after closure with the last revision
-// received. Backend versions are separate watch cursors.
-func (s *Store) WatchRevisions(ctx context.Context, afterRevision int64) (<-chan int64, error) {
-	if s.initErr != nil {
-		return nil, s.initErr
-	}
-	_, cursor, err := s.readRevision(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	rawCh, err := s.backend.Watch(ctx, s.revKey(), cursor)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	// A bump can leave the backend's bounded history between Get and Watch.
-	// Read again after subscribing and deduplicate queued events below.
-	current, _, err := s.readRevision(ctx)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	out := make(chan int64, 16)
-	if current > afterRevision && current > 0 {
-		out <- current
-		afterRevision = current
-	}
-	go func() {
-		defer close(out)
-		defer cancel()
-		for ev := range rawCh {
-			if ev.Kind != EventPut || ev.Entry.Key != s.revKey() {
-				continue
-			}
-			rev, err := decodeRevision(ev.Entry.Value)
-			if err != nil {
-				return
-			}
-			if rev <= afterRevision {
-				continue
-			}
-			select {
-			case out <- rev:
-				afterRevision = rev
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-	return out, nil
-}
-
-// syncMirror returns a frozen consistent *memstate.State and a snapshot of owned KV versions.
-// While the Watch stream stays healthy, syncMirror drains buffered Watch events in O(1)
-// without calling backend.List. If the Watch stream closes (compaction/overflow), it
-// performs a single List resync and re-establishes Watch.
-func (s *Store) syncMirror(ctx context.Context) (*memstate.State, map[string]int64, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	if s.initErr != nil {
-		return nil, nil, s.initErr
-	}
-
-	s.mirrorMu.Lock()
-	defer s.mirrorMu.Unlock()
-
-	if s.mirrorSynced && s.mirrorWatch != nil {
-		if err := s.drainWatchLocked(); err != nil {
-			s.resetMirrorLocked()
-			return nil, nil, err
-		}
-		if s.mirrorSynced {
-			return s.mirror, maps.Clone(s.mirrorVersions), nil
-		}
-	}
-
-	return s.fullResyncLocked(ctx)
-}
-
-func (s *Store) resetMirrorLocked() {
-	if s.mirrorCancel != nil {
-		s.mirrorCancel()
-		s.mirrorCancel = nil
-	}
-	s.mirrorWatch = nil
-	s.mirrorSynced = false
-}
-
-func (s *Store) drainWatchLocked() error {
-	var working *memstate.State
-	for {
-		select {
-		case ev, ok := <-s.mirrorWatch:
-			if !ok {
-				s.resetMirrorLocked()
-				return nil
-			}
-			if !strings.HasPrefix(ev.Entry.Key, s.prefix) {
-				continue
-			}
-			rel := strings.TrimPrefix(ev.Entry.Key, s.prefix)
-			if !isOwnedRelKey(rel) {
-				continue
-			}
-			if working == nil {
-				working = s.mirror.CloneShallow()
-			}
-			deleted := ev.Kind == EventDelete
-			if err := applyKVRecord(working, rel, ev.Entry.Value, deleted); err != nil {
-				return err
-			}
-			if deleted {
-				delete(s.mirrorVersions, ev.Entry.Key)
-			} else {
-				s.mirrorVersions[ev.Entry.Key] = ev.Entry.Version
-			}
-		default:
-			if working != nil {
-				working.Freeze()
-				s.mirror = working
-			}
-			return nil
-		}
-	}
-}
-
-func (s *Store) fullResyncLocked(ctx context.Context) (*memstate.State, map[string]int64, error) {
-	s.resetMirrorLocked()
-	entries, err := s.backend.List(ctx, s.prefix)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	next := memstate.New()
-	hasExplicitScopes := false
-	for _, e := range entries {
-		rel := strings.TrimPrefix(e.Key, s.prefix)
-		if isOwnedRelKey(rel) && strings.HasPrefix(rel, "scopes/") {
-			hasExplicitScopes = true
-			break
-		}
-	}
-	if hasExplicitScopes {
-		next.Scopes = make(map[string]authz.ScopeNode)
-		next.ScopeDeletedEpoch = make(map[string]int64)
-	}
-
-	versions := make(map[string]int64, len(entries))
-	var maxVer int64
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Key < entries[j].Key })
-	for _, e := range entries {
-		if e.Version > maxVer {
-			maxVer = e.Version
-		}
-		rel := strings.TrimPrefix(e.Key, s.prefix)
-		if !isOwnedRelKey(rel) {
-			continue
-		}
-		versions[e.Key] = e.Version
-		if err := applyKVRecord(next, rel, e.Value, false); err != nil {
-			return nil, nil, err
-		}
-	}
-	next.Freeze()
-
-	if !s.closed {
-		wctx, cancel := context.WithCancel(context.Background())
-		ch, err := s.backend.Watch(wctx, s.prefix, maxVer)
-		if err != nil {
-			cancel()
-			return nil, nil, err
-		}
-		s.mirror = next
-		s.mirrorVersions = versions
-		s.mirrorWatch = ch
-		s.mirrorCancel = cancel
-		s.mirrorSynced = true
-		// Drain any concurrent events committed between List and Watch.
-		if err := s.drainWatchLocked(); err != nil {
-			s.resetMirrorLocked()
-			return nil, nil, err
-		}
-		return s.mirror, maps.Clone(s.mirrorVersions), nil
-	}
-	return next, versions, nil
-}
 
 func (s *Store) readOp(ctx context.Context, fn func(store.Store) error) error {
 	snap, _, err := s.syncMirror(ctx)
@@ -349,7 +140,15 @@ func (s *Store) readOp(ctx context.Context, fn func(store.Store) error) error {
 	return fn(&kvTx{st: snap, readOnly: true})
 }
 
-func (s *Store) writeOp(ctx context.Context, policyMode int, fn func(store.Store) error) (int64, error) {
+type writeMode uint8
+
+const (
+	writeRegular writeMode = iota
+	writePolicyTx
+	writePolicyFence
+)
+
+func (s *Store) writeOp(ctx context.Context, mode writeMode, fn func(store.Store) error) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -376,13 +175,13 @@ func (s *Store) writeOp(ctx context.Context, policyMode int, fn func(store.Store
 		txStore    *kvTx
 		rev        int64
 	)
-	switch policyMode {
-	case 1: // WithPolicyTx
+	switch mode {
+	case writePolicyTx:
 		base := draft.PolicyVersion
 		draft.PolicyVersion++
 		rev = draft.PolicyVersion
 		txStore = &kvTx{st: draft, fenceDirty: &fenceDirty, fenceBase: base, hasFence: true, onChange: hook}
-	case 2: // WithPolicyFence
+	case writePolicyFence:
 		base := draft.PolicyVersion
 		txStore = &kvTx{st: draft, fenceDirty: &fenceDirty, fenceBase: base, hasFence: true, onChange: hook}
 	default: // WithTx / single write
@@ -395,7 +194,7 @@ func (s *Store) writeOp(ctx context.Context, policyMode int, fn func(store.Store
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if policyMode == 2 && fenceDirty {
+	if mode == writePolicyFence && fenceDirty {
 		draft.PolicyVersion++
 		rev = draft.PolicyVersion
 	}
@@ -421,8 +220,8 @@ func (s *Store) writeOp(ctx context.Context, policyMode int, fn func(store.Store
 			delete(expected, fullKey)
 		}
 	}
-	if policyMode != 0 || draft.PolicyVersion != baseState.PolicyVersion {
-		if policyMode == 1 || draft.PolicyVersion != baseState.PolicyVersion || len(changes) > 0 {
+	if mode != writeRegular || draft.PolicyVersion != baseState.PolicyVersion {
+		if mode == writePolicyTx || draft.PolicyVersion != baseState.PolicyVersion || len(changes) > 0 {
 			expected[s.revKey()] = baseVersions[s.revKey()]
 		}
 		if draft.PolicyVersion != baseState.PolicyVersion {
@@ -445,7 +244,7 @@ func (s *Store) writeOp(ctx context.Context, policyMode int, fn func(store.Store
 }
 
 func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
-	_, err := s.writeOp(ctx, 0, fn)
+	_, err := s.writeOp(ctx, writeRegular, fn)
 	return err
 }
 
@@ -454,11 +253,11 @@ func (s *Store) WithSnapshot(ctx context.Context, fn func(store.Store) error) er
 }
 
 func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (int64, error) {
-	return s.writeOp(ctx, 1, fn)
+	return s.writeOp(ctx, writePolicyTx, fn)
 }
 
 func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error) (int64, error) {
-	return s.writeOp(ctx, 2, fn)
+	return s.writeOp(ctx, writePolicyFence, fn)
 }
 
 func (s *Store) readRevision(ctx context.Context) (revision, cursor int64, err error) {
@@ -639,7 +438,7 @@ func (s *Store) AppendLoginEvent(ctx context.Context, ev domainaudit.LoginEvent)
 // --- Delegated 12-port methods ---
 
 func (s *Store) CreateRealm(ctx context.Context, r domainid.Realm) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateRealm(ctx, r) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateRealm(ctx, r) })
 	return err
 }
 func (s *Store) GetRealm(ctx context.Context, id string) (out domainid.Realm, err error) {
@@ -651,16 +450,16 @@ func (s *Store) ListRealms(ctx context.Context) (out []domainid.Realm, err error
 	return
 }
 func (s *Store) UpdateRealm(ctx context.Context, r domainid.Realm) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpdateRealm(ctx, r) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpdateRealm(ctx, r) })
 	return err
 }
 func (s *Store) DeleteRealm(ctx context.Context, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteRealm(ctx, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteRealm(ctx, id) })
 	return err
 }
 
 func (s *Store) CreateClient(ctx context.Context, c domainid.Client) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateClient(ctx, c) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateClient(ctx, c) })
 	return err
 }
 func (s *Store) GetClient(ctx context.Context, realmID, id string) (out domainid.Client, err error) {
@@ -676,24 +475,24 @@ func (s *Store) ListClients(ctx context.Context, realmID string) (out []domainid
 	return
 }
 func (s *Store) UpdateClient(ctx context.Context, c domainid.Client) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpdateClient(ctx, c) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpdateClient(ctx, c) })
 	return err
 }
 func (s *Store) DeleteClient(ctx context.Context, realmID, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteClient(ctx, realmID, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteClient(ctx, realmID, id) })
 	return err
 }
 
 func (s *Store) CreateOAuthAuthCode(ctx context.Context, c domainid.OAuthAuthCode) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateOAuthAuthCode(ctx, c) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateOAuthAuthCode(ctx, c) })
 	return err
 }
 func (s *Store) ConsumeOAuthAuthCode(ctx context.Context, h string, now time.Time) (out domainid.OAuthAuthCode, err error) {
-	_, err = s.writeOp(ctx, 0, func(m store.Store) error { out, err = m.ConsumeOAuthAuthCode(ctx, h, now); return err })
+	_, err = s.writeOp(ctx, writeRegular, func(m store.Store) error { out, err = m.ConsumeOAuthAuthCode(ctx, h, now); return err })
 	return
 }
 func (s *Store) CreateOAuthAccessToken(ctx context.Context, t domainid.OAuthAccessToken) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateOAuthAccessToken(ctx, t) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateOAuthAccessToken(ctx, t) })
 	return err
 }
 func (s *Store) GetOAuthAccessToken(ctx context.Context, h string) (out domainid.OAuthAccessToken, err error) {
@@ -701,12 +500,12 @@ func (s *Store) GetOAuthAccessToken(ctx context.Context, h string) (out domainid
 	return
 }
 func (s *Store) RevokeOAuthAccessToken(ctx context.Context, h string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.RevokeOAuthAccessToken(ctx, h) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.RevokeOAuthAccessToken(ctx, h) })
 	return err
 }
 
 func (s *Store) UpsertIdentityProvider(ctx context.Context, p domainid.IdentityProvider) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpsertIdentityProvider(ctx, p) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpsertIdentityProvider(ctx, p) })
 	return err
 }
 func (s *Store) GetIdentityProvider(ctx context.Context, realmID, id string) (out domainid.IdentityProvider, err error) {
@@ -718,11 +517,11 @@ func (s *Store) ListIdentityProviders(ctx context.Context, realmID string) (out 
 	return
 }
 func (s *Store) DeleteIdentityProvider(ctx context.Context, realmID, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteIdentityProvider(ctx, realmID, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteIdentityProvider(ctx, realmID, id) })
 	return err
 }
 func (s *Store) UpsertExternalIdentity(ctx context.Context, ext domainid.ExternalIdentity) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpsertExternalIdentity(ctx, ext) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpsertExternalIdentity(ctx, ext) })
 	return err
 }
 func (s *Store) GetExternalIdentity(ctx context.Context, r, p, i, sub string) (out domainid.ExternalIdentity, err error) {
@@ -734,12 +533,12 @@ func (s *Store) ListExternalIdentitiesByAccount(ctx context.Context, r, accountI
 	return
 }
 func (s *Store) DeleteExternalIdentity(ctx context.Context, r, accountID, p, i, sub string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteExternalIdentity(ctx, r, accountID, p, i, sub) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteExternalIdentity(ctx, r, accountID, p, i, sub) })
 	return err
 }
 
 func (s *Store) CreateAccount(ctx context.Context, a domainid.Account) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateAccount(ctx, a) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateAccount(ctx, a) })
 	return err
 }
 func (s *Store) GetAccount(ctx context.Context, realmID, id string) (out domainid.Account, err error) {
@@ -771,35 +570,35 @@ func (s *Store) PageAccounts(ctx context.Context, f store.AccountFilter) (out do
 	return
 }
 func (s *Store) UpdateAccount(ctx context.Context, a domainid.Account) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpdateAccount(ctx, a) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpdateAccount(ctx, a) })
 	return err
 }
 func (s *Store) SetAccountLastLogin(ctx context.Context, r, id string, at time.Time, ip, method string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.SetAccountLastLogin(ctx, r, id, at, ip, method) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.SetAccountLastLogin(ctx, r, id, at, ip, method) })
 	return err
 }
 func (s *Store) SetAccountLoginAttempts(ctx context.Context, r, id string, fail int, fa, lu *time.Time) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.SetAccountLoginAttempts(ctx, r, id, fail, fa, lu) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.SetAccountLoginAttempts(ctx, r, id, fail, fa, lu) })
 	return err
 }
 func (s *Store) DeleteAccount(ctx context.Context, r, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteAccount(ctx, r, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteAccount(ctx, r, id) })
 	return err
 }
 func (s *Store) PutPasswordReset(ctx context.Context, reset domainid.PasswordReset) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.PutPasswordReset(ctx, reset) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.PutPasswordReset(ctx, reset) })
 	return err
 }
 func (s *Store) ConsumePasswordReset(ctx context.Context, r, h string, now time.Time) (out string, err error) {
-	_, err = s.writeOp(ctx, 0, func(m store.Store) error { out, err = m.ConsumePasswordReset(ctx, r, h, now); return err })
+	_, err = s.writeOp(ctx, writeRegular, func(m store.Store) error { out, err = m.ConsumePasswordReset(ctx, r, h, now); return err })
 	return
 }
 func (s *Store) DeletePasswordResets(ctx context.Context, r, a string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeletePasswordResets(ctx, r, a) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeletePasswordResets(ctx, r, a) })
 	return err
 }
 func (s *Store) CreateGroup(ctx context.Context, g domainid.Group) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateGroup(ctx, g) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateGroup(ctx, g) })
 	return err
 }
 func (s *Store) GetGroup(ctx context.Context, r, id string) (out domainid.Group, err error) {
@@ -811,19 +610,19 @@ func (s *Store) ListGroups(ctx context.Context, f store.GroupFilter) (out []doma
 	return
 }
 func (s *Store) UpdateGroup(ctx context.Context, g domainid.Group) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpdateGroup(ctx, g) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpdateGroup(ctx, g) })
 	return err
 }
 func (s *Store) DeleteGroup(ctx context.Context, r, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteGroup(ctx, r, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteGroup(ctx, r, id) })
 	return err
 }
 func (s *Store) AddGroupMember(ctx context.Context, r, g, a string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.AddGroupMember(ctx, r, g, a) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.AddGroupMember(ctx, r, g, a) })
 	return err
 }
 func (s *Store) RemoveGroupMember(ctx context.Context, r, g, a string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.RemoveGroupMember(ctx, r, g, a) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.RemoveGroupMember(ctx, r, g, a) })
 	return err
 }
 func (s *Store) ListGroupMemberIDs(ctx context.Context, r, g string) (out []string, err error) {
@@ -832,11 +631,11 @@ func (s *Store) ListGroupMemberIDs(ctx context.Context, r, g string) (out []stri
 }
 
 func (s *Store) CreateCredential(ctx context.Context, c domainid.Credential) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateCredential(ctx, c) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateCredential(ctx, c) })
 	return err
 }
 func (s *Store) UpsertCredential(ctx context.Context, c domainid.Credential) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpsertCredential(ctx, c) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpsertCredential(ctx, c) })
 	return err
 }
 func (s *Store) GetCredential(ctx context.Context, r, id string) (out domainid.Credential, err error) {
@@ -848,24 +647,24 @@ func (s *Store) ListCredentials(ctx context.Context, r, a string, t domainid.Cre
 	return
 }
 func (s *Store) UpdateCredential(ctx context.Context, c domainid.Credential) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpdateCredential(ctx, c) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpdateCredential(ctx, c) })
 	return err
 }
 func (s *Store) TouchCredentialUsage(ctx context.Context, id string, at, cutoff time.Time) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.TouchCredentialUsage(ctx, id, at, cutoff) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.TouchCredentialUsage(ctx, id, at, cutoff) })
 	return err
 }
 func (s *Store) RevokeCredential(ctx context.Context, r, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.RevokeCredential(ctx, r, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.RevokeCredential(ctx, r, id) })
 	return err
 }
 func (s *Store) DeleteCredential(ctx context.Context, r, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteCredential(ctx, r, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteCredential(ctx, r, id) })
 	return err
 }
 
 func (s *Store) CreateSession(ctx context.Context, sess domainid.Session) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateSession(ctx, sess) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateSession(ctx, sess) })
 	return err
 }
 func (s *Store) GetSession(ctx context.Context, r, id string) (out domainid.Session, err error) {
@@ -877,29 +676,29 @@ func (s *Store) ListAccountSessions(ctx context.Context, r, a string) (out []dom
 	return
 }
 func (s *Store) RevokeSession(ctx context.Context, r, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.RevokeSession(ctx, r, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.RevokeSession(ctx, r, id) })
 	return err
 }
 func (s *Store) RevokeAllAccountSessions(ctx context.Context, r, a string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.RevokeAllAccountSessions(ctx, r, a) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.RevokeAllAccountSessions(ctx, r, a) })
 	return err
 }
 func (s *Store) PruneExpiredSessions(ctx context.Context, before time.Time) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.PruneExpiredSessions(ctx, before) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.PruneExpiredSessions(ctx, before) })
 	return err
 }
 
 func (s *Store) RevokeAccountAuthTokens(ctx context.Context, r, a string) (out int64, err error) {
-	_, err = s.writeOp(ctx, 0, func(m store.Store) error { out, err = m.RevokeAccountAuthTokens(ctx, r, a); return err })
+	_, err = s.writeOp(ctx, writeRegular, func(m store.Store) error { out, err = m.RevokeAccountAuthTokens(ctx, r, a); return err })
 	return
 }
 func (s *Store) PruneExpiredAuthTokens(ctx context.Context, before time.Time) (out int64, err error) {
-	_, err = s.writeOp(ctx, 0, func(m store.Store) error { out, err = m.PruneExpiredAuthTokens(ctx, before); return err })
+	_, err = s.writeOp(ctx, writeRegular, func(m store.Store) error { out, err = m.PruneExpiredAuthTokens(ctx, before); return err })
 	return
 }
 
 func (s *Store) CreateInvitation(ctx context.Context, inv domainid.Invitation) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateInvitation(ctx, inv) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateInvitation(ctx, inv) })
 	return err
 }
 func (s *Store) GetInvitation(ctx context.Context, r, id string) (out domainid.Invitation, err error) {
@@ -915,24 +714,24 @@ func (s *Store) PageInvitations(ctx context.Context, f store.InvitationFilter, n
 	return
 }
 func (s *Store) ConsumeInvitation(ctx context.Context, inv domainid.Invitation, now time.Time) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.ConsumeInvitation(ctx, inv, now) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.ConsumeInvitation(ctx, inv, now) })
 	return err
 }
 func (s *Store) RevokeInvitation(ctx context.Context, inv domainid.Invitation, now time.Time) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.RevokeInvitation(ctx, inv, now) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.RevokeInvitation(ctx, inv, now) })
 	return err
 }
 func (s *Store) RevokePendingAccountInvitations(ctx context.Context, r, a, e string, now time.Time) (out int64, err error) {
-	_, err = s.writeOp(ctx, 0, func(m store.Store) error { out, err = m.RevokePendingAccountInvitations(ctx, r, a, e, now); return err })
+	_, err = s.writeOp(ctx, writeRegular, func(m store.Store) error { out, err = m.RevokePendingAccountInvitations(ctx, r, a, e, now); return err })
 	return
 }
 func (s *Store) PruneExpiredInvitations(ctx context.Context, before time.Time) (out int64, err error) {
-	_, err = s.writeOp(ctx, 0, func(m store.Store) error { out, err = m.PruneExpiredInvitations(ctx, before); return err })
+	_, err = s.writeOp(ctx, writeRegular, func(m store.Store) error { out, err = m.PruneExpiredInvitations(ctx, before); return err })
 	return
 }
 
 func (s *Store) CreateScopeNode(ctx context.Context, n authz.ScopeNode) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateScopeNode(ctx, n) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateScopeNode(ctx, n) })
 	return err
 }
 func (s *Store) GetScopeNode(ctx context.Context, id string) (out authz.ScopeNode, err error) {
@@ -948,28 +747,28 @@ func (s *Store) ListScopeNodes(ctx context.Context, f store.ScopeFilter) (out []
 	return
 }
 func (s *Store) UpdateScopeNode(ctx context.Context, n authz.ScopeNode) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpdateScopeNode(ctx, n) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpdateScopeNode(ctx, n) })
 	return err
 }
 func (s *Store) MoveScopeSubtree(ctx context.Context, nodeID, newParentID string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.MoveScopeSubtree(ctx, nodeID, newParentID) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.MoveScopeSubtree(ctx, nodeID, newParentID) })
 	return err
 }
 func (s *Store) SoftDeleteScopeNode(ctx context.Context, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.SoftDeleteScopeNode(ctx, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.SoftDeleteScopeNode(ctx, id) })
 	return err
 }
 func (s *Store) RestoreScopeNode(ctx context.Context, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.RestoreScopeNode(ctx, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.RestoreScopeNode(ctx, id) })
 	return err
 }
 func (s *Store) PurgeScopeNode(ctx context.Context, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.PurgeScopeNode(ctx, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.PurgeScopeNode(ctx, id) })
 	return err
 }
 
 func (s *Store) UpsertRole(ctx context.Context, r authz.PolicyRole) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.UpsertRole(ctx, r) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpsertRole(ctx, r) })
 	return err
 }
 func (s *Store) GetRole(ctx context.Context, id string) (out authz.PolicyRole, err error) {
@@ -981,11 +780,11 @@ func (s *Store) ListRoles(ctx context.Context, f store.RoleFilter) (out []authz.
 	return
 }
 func (s *Store) DeleteRole(ctx context.Context, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteRole(ctx, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteRole(ctx, id) })
 	return err
 }
 func (s *Store) CreateBinding(ctx context.Context, b authz.PolicyBinding) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateBinding(ctx, b) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateBinding(ctx, b) })
 	return err
 }
 func (s *Store) GetBinding(ctx context.Context, id string) (out authz.PolicyBinding, err error) {
@@ -1005,11 +804,11 @@ func (s *Store) PageBindings(ctx context.Context, f store.BindingFilter) (out do
 	return
 }
 func (s *Store) DeleteBinding(ctx context.Context, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteBinding(ctx, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteBinding(ctx, id) })
 	return err
 }
 func (s *Store) CreateGrant(ctx context.Context, g authz.ResourceGrant) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.CreateGrant(ctx, g) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateGrant(ctx, g) })
 	return err
 }
 func (s *Store) GetGrant(ctx context.Context, id string) (out authz.ResourceGrant, err error) {
@@ -1025,7 +824,7 @@ func (s *Store) PageGrants(ctx context.Context, f store.GrantFilter) (out domain
 	return
 }
 func (s *Store) DeleteGrant(ctx context.Context, id string) error {
-	_, err := s.writeOp(ctx, 0, func(m store.Store) error { return m.DeleteGrant(ctx, id) })
+	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.DeleteGrant(ctx, id) })
 	return err
 }
 
@@ -1034,7 +833,7 @@ func (s *Store) PageAudits(ctx context.Context, f store.AuditEventFilter) (out d
 	return
 }
 func (s *Store) PruneAudits(ctx context.Context, before time.Time) (out int64, err error) {
-	_, err = s.writeOp(ctx, 0, func(m store.Store) error { out, err = m.PruneAudits(ctx, before); return err })
+	_, err = s.writeOp(ctx, writeRegular, func(m store.Store) error { out, err = m.PruneAudits(ctx, before); return err })
 	return
 }
 func (s *Store) PageLoginEvents(ctx context.Context, f store.LoginEventFilter) (out domain.Page[domainaudit.LoginEvent], err error) {
@@ -1042,9 +841,6 @@ func (s *Store) PageLoginEvents(ctx context.Context, f store.LoginEventFilter) (
 	return
 }
 func (s *Store) PruneLoginEvents(ctx context.Context, before time.Time) (out int64, err error) {
-	_, err = s.writeOp(ctx, 0, func(m store.Store) error { out, err = m.PruneLoginEvents(ctx, before); return err })
+	_, err = s.writeOp(ctx, writeRegular, func(m store.Store) error { out, err = m.PruneLoginEvents(ctx, before); return err })
 	return
 }
-
-// Unused import guard when slices isn't referenced directly.
-var _ = slices.Clone[[]byte]

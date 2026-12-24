@@ -19,145 +19,23 @@ import (
 	"github.com/fastabc/fastiam/store/storetest"
 )
 
+// openTestStore checks constructor errors while leaving backend ownership with
+// the calling test (some tests intentionally share a backend across stores).
+func openTestStore(t *testing.T, backend kv.Backend, opts ...kv.Option) *kv.Store {
+	t.Helper()
+	st, err := kv.Open(backend, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
 func TestKVStoreConformance(t *testing.T) {
 	storetest.Run(t, func(t *testing.T) store.Store {
-		st := kv.NewStore(kv.NewMemoryBackend())
+		st := openTestStore(t, kv.NewMemoryBackend())
 		t.Cleanup(func() { _ = st.Close() })
 		return st
 	})
-}
-
-func TestKVStoreWatchRevisions(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	st, err := kv.Open(kv.NewMemoryBackend(), kv.WithPrefix("mesh/iam"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	ch, err := st.WatchRevisions(ctx, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rev, err := st.WithPolicyTx(ctx, func(store.Store) error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case got := <-ch:
-		if got != rev {
-			t.Fatalf("watch got revision %d, want %d", got, rev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for policy revision watch event")
-	}
-}
-
-func TestKVWatchResumesFromPolicyRevision(t *testing.T) {
-	ctx := t.Context()
-	st := kv.NewStore(kv.NewMemoryBackend())
-	defer st.Close()
-	if err := st.CreateRealm(ctx, domainid.Realm{ID: "app"}); err != nil {
-		t.Fatal(err)
-	}
-	rev, err := st.BumpPolicyVersion(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ch, err := st.WatchRevisions(ctx, rev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next, err := st.BumpPolicyVersion(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case got := <-ch:
-		if got != next {
-			t.Fatalf("watch resumed after %d with %d, want %d", rev, got, next)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("missing policy revision")
-	}
-}
-
-type delayedWatchBackend struct{ *kv.MemoryBackend }
-
-func (b delayedWatchBackend) Watch(ctx context.Context, prefix string, cursor int64) (<-chan kv.WatchEvent, error) {
-	if prefix == "iam/meta/policy_version" {
-		// A policy change between reading the cursor and subscribing can fall
-		// out of the shared history before the subscription is registered.
-		if _, err := kv.NewStore(b.MemoryBackend).BumpPolicyVersion(ctx); err != nil {
-			return nil, err
-		}
-		for i := range 1025 {
-			k := fmt.Sprintf("other/key_%d", i)
-			if err := b.CommitCAS(ctx, "other/", map[string]int64{k: 0}, map[string][]byte{k: []byte("busy")}); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return b.MemoryBackend.Watch(ctx, prefix, cursor)
-}
-
-func TestKVWatchCatchesChangesDuringSubscription(t *testing.T) {
-	ctx := t.Context()
-	st := kv.NewStore(delayedWatchBackend{kv.NewMemoryBackend()})
-	defer st.Close()
-	prev, err := st.BumpPolicyVersion(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ch, err := st.WatchRevisions(ctx, prev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case rev := <-ch:
-		if rev != prev+1 {
-			t.Fatalf("got %d, want %d", rev, prev+1)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("missed revision while subscribing")
-	}
-}
-
-func TestKVSlowWatcherCanResume(t *testing.T) {
-	ctx := t.Context()
-	st := kv.NewStore(kv.NewMemoryBackend())
-	defer st.Close()
-	ch, err := st.WatchRevisions(ctx, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var latest int64
-	for range 128 {
-		latest, err = st.BumpPolicyVersion(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	timeout := time.After(time.Second)
-	var last int64
-	for last < latest {
-		select {
-		case rev, ok := <-ch:
-			if !ok {
-				ch, err = st.WatchRevisions(ctx, last)
-				if err != nil {
-					t.Fatal(err)
-				}
-				continue
-			}
-			if rev <= last {
-				t.Fatalf("watch moved from %d to %d", last, rev)
-			}
-			last = rev
-		case <-timeout:
-			t.Fatalf("watch stalled at %d of %d without closing", last, latest)
-		}
-	}
 }
 
 func TestMemoryBackendCommitCASIsAtomicAndKeySetScoped(t *testing.T) {
@@ -210,7 +88,7 @@ func TestKVRejectsInvalidRevision(t *testing.T) {
 		if err := b.CommitCAS(ctx, "iam/", map[string]int64{"iam/meta/policy_version": 0}, map[string][]byte{"iam/meta/policy_version": raw}); err != nil {
 			t.Fatal(err)
 		}
-		st := kv.NewStore(b)
+		st := openTestStore(t, b)
 		if _, err := st.PolicyVersion(ctx); err == nil {
 			t.Error("malformed revision accepted")
 		}
@@ -227,7 +105,7 @@ func TestKVRejectsInvalidRevision(t *testing.T) {
 func TestKVConcurrentPolicyChangeAbortsStaleWriter(t *testing.T) {
 	ctx := t.Context()
 	b := kv.NewMemoryBackend()
-	first, second := kv.NewStore(b), kv.NewStore(b)
+	first, second := openTestStore(t, b), openTestStore(t, b)
 	defer first.Close()
 	defer second.Close()
 	rm := domainid.Realm{ID: "app", Name: "App", Enabled: true, RootScopeID: authz.RootScopeID}
@@ -343,6 +221,55 @@ func TestKVPrefixValidationAndOpen(t *testing.T) {
 	}
 }
 
+// NewStore is a public compatibility constructor, unlike Open it defers
+// validation errors to operations. Keep its historical error precedence.
+func TestKVOpenAndNewStoreValidationErrors(t *testing.T) {
+	ctx := t.Context()
+	invalidPrefix := kv.WithPrefix("/bad")
+	_, prefixErr := kv.ValidatePrefix("/bad")
+	_, backendErr := kv.Open(nil)
+	if prefixErr == nil || backendErr == nil || prefixErr.Error() == backendErr.Error() {
+		t.Fatalf("expected distinct invalid-prefix and nil-backend errors: %v, %v", prefixErr, backendErr)
+	}
+	for _, tc := range []struct {
+		name    string
+		backend kv.Backend
+		opts    []kv.Option
+		openErr error
+		newErr  error
+	}{
+		{"backend", nil, nil, backendErr, backendErr},
+		{"prefix", kv.NewMemoryBackend(), []kv.Option{invalidPrefix}, prefixErr, prefixErr},
+		{"both", nil, []kv.Option{invalidPrefix}, backendErr, prefixErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := kv.Open(tc.backend, tc.opts...)
+			if st != nil || !errors.Is(err, domain.ErrInvalid) || err.Error() != tc.openErr.Error() {
+				t.Fatalf("Open: %v, %v; want %v", st, err, tc.openErr)
+			}
+			compat := kv.NewStore(tc.backend, tc.opts...)
+			defer compat.Close()
+			if _, err := compat.PolicyVersion(ctx); !errors.Is(err, domain.ErrInvalid) || err.Error() != tc.newErr.Error() {
+				t.Fatalf("NewStore read: %v, want %v", err, tc.newErr)
+			}
+			if err := compat.WithTx(ctx, func(store.Store) error {
+				t.Fatal("invalid store invoked transaction callback")
+				return nil
+			}); !errors.Is(err, domain.ErrInvalid) || err.Error() != tc.newErr.Error() {
+				t.Fatalf("NewStore write: %v, want %v", err, tc.newErr)
+			}
+		})
+	}
+	compat := kv.NewStore(kv.NewMemoryBackend(), nil, kv.WithPrefix("custom"))
+	defer compat.Close()
+	if compat.Prefix() != "custom/" {
+		t.Fatalf("NewStore prefix = %q", compat.Prefix())
+	}
+	if err := compat.CreateRealm(ctx, domainid.Realm{ID: "compat"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type countingBackend struct {
 	kv.Backend
 	lists atomic.Int64
@@ -416,7 +343,7 @@ func TestKVHotPathO1WithTenThousandAudits(t *testing.T) {
 
 func TestKVReadOnlySnapshotRejectsWrites(t *testing.T) {
 	ctx := t.Context()
-	st := kv.NewStore(kv.NewMemoryBackend())
+	st := openTestStore(t, kv.NewMemoryBackend())
 	defer st.Close()
 	err := st.WithSnapshot(ctx, func(tx store.Store) error {
 		if err := tx.CreateRealm(ctx, domainid.Realm{ID: "blocked"}); !errors.Is(err, store.ErrReadOnlySnapshot) {
