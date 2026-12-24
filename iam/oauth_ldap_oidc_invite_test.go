@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -19,11 +20,11 @@ import (
 	"github.com/fastabc/fastiam/authkit/oauth2"
 	"github.com/fastabc/fastiam/authkit/totp"
 
-	identity "github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	identity "github.com/fastabc/fastiam/iam"
 	storage "github.com/fastabc/fastiam/store"
 )
 
@@ -369,8 +370,38 @@ func TestOIDCServerAuthCodePKCEConsentRevokeAndGuards(t *testing.T) {
 	doc := oidc.DiscoveryDocument("https://iam.example.com", domainid.SystemRealmID)
 	if doc.Issuer != "https://iam.example.com/api/v1/realms/system" ||
 		doc.AuthorizationEndpoint != "https://iam.example.com/api/v1/realms/system/auth/oauth2/authorize" ||
-		doc.TokenEndpoint != "https://iam.example.com/api/v1/realms/system/auth/oauth2/token" {
+		doc.TokenEndpoint != "https://iam.example.com/api/v1/realms/system/auth/oauth2/token" ||
+		doc.UserInfoEndpoint != "https://iam.example.com/api/v1/realms/system/auth/oauth2/userinfo" ||
+		doc.RevocationEndpoint != "https://iam.example.com/api/v1/realms/system/auth/oauth2/revoke" {
 		t.Fatalf("DiscoveryDocument: %+v", doc)
+	}
+
+	// The metadata is a host authorization-server template, not an OP
+	// configuration. Retain the host paths and advertise only supported grants
+	// and built-in account-information scopes.
+	metadata, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(metadata, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"response_types_supported":              `["code"]`,
+		"grant_types_supported":                 `["authorization_code"]`,
+		"code_challenge_methods_supported":      `["S256"]`,
+		"token_endpoint_auth_methods_supported": `["client_secret_post","client_secret_basic","none"]`,
+		"scopes_supported":                      `["profile","email"]`,
+	} {
+		if got := string(fields[key]); got != want {
+			t.Errorf("metadata %s = %s, want %s", key, got, want)
+		}
+	}
+	for _, key := range []string{"subject_types_supported", "id_token_signing_alg_values_supported", "jwks_uri"} {
+		if _, ok := fields[key]; ok {
+			t.Errorf("OAuth metadata must not advertise unsupported OP capability %q", key)
+		}
 	}
 
 	// Confidential client requiring PKCE + error guards.
@@ -437,7 +468,23 @@ func TestOIDCServerAuthCodePKCEConsentRevokeAndGuards(t *testing.T) {
 		ClientID: cli.ID, ClientSecret: secret, CodeVerifier: pkce.Verifier,
 	})
 	if err != nil || tokRes.AccessToken == "" {
-		t.Fatalf("ExchangeCode: %+v err=%v", tokRes, err)
+		t.Fatalf("ExchangeCode failed: %v", err)
+	}
+	// Retain existing client scopes without promising a local OIDC ID token.
+	// The actual exchange is an OAuth access-token response, and the internal
+	// account key is not serialized into it.
+	exchange, err := json.Marshal(tokRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tokenFields map[string]json.RawMessage
+	if err := json.Unmarshal(exchange, &tokenFields); err != nil {
+		t.Fatal(err)
+	}
+	if len(tokenFields) != 4 || string(tokenFields["token_type"]) != `"Bearer"` ||
+		string(tokenFields["scope"]) != `"openid email"` ||
+		string(tokenFields["expires_in"]) != "900" || len(tokenFields["access_token"]) == 0 {
+		t.Fatal("unexpected OAuth access-token response contract")
 	}
 	if _, err := oidc.ExchangeCode(ctx, domainid.SystemRealmID, identity.TokenExchangeRequest{
 		GrantType: "authorization_code", Code: authCode, RedirectURI: "https://portal.example.com/cb",
@@ -828,8 +875,12 @@ func TestInvitationAuditSinkReadsCommittedSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Revoke(admin, domainid.SystemRealmID, next.ID); err != nil { t.Fatal(err) }
-	if err := svc.Revoke(admin, domainid.SystemRealmID, next.ID); err == nil { t.Fatal("duplicate revoke unexpectedly accepted") }
+	if err := svc.Revoke(admin, domainid.SystemRealmID, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Revoke(admin, domainid.SystemRealmID, next.ID); err == nil {
+		t.Fatal("duplicate revoke unexpectedly accepted")
+	}
 	wantActions := strings.Join([]string{domainaudit.ActionInvitationCreate, domainaudit.ActionInvitationReissue, domainaudit.ActionInvitationRevoke}, ",")
 	if strings.Join(actions, ",") != wantActions || len(seen) != 3 || seen[0] != inv.ID || seen[1] != next.ID || seen[2] != next.ID {
 		t.Fatalf("wrong commit notifications %v", seen)

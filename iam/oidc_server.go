@@ -25,7 +25,9 @@ const (
 	oidcAccessTokenTTL = 15 * time.Minute
 )
 
-// OIDCDiscovery is the RFC 8414 / OpenID Connect Discovery 1.0 metadata document for a Realm.
+// OIDCDiscovery describes an embedded Realm's OAuth 2.0 authorization service.
+// Despite its historical name, this is not an OpenID Connect Provider discovery
+// document: the local service does not issue ID tokens or publish signing keys.
 type OIDCDiscovery struct {
 	Issuer                            string   `json:"issuer"`
 	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
@@ -37,10 +39,12 @@ type OIDCDiscovery struct {
 	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported"`
 	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
 	ScopesSupported                   []string `json:"scopes_supported"`
-	SubjectTypesSupported             []string `json:"subject_types_supported"`
+	// SubjectTypesSupported is retained for hosts that extend the document.
+	// The embedded OAuth service does not populate this OIDC-specific field.
+	SubjectTypesSupported []string `json:"subject_types_supported,omitempty"`
 }
 
-// AuthorizeRequest represents an OAuth2/OIDC /authorize request parameters.
+// AuthorizeRequest represents OAuth 2.0 authorization request parameters.
 type AuthorizeRequest struct {
 	ClientID            string
 	RedirectURI         string
@@ -71,7 +75,8 @@ type TokenExchangeRequest struct {
 	CodeVerifier string
 }
 
-// OIDCTokenResponse is returned by OIDCServer.ExchangeCode.
+// OIDCTokenResponse is an opaque OAuth 2.0 access-token response returned by
+// OIDCServer.ExchangeCode or ExchangeClientCredentials. It contains no ID token.
 type OIDCTokenResponse struct {
 	AccessToken string `json:"access_token"`
 	TokenType   string `json:"token_type"`
@@ -80,7 +85,7 @@ type OIDCTokenResponse struct {
 	AccountID   string `json:"-"`
 }
 
-// OIDCUserInfo is returned by OIDCServer.UserInfo filtered strictly by granted scopes.
+// OIDCUserInfo contains account information returned by OIDCServer.UserInfo, filtered by granted scopes.
 type OIDCUserInfo struct {
 	Subject           string `json:"sub"`
 	RealmID           string `json:"realm_id"`
@@ -105,8 +110,11 @@ type pendingOIDCConsent struct {
 	ExpiresAt           time.Time `json:"expires_at"`
 }
 
-// OIDCServer implements a per-Realm OAuth2/OIDC Authorization Code + PKCE S256 server
-// backed by domainid.Client, storage.ClientStore, and AuthService's TokenRing.
+// OIDCServer implements an embedded per-Realm OAuth 2.0 authorization-code
+// service, including PKCE S256, opaque access tokens, consent and account
+// information. It also supports a separately enabled client_credentials grant.
+// It is not an OpenID Connect Provider (OP); external OIDC login is a distinct
+// relying-party flow. Hosts own the HTTP endpoints and client wiring.
 type OIDCServer struct {
 	auth *AuthService
 }
@@ -116,7 +124,14 @@ func NewOIDCServer(auth *AuthService) *OIDCServer {
 	return &OIDCServer{auth: auth}
 }
 
-// DiscoveryDocument builds the OpenID Connect discovery metadata document for realmID.
+// DiscoveryDocument builds OAuth authorization-server metadata for the
+// conventional host routes for realmID. It does not mount or probe endpoints.
+// Before publishing it, a host must ensure the routes, grant types, token
+// endpoint auth methods and scopes match what that host actually exposes.
+// profile and email are the built-in account-information scopes, not an
+// exhaustive registry of client-specific scopes. The historical openid scope
+// may remain in client grants but does not imply ID token issuance.
+// Do not publish this document as a complete OpenID Provider configuration.
 func (s *OIDCServer) DiscoveryDocument(issuerBaseURL, realmID string) OIDCDiscovery {
 	base := strings.TrimRight(strings.TrimSpace(issuerBaseURL), "/")
 	realmBase := base + "/api/v1/realms/" + url.PathEscape(strings.TrimSpace(realmID))
@@ -131,8 +146,7 @@ func (s *OIDCServer) DiscoveryDocument(issuerBaseURL, realmID string) OIDCDiscov
 		GrantTypesSupported:               []string{"authorization_code"},
 		CodeChallengeMethodsSupported:     []string{"S256"},
 		TokenEndpointAuthMethodsSupported: []string{"client_secret_post", "client_secret_basic", "none"},
-		ScopesSupported:                   []string{"openid", "profile", "email"},
-		SubjectTypesSupported:             []string{"public"},
+		ScopesSupported:                   []string{"profile", "email"},
 	}
 }
 
@@ -442,7 +456,9 @@ func (s *OIDCServer) VerifyAccessToken(ctx context.Context, realmID, rawToken st
 	return tok, acc, nil
 }
 
-// UserInfo verifies rawAccessToken and returns standard OIDC UserInfo claims filtered by granted scopes.
+// UserInfo verifies rawAccessToken and returns account information with
+// OIDC-style field names, filtered by granted scopes. This is not an OIDC
+// authentication assertion and cannot substitute for an ID token.
 func (s *OIDCServer) UserInfo(ctx context.Context, realmID, rawAccessToken string) (OIDCUserInfo, error) {
 	tok, acc, err := s.VerifyAccessToken(ctx, realmID, rawAccessToken)
 	if err != nil {
