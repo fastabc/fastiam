@@ -67,6 +67,8 @@ go.work.sum
 bench/out/
 
 # Tooling caches
+__pycache__/
+*.py[cod]
 .golangci-cache/
 
 # Logs

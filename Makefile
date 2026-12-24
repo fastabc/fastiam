@@ -1,57 +1,75 @@
-.PHONY: check-zero-deps check-no-reverse-deps check-contracts check-release-manifests test-release-dryrun vet-all test-root test-submodules test-all tidy
+.DEFAULT_GOAL := test-root
+.PHONY: check-zero-deps check-no-reverse-deps check-contracts check-release-manifests test-release-dryrun \
+	vet-all test-root test-submodules test-all tidy test-tools module-matrix
 
-GOPROXY ?= https://proxy.golang.org,direct
+GO ?= go
+PYTHON ?= python3
+GOPROXY ?= direct
 GOPRIVATE ?= github.com/fastabc/*
-SUBMODULES := $(patsubst %/go.mod,%,$(wildcard */go.mod */*/go.mod */*/*/go.mod */*/*/*/go.mod))
+VERSION ?= v0.2.0
+CANDIDATE_SOURCE ?= --worktree
+RELEASE_TARGET ?=
+GOENV = GOWORK=off GOPRIVATE="$(GOPRIVATE)" GOPROXY="$(GOPROXY)" GOTOOLCHAIN=local
+GORUN = $(GOENV) "$(GO)"
+TOOL = $(GOENV) GO="$(GO)" PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B tools/iam.py
 
 check-zero-deps:
 	@set -eu; \
-	mods="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -mod=readonly -m -f '{{.Path}}{{if .Replace}} => {{.Replace.Path}}{{end}}' all)"; \
+	mods="$$($(GORUN) list -mod=readonly -m -f '{{.Path}}{{if .Replace}} => {{.Replace.Path}}{{end}}' all)"; \
 	test "$$(printf '%s\n' "$$mods" | LC_ALL=C sort)" = "$$(printf '%s\n' github.com/fastabc/fastiam github.com/fastabc/fastkit)" || \
 	{ printf 'unexpected root module graph:\n%s\n' "$$mods" >&2; exit 1; }; \
-	vers="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -mod=readonly -m -f '{{if not .Main}}{{.Version}}{{end}}' all)"; \
+	vers="$$($(GORUN) list -mod=readonly -m -f '{{if not .Main}}{{.Version}}{{end}}' all)"; \
 	if printf '%s\n' "$$vers" | grep -Eq '^v0\.0\.0(-|$$)'; then \
 		printf 'ERROR: root module graph contains unpinned v0.0.0 dependency:\n%s\n' "$$vers" >&2; exit 1; fi
 
 check-no-reverse-deps:
-	@set -eu; deps="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -mod=readonly -deps -test ./...)"; \
+	@set -eu; deps="$$($(GORUN) list -mod=readonly -deps -test ./...)"; \
 	if printf '%s\n' "$$deps" | grep -E '^github\.com/fastabc/(fastmesh|fastworkq|fastui|fastcert|fastdash|fastgate)(/|$$)'; then \
 		echo "ERROR: forbidden reverse dependency" >&2; exit 1; fi
 
 check-contracts:
-	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go vet ./httpapi/identity/testdata/fastui
-	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go build -o /dev/null ./httpapi/identity/testdata/fastui
-	python3 -m json.tool api/openapi/v1/identity.json > /dev/null
-	python3 -m json.tool api/openapi/v1/pdp.json > /dev/null
-	python3 -m json.tool api/openapi/v1/admin.json > /dev/null
+	$(GORUN) vet -mod=readonly ./httpapi/identity/testdata/fastui
+	$(GORUN) build -mod=readonly -o /dev/null ./httpapi/identity/testdata/fastui
+	$(PYTHON) -m json.tool api/openapi/v1/identity.json > /dev/null
+	$(PYTHON) -m json.tool api/openapi/v1/pdp.json > /dev/null
+	$(PYTHON) -m json.tool api/openapi/v1/admin.json > /dev/null
+	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
+	$(GORUN) test -mod=readonly -race -count=1 -json ./httpapi/identity -run '^TestMeResponseContract$$' > "$$log"; \
+	$(TOOL) assert-tests "$$log" TestMeResponseContract
 
 check-release-manifests:
-	./scripts/check-release-manifests.sh
+	$(TOOL) check $(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)") $(if $(filter 1,$(RELEASE_CHECK)),--strict --version "$(VERSION)")
 
+# Local review now verifies each independent SDK target from the worktree;
+# branch CI calls the same command against the frozen commit without --worktree.
 test-release-dryrun:
-	./scripts/test-release-dryrun.sh
+	$(TOOL) candidate --target all --version "$(VERSION)" $(CANDIDATE_SOURCE)
+
+test-tools:
+	$(GOENV) GO="$(GO)" PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B -m unittest discover -s tools/tests -v
+
+module-matrix:
+	@$(TOOL) modules --json
 
 vet-all:
-	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go vet ./...
-	@for mod in $(SUBMODULES); do \
-		echo "=== vet $$mod ==="; \
-		(cd $$mod && GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go vet ./...) || exit 1; \
-	done
+	@set -eu; modules="$$($(TOOL) modules --format dirs)"; test -n "$$modules"; \
+	for mod in $$modules; do echo "=== vet $$mod ==="; $(GORUN) -C "$$mod" vet -mod=readonly ./...; done
 
 test-root: check-zero-deps check-no-reverse-deps
-	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go vet ./...
-	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go test -race -count=1 ./...
+	$(GORUN) vet -mod=readonly ./...
+	$(GORUN) test -mod=readonly -race -count=1 ./...
 
 test-submodules:
-	@for mod in $(SUBMODULES); do \
-		echo "=== test $$mod ==="; \
-		(cd $$mod && GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go vet ./... && GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go test -race -count=1 ./...) || exit 1; \
+	@set -eu; modules="$$($(TOOL) modules --format dirs)"; test -n "$$modules"; \
+	for mod in $$modules; do \
+	  if [ "$$mod" = . ]; then continue; fi; \
+	  echo "=== test $$mod ==="; \
+	  $(GORUN) -C "$$mod" vet -mod=readonly ./...; \
+	  $(GORUN) -C "$$mod" test -mod=readonly -race -count=1 ./...; \
 	done
 
 test-all: test-root test-submodules
 
 tidy:
-	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go mod tidy
-	@for mod in $(SUBMODULES); do \
-		(cd $$mod && GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go mod tidy) || exit 1; \
-	done
+	@set -eu; modules="$$($(TOOL) modules --format dirs)"; test -n "$$modules"; \
+	for mod in $$modules; do $(GORUN) -C "$$mod" mod tidy; done

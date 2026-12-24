@@ -2,9 +2,9 @@
 
 All notable changes to `fastiam` are documented in this file.
 
-## v0.2.0
+## [v0.2.0]
 
-### Breaking Changes & Migration Guide (`v0.1.x -> v0.2.0`)
+### Development API changes before v0.2.0
 
 1. **PDP Wire Module Decoupling (`api/gen/authzv1` & `pdp/grpcpdp`)**
    - Protobuf and gRPC wire definitions moved to standalone module `github.com/fastabc/fastiam/api/gen/authzv1`.
@@ -49,10 +49,18 @@ All notable changes to `fastiam` are documented in this file.
 
 ### Reliability, Architecture & Tooling
 
-- Added GitHub Actions CI (`.github/workflows/ci.yml`), `scripts/check-release-manifests.sh`, and `scripts/test-release-dryrun.sh`.
+- Consolidated repository maintenance behind `tools/iam.py`; exact per-module release checks, independent candidate consumers, SDK release notes and read-only release planning. CI verifies root and nested tags plus mandatory live backend test evidence.
 - Wired `coord.RevisionBroadcaster` into `policy.Engine.StartRevisionSync` and `fastiam.Runtime` with clean shutdown in `Runtime.Close()`.
 - Refactored `authkit/oauth2` into pluggable `Driver` SPI + singleflight TTL JWKS/OIDC Discovery caches + fixes for Naver/QQ string `expires_in`, Azure AD B2C issuer, VK/QQ error handling, Shopify `2025-10`, and eBay `ebay.Endpoint`.
 - Upgraded `store/memory` to lock-free atomic CoW snapshots and `store/kv` to Watch-synced CoW mirrors with O(1) indexed hot paths.
 - Hardened `store/gorm` across SQLite (`BEGIN IMMEDIATE`), MySQL (`NeedsMySQLRowsAffectedRecheck`, idempotent indexes), PostgreSQL (SQLSTATE error mapping, schema isolation), and TiDB (sentinel locks, stale-snapshot fence).
 - Upgraded `coord/redis` to `UniversalClient` + Pub/Sub shared hub + config-change bucket reset matching `coord/memory`, backed by new `coord/coordtest` and expanded `store/storetest` conformance suites.
 - Updated `api/openapi/v1/{identity,pdp,admin}.json` to `0.2.0` and synchronized `fastui/plugins/plugin-iam` contracts.
+
+### Release-readiness review
+
+- Align the native identity response and OpenAPI with FastUI: explicit credential kind and optional human-session MFA status.
+- Describe the embedded OAuth authorization server by its actual supported capabilities, rather than claiming full OpenID Provider support.
+- Separate storage table options, KV mirror lifecycle and authenticated OAuth linking without removing public entry points.
+- Verify the seven SDK modules independently and require live PostgreSQL, MySQL and Redis conformance evidence. The internal SQL integration modules are not published.
+- Normalize test names by behavior and retain explicit release gates. Local candidate archives are not public releases.

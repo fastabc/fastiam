@@ -1,58 +1,62 @@
-# Releasing `fastiam` (Multi-Module Workflow)
+# Releasing FastIAM
 
-`fastiam` publishes **7 Go modules** from a single repository:
+FastIAM has seven publishable Go modules; internal integration-test modules
+are never tagged. Use the [maintenance tools](../tools/README.md) as the single
+entry point.
 
-- **Tier A (no internal `fastiam` submodule dependencies)**
-  1. `github.com/fastabc/fastiam` (root module — depends only on stdlib + `github.com/fastabc/fastkit`)
-  2. `github.com/fastabc/fastiam/api/gen/authzv1` (protobuf / gRPC wire module)
-- **Tier B (depend on Tier A modules)**
-  3. `github.com/fastabc/fastiam/hasher/argon2`
-  4. `github.com/fastabc/fastiam/store/gorm`
-  5. `github.com/fastabc/fastiam/coord/redis`
-  6. `github.com/fastabc/fastiam/sdk/pdpclient`
-  7. `github.com/fastabc/fastiam/pdp/grpcpdp`
+## 1. Qualify the candidate
 
-Internal test-only modules (such as `store/gorm/internal/sqlitetest`) are never tagged or published.
-
-## Pre-Release Verification (Development Checkout)
-
-Run the full gate and offline external-consumer dry-run before cutting tags:
-
-```bash
-export GOWORK=off GOPROXY=direct GOPRIVATE=github.com/fastabc/*
-make check-zero-deps check-no-reverse-deps check-contracts check-release-manifests vet-all test-all
-./scripts/test-release-dryrun.sh
+```sh
+make test-tools test-all check-contracts check-release-manifests
+make test-release-dryrun VERSION=v0.2.0
+python3 -B tools/iam.py modules --role sdk --version v0.2.0
+python3 -B tools/iam.py release v0.2.0 --dry-run
 ```
 
-`./scripts/test-release-dryrun.sh` builds synthetic archives for all 7 publishable modules into a local `file://` GOPROXY with every `replace` directive stripped, then verifies a brand-new external consumer module can `go mod tidy`, `go mod verify`, and `go test -mod=readonly -race .`.
+Freeze a signed commit, maintain a unique `## [vX.Y.Z]` CHANGELOG section,
+verify the native OS/Go matrix and mandatory PostgreSQL, MySQL and Redis
+integration evidence. Synthetic consumer archives qualify the candidate;
+they do not prove real published consumption.
 
-## Two-Step Tagging Order
+## 2. Publish in dependency order
 
-Because Tier B submodules require tagged Tier A versions (with zero `replace` directives in published manifests):
+1. Root `vX.Y.Z` and wire module `api/gen/authzv1/vX.Y.Z` have no
+   same-repository module requirements. Check each exact target independently.
+2. After those versions are actually available, pin each dependent manifest
+   to the real upstream version, remove local replaces and tidy using real sums.
+   Verify the candidate and commit the manifest changes with a signature.
+3. Publish `hasher/argon2`, `coord/redis`, `store/gorm`,
+   `sdk/pdpclient` and `pdp/grpcpdp` using their directory-prefixed tags.
+   The inventory is authoritative for ordering and dependency closures.
 
-### Step A: Tag Tier A
+For each target (example: root), before any authorized Git operation:
 
-1. Ensure root `go.mod` and `api/gen/authzv1/go.mod` contain no `replace`, `exclude`, or `v0.0.0` directives.
-2. Commit (signed via `git commit -S`) and tag:
-   - `vX.Y.Z`
-   - `api/gen/authzv1/vX.Y.Z`
-3. Push the commit and Tier A tags so Go module resolution can fetch `vX.Y.Z`.
+```sh
+python3 -B tools/iam.py check --target . --strict --version v0.2.0
+python3 -B tools/iam.py release v0.2.0 --dry-run --target . --ref HEAD --remote origin
+```
 
-### Step B: Pin & Tag Tier B
+Configure a verified remote first if none exists. Inspect the exact commit,
+signatures, existing references and CI evidence. Tag and push only with
+explicit approval, using signed annotated tags. Do not force-update an existing
+published version. Once a tag is available, validate real downstream use:
 
-1. In each Tier B `go.mod` (`hasher/argon2`, `store/gorm`, `coord/redis`, `sdk/pdpclient`, `pdp/grpcpdp`):
-   - Remove local `replace => ../..` directives.
-   - Pin internal `github.com/fastabc/fastiam` and `github.com/fastabc/fastiam/api/gen/authzv1` requirements to `vX.Y.Z`.
-   - Run `go -C <mod> mod tidy`.
-2. Enforce strict release manifest validation:
-   ```bash
-   RELEASE_CHECK=1 ./scripts/check-release-manifests.sh
-   ```
-3. Run `make vet-all test-all` and `./scripts/test-release-dryrun.sh`.
-4. Commit (signed via `git commit -S`) and tag all 5 Tier B submodules:
-   - `hasher/argon2/vX.Y.Z`
-   - `store/gorm/vX.Y.Z`
-   - `coord/redis/vX.Y.Z`
-   - `sdk/pdpclient/vX.Y.Z`
-   - `pdp/grpcpdp/vX.Y.Z`
-5. Verify SSH signatures (`git show -s --format=raw HEAD`) before pushing.
+```sh
+python3 -B tools/iam.py candidate --target . --version v0.2.0 --published
+```
+
+For a dependent module, replace `.` with its directory in the same commands.
+If any gate fails, stop the affected publication lane; do not report success
+from a skipped test. The planner is read-only, not an automatic publisher.
+
+## 3. GitHub release
+
+Use title `vX.Y.Z (SDK)` for the root release and notes extracted from the
+unique CHANGELOG section:
+
+```sh
+python3 -B tools/iam.py release-notes v0.2.0
+```
+
+Create the release only after all intended tags, real consumers and exact-tag
+CI are verified. FastIAM has no separate CLI release artifact.
