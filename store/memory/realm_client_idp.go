@@ -448,3 +448,42 @@ func (s *Store) GetExternalIdentity(ctx context.Context, realmID, providerID, is
 	}
 	return ext, nil
 }
+
+func (s *Store) ListExternalIdentitiesByAccount(ctx context.Context, realmID, accountID string) ([]domainid.ExternalIdentity, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	st, unlock := s.readLock()
+	defer unlock()
+	var out []domainid.ExternalIdentity
+	for _, ext := range st.extIDs {
+		if ext.RealmID == realmID && ext.AccountID == accountID {
+			out = append(out, ext)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ProviderID != out[j].ProviderID {
+			return out[i].ProviderID < out[j].ProviderID
+		}
+		if out[i].Issuer != out[j].Issuer {
+			return out[i].Issuer < out[j].Issuer
+		}
+		return out[i].Subject < out[j].Subject
+	})
+	return out, nil
+}
+
+func (s *Store) DeleteExternalIdentity(ctx context.Context, realmID, accountID, providerID, issuer, subject string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	st, unlock := s.writeLock()
+	defer unlock()
+	key := extIDHash(realmID, providerID, issuer, subject)
+	ext, ok := st.extIDs[key]
+	if !ok || ext.RealmID != realmID || ext.AccountID != accountID || ext.ProviderID != providerID || ext.Issuer != issuer || ext.Subject != subject {
+		return domain.ErrNotFound
+	}
+	delete(st.extIDs, key)
+	return nil
+}

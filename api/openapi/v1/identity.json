@@ -7,7 +7,8 @@
   },
   "components": {
     "parameters": {
-      "TargetID": { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } }
+      "TargetID": { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } },
+      "ProviderID": { "name": "provider", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } }
     },
     "responses": {
       "Forbidden": { "description": "A human session is required or the request is forbidden" },
@@ -71,6 +72,59 @@
         "summary": "Revoke one of the caller's personal access tokens",
         "parameters": [{ "$ref": "#/components/parameters/TargetID" }],
         "responses": { "204": { "description": "Revoked" }, "403": { "$ref": "#/components/responses/ForbiddenTarget" } }
+      }
+    },
+    "/auth/oauth/links": {
+      "get": {
+        "summary": "List enabled OAuth providers in the caller's realm and the caller's linked OAuth identities",
+        "responses": { "200": { "description": "Configured providers and linked identities with can_unlink flags" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+      }
+    },
+    "/auth/oauth/links/{provider}/start": {
+      "post": {
+        "summary": "Start an authenticated PKCE OAuth linking flow bound to the caller's session",
+        "parameters": [{ "$ref": "#/components/parameters/ProviderID" }],
+        "responses": {
+          "200": { "description": "Authorization redirect URL in auth_url and HttpOnly state cookie" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Provider not found" },
+          "409": { "description": "ERR_OAUTH_PROVIDER_ALREADY_LINKED when provider is already bound" }
+        }
+      }
+    },
+    "/auth/oauth/links/{provider}/callback": {
+      "get": {
+        "summary": "Handle OAuth provider redirect callback and redirect to return_to with a single-use fragment ticket",
+        "parameters": [{ "$ref": "#/components/parameters/ProviderID" }],
+        "responses": { "303": { "description": "Redirects to return_to#oauth_link_ticket=... or #oauth_link_error=..." } }
+      },
+      "post": {
+        "summary": "Handle Apple form_post OAuth linking callback",
+        "parameters": [{ "$ref": "#/components/parameters/ProviderID" }],
+        "responses": { "303": { "description": "Redirects to return_to#oauth_link_ticket=... or #oauth_link_error=..." } }
+      }
+    },
+    "/auth/oauth/links/complete": {
+      "post": {
+        "summary": "Complete an authenticated OAuth binding using the single-use ticket from the callback fragment",
+        "responses": {
+          "200": { "description": "Linked identity in identity" },
+          "400": { "description": "ERR_OAUTH_INVALID_STATE when ticket is missing, expired, or belongs to another session" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "ERR_OAUTH_IDENTITY_ALREADY_LINKED or ERR_OAUTH_PROVIDER_ALREADY_LINKED" }
+        }
+      }
+    },
+    "/auth/oauth/links/{provider}": {
+      "delete": {
+        "summary": "Unlink the caller's OAuth identity for provider while preventing lockout of the last sign-in method",
+        "parameters": [{ "$ref": "#/components/parameters/ProviderID" }],
+        "responses": {
+          "204": { "description": "Unlinked" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Binding not found" },
+          "409": { "description": "ERR_CANNOT_UNLINK_LAST_AUTH_METHOD when unlinking would leave no usable login method" }
+        }
       }
     }
   }

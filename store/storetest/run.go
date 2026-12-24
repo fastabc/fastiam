@@ -23,6 +23,57 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("PolicyRevocation", func(t *testing.T) { checkPolicyRevocation(t, newStore(t)) })
 	t.Run("AccountDeletion", func(t *testing.T) { checkAccountDeletion(t, newStore(t)) })
 	t.Run("InvitationCAS", func(t *testing.T) { checkInvitationCAS(t, newStore(t)) })
+	t.Run("ExternalIdentityLifecycle", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		seedAccount(t, st)
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		must(t, st.CreateAccount(ctx, domainid.Account{
+			ID: "bob", RealmID: "app", Kind: domainid.AccountKindHuman,
+			Username: "bob", Email: "bob@example.test", DisplayName: "Bob",
+			AdminState: domainid.AccountAdminEnabled, CreatedAt: now, UpdatedAt: now,
+		}))
+		must(t, st.CreateRealm(ctx, domainid.Realm{ID: "other", Name: "Other", Enabled: true, RootScopeID: authz.RootScopeID, CreatedAt: now, UpdatedAt: now}))
+		must(t, st.UpsertExternalIdentity(ctx, domainid.ExternalIdentity{
+			RealmID: "app", ProviderID: "github", Issuer: "https://github.com", Subject: "gh_alice",
+			AccountID: "alice", Email: "alice@github.test", EmailVerified: true, CreatedAt: now,
+		}))
+		must(t, st.UpsertExternalIdentity(ctx, domainid.ExternalIdentity{
+			RealmID: "app", ProviderID: "google", Issuer: "https://accounts.google.com", Subject: "gg_alice",
+			AccountID: "alice", Email: "alice@gmail.test", EmailVerified: true, CreatedAt: now,
+		}))
+		must(t, st.UpsertExternalIdentity(ctx, domainid.ExternalIdentity{
+			RealmID: "app", ProviderID: "github", Issuer: "https://github.com", Subject: "gh_bob",
+			AccountID: "bob", Email: "bob@github.test", EmailVerified: true, CreatedAt: now,
+		}))
+		must(t, st.UpsertExternalIdentity(ctx, domainid.ExternalIdentity{
+			RealmID: "other", ProviderID: "github", Issuer: "https://github.com", Subject: "gh_alice",
+			AccountID: "alice", Email: "alice@other.test", EmailVerified: true, CreatedAt: now,
+		}))
+
+		aliceExts, err := st.ListExternalIdentitiesByAccount(ctx, "app", "alice")
+		if err != nil || len(aliceExts) != 2 || aliceExts[0].ProviderID != "github" || aliceExts[1].ProviderID != "google" {
+			t.Fatalf("ListExternalIdentitiesByAccount(app, alice) = %+v, err=%v", aliceExts, err)
+		}
+		// Deleting another account's or another realm's external identity must fail closed.
+		if err := st.DeleteExternalIdentity(ctx, "app", "bob", "github", "https://github.com", "gh_alice"); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("cross-account DeleteExternalIdentity = %v, want ErrNotFound", err)
+		}
+		if err := st.DeleteExternalIdentity(ctx, "other", "alice", "google", "https://accounts.google.com", "gg_alice"); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("cross-realm DeleteExternalIdentity = %v, want ErrNotFound", err)
+		}
+		// Deleting own identity removes only that tuple.
+		must(t, st.DeleteExternalIdentity(ctx, "app", "alice", "github", "https://github.com", "gh_alice"))
+		if _, err := st.GetExternalIdentity(ctx, "app", "github", "https://github.com", "gh_alice"); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("deleted external identity still present: %v", err)
+		}
+		if _, err := st.GetExternalIdentity(ctx, "other", "github", "https://github.com", "gh_alice"); err != nil {
+			t.Fatalf("other realm external identity affected: %v", err)
+		}
+		remaining, err := st.ListExternalIdentitiesByAccount(ctx, "app", "alice")
+		if err != nil || len(remaining) != 1 || remaining[0].ProviderID != "google" {
+			t.Fatalf("remaining external identities = %+v, err=%v", remaining, err)
+		}
+	})
 	t.Run("PaginationExtremes", func(t *testing.T) {
 		ctx, st := t.Context(), newStore(t)
 		seedAccount(t, st)

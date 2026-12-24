@@ -389,3 +389,30 @@ func (s *Store) GetExternalIdentity(ctx context.Context, realmID, providerID, is
 		AccountID: m.AccountID, Email: m.Email, EmailVerified: m.EmailVerified, CreatedAt: m.CreatedAt,
 	}, nil
 }
+
+func (s *Store) ListExternalIdentitiesByAccount(ctx context.Context, realmID, accountID string) ([]domainid.ExternalIdentity, error) {
+	var rows []externalIdentityModel
+	if err := s.db.WithContext(ctx).
+		Where("realm_id = ? AND account_id = ?", realmID, accountID).
+		Order("provider_id ASC, issuer ASC, subject ASC").
+		Find(&rows).Error; err != nil {
+		return nil, s.mapErr(err)
+	}
+	out := make([]domainid.ExternalIdentity, 0, len(rows))
+	for _, m := range rows {
+		out = append(out, domainid.ExternalIdentity{
+			RealmID: m.RealmID, ProviderID: m.ProviderID, Issuer: m.Issuer, Subject: m.Subject,
+			AccountID: m.AccountID, Email: m.Email, EmailVerified: m.EmailVerified, CreatedAt: m.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+func (s *Store) DeleteExternalIdentity(ctx context.Context, realmID, accountID, providerID, issuer, subject string) error {
+	key := externalIdentityKey(realmID, providerID, issuer, subject)
+	return s.checkAffected(s.db.WithContext(ctx).Delete(
+		&externalIdentityModel{},
+		"id = ? AND realm_id = ? AND account_id = ? AND provider_id = ? AND issuer = ? AND subject = ?",
+		key, realmID, accountID, providerID, issuer, subject,
+	))
+}

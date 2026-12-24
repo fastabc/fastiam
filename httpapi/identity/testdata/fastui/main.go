@@ -6,12 +6,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/fastabc/fastiam/authkit/oauth2"
 	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/authkit/totp"
 	id "github.com/fastabc/fastiam/domain/identity"
@@ -20,6 +22,10 @@ import (
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store/memory"
 )
+
+type fixtureRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f fixtureRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func must(err error) {
 	if err != nil {
@@ -33,6 +39,33 @@ func main() {
 	st := memory.New()
 	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{SigningSecret: strings.Repeat("s", 48), EncryptionKeyID: "ek1", EncryptionKey: strings.Repeat("01", 32), Hasher: password.PBKDF2Hasher{Iterations: 1000}, Now: func() time.Time { return now }})
 	must(err)
+	auth.SetOAuthClient(oauth2.NewClient(oauth2.WithHTTPClient(&http.Client{
+		Transport: fixtureRoundTripper(func(r *http.Request) (*http.Response, error) {
+			jsonResp := func(status int, body string) *http.Response {
+				return &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}
+			}
+			switch r.URL.Path {
+			case "/gh/token":
+				_ = r.ParseForm()
+				return jsonResp(http.StatusOK, `{"access_token":"tok_`+r.FormValue("code")+`"}`), nil
+			case "/gh/user":
+				switch r.Header.Get("Authorization") {
+				case "Bearer tok_gh_owner":
+					return jsonResp(http.StatusOK, `{"id":9001,"login":"owner-gh","name":"Owner GH"}`), nil
+				default:
+					return jsonResp(http.StatusUnauthorized, `{"error":"unauthorized"}`), nil
+				}
+			case "/gh/emails":
+				return jsonResp(http.StatusOK, `[{"email":"owner-gh@personal.test","primary":true,"verified":true}]`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{"error":"not_found"}`), nil
+			}
+		}),
+	})))
 	_, _, err = auth.BootstrapSystemOwner(ctx, "owner@example.test", "StrongPass-2026!", "Owner")
 	must(err)
 	h, err := identityhttp.NewHandler(identityhttp.Config{RealmID: id.SystemRealmID, Auth: auth})
@@ -62,6 +95,19 @@ func main() {
 			_, err = auth.Realms().UpdateRealm(ctx, rm)
 			must(err)
 			must(enc.Encode(true))
+		case "enable-oauth":
+			_, err := auth.IdPs().UpsertOAuthProvider(ctx, id.SystemRealmID, iam.OAuthIdPInput{
+				ID: "github", Name: "GitHub", Kind: id.IdPKindGitHub, Enabled: true, AutoRegister: true,
+				Config: iam.OAuthIdPConfig{
+					ClientID: "gh_fixture", ClientSecret: "gh_secret",
+					AuthURL:         "https://github.fixture.test/gh/auth",
+					TokenURL:        "https://github.fixture.test/gh/token",
+					UserInfoURL:     "https://github.fixture.test/gh/user",
+					GitHubEmailsURL: "https://github.fixture.test/gh/emails",
+				},
+			})
+			must(err)
+			must(enc.Encode(true))
 		default:
 			r := httptest.NewRequest(msg.Method, "https://fixture.test"+msg.Path, strings.NewReader(msg.Body))
 			for k, v := range msg.Headers {
@@ -69,10 +115,16 @@ func main() {
 			}
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, r)
+			cookies := make([]string, 0, len(w.Result().Cookies()))
+			for _, c := range w.Result().Cookies() {
+				cookies = append(cookies, c.Name+"="+c.Value)
+			}
 			must(enc.Encode(struct {
-				Status int
-				Body   string
-			}{w.Code, w.Body.String()}))
+				Status   int
+				Body     string
+				Location string   `json:",omitempty"`
+				Cookies  []string `json:",omitempty"`
+			}{w.Code, w.Body.String(), w.Header().Get("Location"), cookies}))
 		}
 	}
 	must(sc.Err())

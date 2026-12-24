@@ -343,6 +343,13 @@ func (s *Store) GetExternalIdentity(ctx context.Context, r, p, i, sub string) (o
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetExternalIdentity(ctx, r, p, i, sub); return err })
 	return
 }
+func (s *Store) ListExternalIdentitiesByAccount(ctx context.Context, r, accountID string) (out []domainid.ExternalIdentity, err error) {
+	err = s.readOp(ctx, func(m store.Store) error { out, err = m.ListExternalIdentitiesByAccount(ctx, r, accountID); return err })
+	return
+}
+func (s *Store) DeleteExternalIdentity(ctx context.Context, r, accountID, p, i, sub string) error {
+	return s.writeOp(ctx, func(m store.Store) error { return m.DeleteExternalIdentity(ctx, r, accountID, p, i, sub) })
+}
 
 func (s *Store) CreateAccount(ctx context.Context, a domainid.Account) error {
 	return s.writeOp(ctx, func(m store.Store) error { return m.CreateAccount(ctx, a) })

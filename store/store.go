@@ -98,6 +98,8 @@ type IdPStore interface {
 
 	UpsertExternalIdentity(ctx context.Context, ext domainid.ExternalIdentity) error
 	GetExternalIdentity(ctx context.Context, realmID, providerID, issuer, subject string) (domainid.ExternalIdentity, error)
+	ListExternalIdentitiesByAccount(ctx context.Context, realmID, accountID string) ([]domainid.ExternalIdentity, error)
+	DeleteExternalIdentity(ctx context.Context, realmID, accountID, providerID, issuer, subject string) error
 }
 
 // DirectoryStore persists Realm-partitioned Accounts, password resets, and nested Groups.

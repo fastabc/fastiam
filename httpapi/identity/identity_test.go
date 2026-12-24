@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -134,6 +135,10 @@ func TestSelfServiceRequiresSessionAndOwnership(t *testing.T) {
 	request(pat, "GET", "tokens", 403)
 	request(pat, "GET", "sessions", 403)
 	request(pat, "POST", "mfa/enroll", 403)
+	request(pat, "GET", "oauth/links", 403)
+	request(pat, "POST", "oauth/links/github/start", 403)
+	request(pat, "POST", "oauth/links/complete", 403)
+	request(pat, "DELETE", "oauth/links/github", 403)
 	request(login.Token, "DELETE", "sessions/other-session", 403)
 	request(login.Token, "DELETE", "tokens/"+otherPAT.ID, 403)
 	request(login.Token, "DELETE", "tokens/"+passwords[0].ID, 403)
@@ -153,4 +158,191 @@ func TestSelfServiceRequiresSessionAndOwnership(t *testing.T) {
 	request(pat, "GET", "me", 401)
 	request(login.Token, "DELETE", "sessions/"+login.Session.ID, 204)
 	request(login.Token, "GET", "me", 401)
+}
+
+func TestIdentityHandlerOAuthLinkingAndRejectionPaths(t *testing.T) {
+	ctx := t.Context()
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gh/token":
+			_ = r.ParseForm()
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok_" + r.FormValue("code")})
+		case "/gh/user":
+			switch r.Header.Get("Authorization") {
+			case "Bearer tok_owner_code":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 5001, "login": "owner-gh", "name": "Owner GH"})
+			case "Bearer tok_sso_code":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 5002, "login": "sso-gh", "name": "SSO GH"})
+			default:
+				http.Error(w, "unauth", http.StatusUnauthorized)
+			}
+		case "/gh/emails":
+			switch r.Header.Get("Authorization") {
+			case "Bearer tok_owner_code":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"email": "owner-gh@personal.test", "primary": true, "verified": true}})
+			case "Bearer tok_sso_code":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"email": "sso-gh@personal.test", "primary": true, "verified": true}})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer oauthSrv.Close()
+
+	st := memory.New()
+	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{
+		SigningKeyID:    "k1",
+		SigningSecret:   "0123456789abcdef0123456789abcdef",
+		EncryptionKeyID: "ek1",
+		EncryptionKey:   strings.Repeat("01", 32),
+		Hasher:          password.PBKDF2Hasher{Iterations: 1000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := auth.BootstrapSystemOwner(ctx, "owner@example.test", "StrongPass-2026!", "Owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.IdPs().UpsertOAuthProvider(ctx, identity.SystemRealmID, iam.OAuthIdPInput{
+		ID: "github", Name: "GitHub", Kind: identity.IdPKindGitHub, Enabled: true, AutoRegister: true,
+		Config: iam.OAuthIdPConfig{
+			ClientID: "gh_cid", ClientSecret: "gh_sec",
+			AuthURL: oauthSrv.URL + "/gh/auth", TokenURL: oauthSrv.URL + "/gh/token",
+			UserInfoURL: oauthSrv.URL + "/gh/user", GitHubEmailsURL: oauthSrv.URL + "/gh/emails",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h, err := httpid.NewHandler(httpid.Config{RealmID: identity.SystemRealmID, Auth: auth})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	login, err := auth.Login(ctx, identity.LoginInput{RealmID: identity.SystemRealmID, Identifier: "owner@example.test", Password: "StrongPass-2026!", HTTPS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. GET /auth/oauth/links lists GitHub with no linked identities yet.
+	listReq := httptest.NewRequest(http.MethodGet, "https://iam.example.test/auth/oauth/links", nil)
+	listReq.Header.Set("Authorization", "Bearer "+login.Token)
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list oauth links: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var links iam.OAuthAccountLinks
+	if err := json.Unmarshal(listRec.Body.Bytes(), &links); err != nil || len(links.Providers) != 1 || len(links.Identities) != 0 {
+		t.Fatalf("unexpected links response: %+v err=%v", links, err)
+	}
+
+	// 2. Reject open-redirect return_to.
+	for _, bad := range []string{"https://evil.example/steal", "//evil.example/steal", "/ok#frag"} {
+		badReq := httptest.NewRequest(http.MethodPost, "https://iam.example.test/auth/oauth/links/github/start", strings.NewReader(`{"return_to":"`+bad+`"}`))
+		badReq.Header.Set("Authorization", "Bearer "+login.Token)
+		badReq.Header.Set("Content-Type", "application/json")
+		badRec := httptest.NewRecorder()
+		h.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("bad return_to %q: got %d, want 400", bad, badRec.Code)
+		}
+	}
+
+	// 3. Start OAuth link -> sets state cookie and returns auth_url.
+	startReq := httptest.NewRequest(http.MethodPost, "https://iam.example.test/auth/oauth/links/github/start", strings.NewReader(`{"return_to":"/account?tab=security"}`))
+	startReq.Header.Set("Authorization", "Bearer "+login.Token)
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start oauth link: %d %s", startRec.Code, startRec.Body.String())
+	}
+	var startResp struct {
+		AuthURL string `json:"auth_url"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil || startResp.AuthURL == "" {
+		t.Fatalf("invalid start response: %s", startRec.Body.String())
+	}
+	parsedAuth, err := url.Parse(startResp.AuthURL)
+	if err != nil || parsedAuth.Query().Get("state") == "" {
+		t.Fatalf("missing state in auth_url: %s", startResp.AuthURL)
+	}
+	state := parsedAuth.Query().Get("state")
+
+	// Callback without state cookie must fail with invalid_state in fragment.
+	noCookieCB := httptest.NewRequest(http.MethodGet, "https://iam.example.test/auth/oauth/links/github/callback?code=owner_code&state="+url.QueryEscape(state), nil)
+	noCookieRec := httptest.NewRecorder()
+	h.ServeHTTP(noCookieRec, noCookieCB)
+	if noCookieRec.Code != http.StatusSeeOther || !strings.Contains(noCookieRec.Header().Get("Location"), "oauth_link_error=invalid_state") {
+		t.Fatalf("missing state cookie callback: %d loc=%s", noCookieRec.Code, noCookieRec.Header().Get("Location"))
+	}
+
+	// Callback WITH matching state cookie succeeds and redirects with single-use fragment ticket.
+	cbReq := httptest.NewRequest(http.MethodGet, "https://iam.example.test/auth/oauth/links/github/callback?code=owner_code&state="+url.QueryEscape(state), nil)
+	for _, c := range startRec.Result().Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cbRec := httptest.NewRecorder()
+	h.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusSeeOther {
+		t.Fatalf("callback code=%d body=%s", cbRec.Code, cbRec.Body.String())
+	}
+	loc, err := url.Parse(cbRec.Header().Get("Location"))
+	if err != nil || loc.Path != "/account" || loc.RawQuery != "tab=security" {
+		t.Fatalf("unexpected callback redirect: %s", cbRec.Header().Get("Location"))
+	}
+	frag, _ := url.ParseQuery(loc.Fragment)
+	ticket := frag.Get("oauth_link_ticket")
+	if ticket == "" || frag.Get("oauth_provider") != "github" {
+		t.Fatalf("missing ticket in callback fragment: %s", loc.Fragment)
+	}
+
+	// 4. Complete OAuth link with authenticated session.
+	compReq := httptest.NewRequest(http.MethodPost, "https://iam.example.test/auth/oauth/links/complete", strings.NewReader(`{"ticket":"`+ticket+`"}`))
+	compReq.Header.Set("Authorization", "Bearer "+login.Token)
+	compReq.Header.Set("Content-Type", "application/json")
+	compRec := httptest.NewRecorder()
+	h.ServeHTTP(compRec, compReq)
+	if compRec.Code != http.StatusOK {
+		t.Fatalf("complete oauth link: %d %s", compRec.Code, compRec.Body.String())
+	}
+
+	// 5. Duplicate start on same provider returns 409 ERR_OAUTH_PROVIDER_ALREADY_LINKED.
+	dupReq := httptest.NewRequest(http.MethodPost, "https://iam.example.test/auth/oauth/links/github/start", nil)
+	dupReq.Header.Set("Authorization", "Bearer "+login.Token)
+	dupRec := httptest.NewRecorder()
+	h.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusConflict || !strings.Contains(dupRec.Body.String(), "ERR_OAUTH_PROVIDER_ALREADY_LINKED") {
+		t.Fatalf("duplicate provider start: %d %s", dupRec.Code, dupRec.Body.String())
+	}
+
+	// 6. Unlink succeeds because owner has a local password.
+	delReq := httptest.NewRequest(http.MethodDelete, "https://iam.example.test/auth/oauth/links/github", nil)
+	delReq.Header.Set("Authorization", "Bearer "+login.Token)
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("unlink github: %d %s", delRec.Code, delRec.Body.String())
+	}
+
+	// 7. Passwordless OAuth-only account gets 409 ERR_CANNOT_UNLINK_LAST_AUTH_METHOD.
+	_, ssoState, err := auth.StartOAuth(ctx, identity.SystemRealmID, "github", "https://iam.example.test/auth/oauth/github/callback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssoExch, err := auth.HandleOAuthCallback(ctx, identity.SystemRealmID, "github", "sso_code", ssoState, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssoSess, _, err := auth.ExchangeOAuthCode(ctx, identity.SystemRealmID, ssoExch, "127.0.0.1", "ua", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssoDel := httptest.NewRequest(http.MethodDelete, "https://iam.example.test/auth/oauth/links/github", nil)
+	ssoDel.Header.Set("Authorization", "Bearer "+ssoSess.Token)
+	ssoDelRec := httptest.NewRecorder()
+	h.ServeHTTP(ssoDelRec, ssoDel)
+	if ssoDelRec.Code != http.StatusConflict || !strings.Contains(ssoDelRec.Body.String(), "ERR_CANNOT_UNLINK_LAST_AUTH_METHOD") {
+		t.Fatalf("unlink last auth method: %d %s", ssoDelRec.Code, ssoDelRec.Body.String())
+	}
 }

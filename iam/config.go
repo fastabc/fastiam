@@ -75,6 +75,9 @@ var (
 	ErrEmailLinkConfirmationRequired = errors.New("iam: sign in and confirm account link")
 	ErrOAuthDomainDenied             = errors.New("iam: email domain is not allowed")
 	ErrOAuthUserNotFound             = errors.New("iam: account not found and auto-registration is disabled")
+	ErrOAuthIdentityAlreadyLinked    = errors.New("iam: external identity is already linked to another account")
+	ErrOAuthProviderAlreadyLinked    = errors.New("iam: account already has a linked identity for this provider")
+	ErrCannotUnlinkLastAuthMethod    = errors.New("iam: cannot unlink the last sign-in method")
 
 	// Invitation & guard errors.
 	ErrInvalidInvitation     = errors.New("iam: invalid invitation request")

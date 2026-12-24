@@ -20,7 +20,7 @@
 - **会话与账户安全流（`iam/`）**：HTTPS 下强制 `__Host-` 会话 Cookie 且严禁回退读取无前缀 Cookie、`LockAccountForLogin` 防 TOCTOU 双重校验、单次原子消费 Step-Up 凭证（`GetAndDelete`）、每 Realm 独立 OIDC IdP（PKCE S256 与 `client_credentials`）、邀请函 CAS 状态流转以及基于 `fastkit/cryptox.SecretBox` 的静态加密。
 - **Fail-Closed PDP（`pdp/`）**：传输无关 `DecisionService`（`Check`、原子 `BatchCheck` 1..200、`AtLeastRevision`）、单快照 `StoreTokenAuthenticator`（避免单连接 SQLite 死锁）以及纯 `net/http` mTLS 处理器（`/api/v1/pdp/{check,batch-check,forward}`），工作负载 SPIFFE URI 仅从 TLS 1.3 `VerifiedChains` 提取。
 - **清晰存储端口（`store/`）**：12 个纯 IAM 端口（`TxManager`、`RealmStore`、`ClientStore`、`IdPStore`、`DirectoryStore`、`CredentialStore`、`SessionStore`、`AuthTokenStore`、`InvitationStore`、`ScopeStore`、`PolicyStore`、`AuditStore`），支持可配置 `TableOptions{Prefix}`（默认 `"iam_"`），内置事务型 `store/memory`、版本化 `store/kv`（支持 `Watch`）与通用一致性测试套件 `store/storetest`。
-- **纯 `net/http` 中间件与路由（`httpapi/`）**：`Authenticate`、`RequirePermission`、`RequireAny`、`CSRF`（`Sec-Fetch-Site` + 严格 `fastkit/httpx.ParseOrigin` / `fastkit/netx.ParseAuthority` 或 CSRF Token）、`StepUp` 以及可直接挂载的身份认证端点。
+- **纯 `net/http` 中间件与路由（`httpapi/`）**：`Authenticate`、`RequirePermission`、`RequireAny`、`CSRF`（`Sec-Fetch-Site` + 严格 `fastkit/httpx.ParseOrigin` / `fastkit/netx.ParseAuthority` 或 CSRF Token）、`StepUp` 以及可直接挂载的身份认证端点（含已登录用户的 OAuth 账号绑定与防锁定解绑）。
 
 ## 模块结构
 
