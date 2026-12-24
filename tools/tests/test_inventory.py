@@ -166,6 +166,17 @@ class InventoryTest(RepoFixture):
         self.mod(".", [(KIT, VERSION), ("example.test/extra", "v1.0.0")])
         self.invalid("root must require only")
 
+    def test_cli_dirs_are_lf_delimited_under_windows_stdout(self):
+        # Native Windows text stdout translates LF to CRLF, including in pipes
+        # consumed by Git Bash. A module directory must not acquire a CR suffix.
+        raw = io.BytesIO()
+        with io.TextIOWrapper(raw, encoding="utf-8", newline="\r\n") as out:
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(iam.main(["modules", "--format", "dirs"], self.root), 0)
+            out.flush()
+            self.assertEqual(raw.getvalue(), b"".join(
+                f"{d}\n".encode("utf-8") for d in sorted((*SDK, "store/gorm/internal/sqlitetest"))))
+
     def test_cli_json_and_tag_check(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(iam.main(["modules", "--json", "--version", VERSION], self.root), 0)

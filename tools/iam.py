@@ -63,7 +63,15 @@ def main(argv=None, root=ROOT):
             mods = inventory.validate(root, ref=args.ref)
             selected = {d: m for d, m in mods.items() if role is None or m["role"] == role}
             if args.format == "dirs" and not args.json:
-                print(*selected, sep="\n")
+                # Machine-readable output consumed by POSIX shell word splitting
+                # (including Git Bash on Windows). Native text stdout inserts CR.
+                lines = "".join(f"{d}\n" for d in selected)
+                if hasattr(sys.stdout, "buffer"):
+                    sys.stdout.flush()
+                    sys.stdout.buffer.write(lines.encode("utf-8"))
+                    sys.stdout.buffer.flush()
+                else:
+                    sys.stdout.write(lines)
             else:
                 rows = [
                     {"dir": d, "path": m["path"], "floor": m["floor"], "role": m["role"],
