@@ -27,6 +27,17 @@
     },
     "/api/v1/audit": {
       "get": { "summary": "Query operational audit events", "responses": { "200": { "description": "Audit events" } } }
+    },
+    "/api/v1/idps": {
+      "get": { "summary": "List configured realm identity providers", "responses": { "200": { "description": "Identity providers" } } },
+      "post": { "summary": "Create or upsert an OAuth2/OIDC or LDAP identity provider", "responses": { "200": { "description": "Saved identity provider" } } }
+    },
+    "/api/v1/idps/{id}": {
+      "patch": { "summary": "Update an existing realm identity provider", "responses": { "200": { "description": "Updated identity provider" } } },
+      "delete": { "summary": "Delete a realm identity provider", "responses": { "204": { "description": "Deleted" } } }
+    },
+    "/api/v1/idps/presets": {
+      "get": { "summary": "List built-in OAuth2/OIDC provider presets ordered by global popularity with setup instructions and parameter key schemas", "responses": { "200": { "description": "Preset catalog descriptors" } } }
     }
   }
 }

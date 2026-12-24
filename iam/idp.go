@@ -19,27 +19,32 @@ import (
 
 // OAuthIdPConfig holds the full (secret-bearing) configuration encrypted in IdentityProvider.ConfigCipher.
 type OAuthIdPConfig struct {
-	ClientID        string   `json:"client_id"`
-	ClientSecret    string   `json:"client_secret,omitempty"`
-	Tenant          string   `json:"tenant,omitempty"`
-	Issuer          string   `json:"issuer,omitempty"`
-	AuthURL         string   `json:"auth_url,omitempty"`
-	TokenURL        string   `json:"token_url,omitempty"`
-	UserInfoURL     string   `json:"user_info_url,omitempty"`
-	JWKSURL         string   `json:"jwks_url,omitempty"`
-	GitHubEmailsURL string   `json:"github_emails_url,omitempty"`
-	QQOpenIDURL     string   `json:"qq_openid_url,omitempty"`
-	RedirectURL     string   `json:"redirect_url,omitempty"`
-	Scopes          []string `json:"scopes,omitempty"`
-	PKCE            *bool    `json:"pkce,omitempty"`
-	AllowedDomains  []string `json:"allowed_domains,omitempty"`
+	ClientID           string   `json:"client_id"`
+	ClientSecret       string   `json:"client_secret,omitempty"`
+	Tenant             string   `json:"tenant,omitempty"`
+	Domain             string   `json:"domain,omitempty"`
+	Policy             string   `json:"policy,omitempty"`
+	Host               string   `json:"host,omitempty"`
+	APIKey             string   `json:"api_key,omitempty"`
+	Issuer             string   `json:"issuer,omitempty"`
+	AuthURL            string   `json:"auth_url,omitempty"`
+	TokenURL           string   `json:"token_url,omitempty"`
+	UserInfoURL        string   `json:"user_info_url,omitempty"`
+	JWKSURL            string   `json:"jwks_url,omitempty"`
+	GitHubEmailsURL    string   `json:"github_emails_url,omitempty"`
+	BitbucketEmailsURL string   `json:"bitbucket_emails_url,omitempty"`
+	QQOpenIDURL        string   `json:"qq_openid_url,omitempty"`
+	RedirectURL        string   `json:"redirect_url,omitempty"`
+	Scopes             []string `json:"scopes,omitempty"`
+	PKCE               *bool    `json:"pkce,omitempty"`
+	AllowedDomains     []string `json:"allowed_domains,omitempty"`
 }
 
 // OAuthIdPInput is the admin input for creating or updating a Realm-scoped OAuth2/OIDC IdentityProvider.
 type OAuthIdPInput struct {
 	ID             string           `json:"id"`
 	Name           string           `json:"name,omitempty"`
-	Kind           domainid.IdPKind `json:"kind"` // github|google|microsoft|apple|wechat|qq|oidc
+	Kind           domainid.IdPKind `json:"kind"` // Any built-in oauth2 preset, "oidc", or "custom"
 	Enabled        bool             `json:"enabled"`
 	AutoRegister   bool             `json:"auto_register"`
 	DefaultRoleIDs []string         `json:"default_role_ids,omitempty"`
@@ -106,30 +111,44 @@ func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Sto
 	cfg.ClientID = strings.TrimSpace(cfg.ClientID)
 	cfg.ClientSecret = strings.TrimSpace(cfg.ClientSecret)
 	cfg.Tenant = strings.TrimSpace(cfg.Tenant)
+	cfg.Domain = strings.TrimRight(strings.TrimSpace(cfg.Domain), "/")
+	cfg.Policy = strings.TrimSpace(cfg.Policy)
+	cfg.Host = strings.TrimSpace(cfg.Host)
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	cfg.Issuer = strings.TrimSpace(cfg.Issuer)
 	cfg.AuthURL = strings.TrimSpace(cfg.AuthURL)
 	cfg.TokenURL = strings.TrimSpace(cfg.TokenURL)
 	cfg.UserInfoURL = strings.TrimSpace(cfg.UserInfoURL)
 	cfg.JWKSURL = strings.TrimSpace(cfg.JWKSURL)
 	cfg.GitHubEmailsURL = strings.TrimSpace(cfg.GitHubEmailsURL)
+	cfg.BitbucketEmailsURL = strings.TrimSpace(cfg.BitbucketEmailsURL)
 	cfg.QQOpenIDURL = strings.TrimSpace(cfg.QQOpenIDURL)
 	cfg.RedirectURL = strings.TrimSpace(cfg.RedirectURL)
 	cfg.Scopes = cleanStringSlice(cfg.Scopes)
 	cfg.AllowedDomains = cleanLowerSlice(cfg.AllowedDomains)
 
-	// Preserve existing secret on update ONLY when endpoints and client_id have not changed.
-	if cfg.ClientSecret == "" {
+	// Preserve existing secret (and optional API key) on update ONLY when endpoints and client_id have not changed.
+	if cfg.ClientSecret == "" || cfg.APIKey == "" {
 		if existing, err := tx.GetIdentityProvider(ctx, rm.ID, id); err == nil && existing.ConfigCipher != "" && existing.Kind == kind {
-			if prev, err := s.DecryptOAuthConfig(existing); err == nil && prev.ClientSecret != "" {
-				if prev.ClientID != cfg.ClientID ||
+			if prev, err := s.DecryptOAuthConfig(existing); err == nil {
+				endpointsChanged := prev.ClientID != cfg.ClientID ||
 					prev.Tenant != cfg.Tenant ||
+					prev.Domain != cfg.Domain ||
+					prev.Policy != cfg.Policy ||
+					prev.Host != cfg.Host ||
 					prev.AuthURL != cfg.AuthURL ||
 					prev.TokenURL != cfg.TokenURL ||
 					prev.UserInfoURL != cfg.UserInfoURL ||
-					prev.JWKSURL != cfg.JWKSURL {
-					return domainid.IdentityProvider{}, fmt.Errorf("%w: changing provider endpoints or client_id requires an explicit client_secret", ErrInvalidIdP)
+					prev.JWKSURL != cfg.JWKSURL
+				if cfg.ClientSecret == "" && prev.ClientSecret != "" {
+					if endpointsChanged {
+						return domainid.IdentityProvider{}, fmt.Errorf("%w: changing provider endpoints or client_id requires an explicit client_secret", ErrInvalidIdP)
+					}
+					cfg.ClientSecret = prev.ClientSecret
 				}
-				cfg.ClientSecret = prev.ClientSecret
+				if cfg.APIKey == "" && prev.APIKey != "" && !endpointsChanged {
+					cfg.APIKey = prev.APIKey
+				}
 			}
 		}
 	}
@@ -144,21 +163,26 @@ func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Sto
 	var resolved *oauth2.Provider
 	if in.Enabled || cfg.ClientID != "" {
 		resolved, err = oauth2.NewProviderWithOptions(oauth2.ProviderConfig{
-			ID:              id,
-			Kind:            string(kind),
-			DisplayName:     strings.TrimSpace(in.Name),
-			ClientID:        cfg.ClientID,
-			ClientSecret:    cfg.ClientSecret,
-			Tenant:          cfg.Tenant,
-			Issuer:          cfg.Issuer,
-			AuthURL:         cfg.AuthURL,
-			TokenURL:        cfg.TokenURL,
-			UserInfoURL:     cfg.UserInfoURL,
-			JWKSURL:         cfg.JWKSURL,
-			GitHubEmailsURL: cfg.GitHubEmailsURL,
-			QQOpenIDURL:     cfg.QQOpenIDURL,
-			Scopes:          cfg.Scopes,
-			PKCE:            cfg.PKCE,
+			ID:                 id,
+			Kind:               string(kind),
+			DisplayName:        strings.TrimSpace(in.Name),
+			ClientID:           cfg.ClientID,
+			ClientSecret:       cfg.ClientSecret,
+			Tenant:             cfg.Tenant,
+			Domain:             cfg.Domain,
+			Policy:             cfg.Policy,
+			Host:               cfg.Host,
+			APIKey:             cfg.APIKey,
+			Issuer:             cfg.Issuer,
+			AuthURL:            cfg.AuthURL,
+			TokenURL:           cfg.TokenURL,
+			UserInfoURL:        cfg.UserInfoURL,
+			JWKSURL:            cfg.JWKSURL,
+			GitHubEmailsURL:    cfg.GitHubEmailsURL,
+			BitbucketEmailsURL: cfg.BitbucketEmailsURL,
+			QQOpenIDURL:        cfg.QQOpenIDURL,
+			Scopes:             cfg.Scopes,
+			PKCE:               cfg.PKCE,
 		}, s.allowPrivateIPs)
 		if err != nil {
 			return domainid.IdentityProvider{}, fmt.Errorf("%w: %v", ErrInvalidIdP, err)
@@ -189,6 +213,18 @@ func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Sto
 	if cfg.Tenant != "" {
 		pub["tenant"] = cfg.Tenant
 	}
+	if cfg.Domain != "" {
+		pub["domain"] = cfg.Domain
+	}
+	if cfg.Policy != "" {
+		pub["policy"] = cfg.Policy
+	}
+	if cfg.Host != "" {
+		pub["host"] = cfg.Host
+	}
+	if cfg.APIKey != "" {
+		pub["has_api_key"] = "true"
+	}
 	if cfg.Issuer != "" {
 		pub["issuer"] = cfg.Issuer
 	} else if resolved != nil {
@@ -202,6 +238,9 @@ func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Sto
 	}
 	if cfg.UserInfoURL != "" {
 		pub["user_info_url"] = cfg.UserInfoURL
+	}
+	if cfg.JWKSURL != "" {
+		pub["jwks_url"] = cfg.JWKSURL
 	}
 	if cfg.RedirectURL != "" {
 		pub["redirect_url"] = cfg.RedirectURL
@@ -473,33 +512,40 @@ func (s *IdPService) TestLDAPConfig(ctx context.Context, cfg ldap.Config) error 
 	return ldap.TestConnection(ctx, cfg)
 }
 
+// OAuthProviderCatalog returns all supported OAuth2/OIDC provider descriptors ordered by popularity,
+// including setup instructions and configuration parameter keys for host admin UIs.
+func (s *IdPService) OAuthProviderCatalog() []oauth2.PresetDescriptor {
+	return oauth2.AllProviderDescriptors()
+}
+
 func (s *IdPService) buildOAuthProvider(idp domainid.IdentityProvider, cfg OAuthIdPConfig) (*oauth2.Provider, error) {
 	return oauth2.NewProviderWithOptions(oauth2.ProviderConfig{
-		ID:              idp.ID,
-		Kind:            string(idp.Kind),
-		DisplayName:     idp.Name,
-		ClientID:        cfg.ClientID,
-		ClientSecret:    cfg.ClientSecret,
-		Tenant:          cfg.Tenant,
-		Issuer:          cfg.Issuer,
-		AuthURL:         cfg.AuthURL,
-		TokenURL:        cfg.TokenURL,
-		UserInfoURL:     cfg.UserInfoURL,
-		JWKSURL:         cfg.JWKSURL,
-		GitHubEmailsURL: cfg.GitHubEmailsURL,
-		QQOpenIDURL:     cfg.QQOpenIDURL,
-		Scopes:          cfg.Scopes,
-		PKCE:            cfg.PKCE,
+		ID:                 idp.ID,
+		Kind:               string(idp.Kind),
+		DisplayName:        idp.Name,
+		ClientID:           cfg.ClientID,
+		ClientSecret:       cfg.ClientSecret,
+		Tenant:             cfg.Tenant,
+		Domain:             cfg.Domain,
+		Policy:             cfg.Policy,
+		Host:               cfg.Host,
+		APIKey:             cfg.APIKey,
+		Issuer:             cfg.Issuer,
+		AuthURL:            cfg.AuthURL,
+		TokenURL:           cfg.TokenURL,
+		UserInfoURL:        cfg.UserInfoURL,
+		JWKSURL:            cfg.JWKSURL,
+		GitHubEmailsURL:    cfg.GitHubEmailsURL,
+		BitbucketEmailsURL: cfg.BitbucketEmailsURL,
+		QQOpenIDURL:        cfg.QQOpenIDURL,
+		Scopes:             cfg.Scopes,
+		PKCE:               cfg.PKCE,
 	}, s.allowPrivateIPs)
 }
 
 func isOAuthIdPKind(kind domainid.IdPKind) bool {
-	switch kind {
-	case domainid.IdPKindOIDC, domainid.IdPKindGitHub, domainid.IdPKindGoogle, domainid.IdPKindMicrosoft, domainid.IdPKindApple, domainid.IdPKind("facebook"), domainid.IdPKindWeChat, domainid.IdPKindQQ:
-		return true
-	default:
-		return false
-	}
+	k := strings.ToLower(strings.TrimSpace(string(kind)))
+	return oauth2.IsBuiltinPreset(k) || k == oauth2.PresetOIDC || k == oauth2.PresetCustom
 }
 
 func cleanStringSlice(in []string) []string {

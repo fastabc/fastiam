@@ -14,19 +14,10 @@ import (
 )
 
 const (
-	PresetGitHub    = "github"
-	PresetGoogle    = "google"
-	PresetApple     = "apple"
-	PresetFacebook  = "facebook"
-	PresetMicrosoft = "microsoft"
-	PresetWeChat    = "wechat"
-	PresetQQ        = "qq"
-	PresetOIDC      = "oidc"
-	PresetCustom    = "custom"
-
-	defaultAppleJWKSURL    = "https://appleid.apple.com/auth/keys"
-	defaultGitHubEmailsURL = "https://api.github.com/user/emails"
-	defaultQQOpenIDURL     = "https://graph.qq.com/oauth2.0/me"
+	defaultAppleJWKSURL       = "https://appleid.apple.com/auth/keys"
+	defaultGitHubEmailsURL    = "https://api.github.com/user/emails"
+	defaultBitbucketEmailsURL = "https://api.bitbucket.org/2.0/user/emails"
+	defaultQQOpenIDURL        = "https://graph.qq.com/oauth2.0/me"
 )
 
 var (
@@ -34,86 +25,62 @@ var (
 	ErrInvalidProviderConfig = errors.New("oauth2: invalid provider configuration")
 
 	providerIDPattern = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
-	msTenantPattern   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
-
-	builtinPresetList = []string{
-		PresetGitHub,
-		PresetGoogle,
-		PresetApple,
-		PresetFacebook,
-		PresetMicrosoft,
-		PresetWeChat,
-		PresetQQ,
-	}
-
-	canonicalOrder = map[string]int{
-		PresetGitHub:    10,
-		PresetGoogle:    20,
-		PresetApple:     30,
-		PresetFacebook:  40,
-		PresetMicrosoft: 50,
-		PresetWeChat:    60,
-		PresetQQ:        70,
-	}
+	tenantPattern     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	hostPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
 )
 
 // ProviderConfig describes a built-in preset or generic OIDC/custom OAuth2 relying party provider.
 type ProviderConfig struct {
-	ID              string   `json:"id"`
-	Kind            string   `json:"kind,omitempty"` // github|google|apple|facebook|microsoft|wechat|qq|oidc|custom (defaults to ID)
-	DisplayName     string   `json:"display_name,omitempty"`
-	Icon            string   `json:"icon,omitempty"`
-	ClientID        string   `json:"client_id"`
-	ClientSecret    string   `json:"client_secret,omitempty"`
-	Tenant          string   `json:"tenant,omitempty"`            // Microsoft Entra ID tenant (default: "common")
-	Issuer          string   `json:"issuer,omitempty"`            // Optional explicit issuer override
-	AuthURL         string   `json:"auth_url,omitempty"`          // Authorization endpoint override / custom
-	TokenURL        string   `json:"token_url,omitempty"`         // Token endpoint override / custom
-	UserInfoURL     string   `json:"user_info_url,omitempty"`     // UserInfo endpoint override / custom
-	JWKSURL         string   `json:"jwks_url,omitempty"`          // JWKS endpoint override (Apple / OIDC)
-	GitHubEmailsURL string   `json:"github_emails_url,omitempty"` // Optional GitHub /user/emails override
-	QQOpenIDURL     string   `json:"qq_openid_url,omitempty"`     // Optional QQ /oauth2.0/me override
-	Scopes          []string `json:"scopes,omitempty"`
-	PKCE            *bool    `json:"pkce,omitempty"` // nil inherits preset default
+	ID                 string   `json:"id"`
+	Kind               string   `json:"kind,omitempty"` // Built-in preset kind, "oidc", or "custom" (defaults to ID)
+	DisplayName        string   `json:"display_name,omitempty"`
+	Icon               string   `json:"icon,omitempty"`
+	ClientID           string   `json:"client_id"`
+	ClientSecret       string   `json:"client_secret,omitempty"`
+	Tenant             string   `json:"tenant,omitempty"`               // Microsoft Entra ID (default "common"), Azure AD B2C, Asgardeo
+	Domain             string   `json:"domain,omitempty"`               // AWS Cognito domain URL or optional self-hosted GitLab base URL
+	Policy             string   `json:"policy,omitempty"`               // Azure AD B2C user flow / policy name
+	Host               string   `json:"host,omitempty"`                 // Shopify shop hostname (without scheme)
+	APIKey             string   `json:"api_key,omitempty"`              // Stack Overflow Stack Apps key or Odnoklassniki application_key
+	Issuer             string   `json:"issuer,omitempty"`               // Optional explicit issuer override
+	AuthURL            string   `json:"auth_url,omitempty"`             // Authorization endpoint override / custom
+	TokenURL           string   `json:"token_url,omitempty"`            // Token endpoint override / custom
+	UserInfoURL        string   `json:"user_info_url,omitempty"`        // UserInfo endpoint override / custom
+	JWKSURL            string   `json:"jwks_url,omitempty"`             // JWKS endpoint override (Apple / Azure AD B2C / OIDC)
+	GitHubEmailsURL    string   `json:"github_emails_url,omitempty"`    // Optional GitHub /user/emails override
+	BitbucketEmailsURL string   `json:"bitbucket_emails_url,omitempty"` // Optional Bitbucket /2.0/user/emails override
+	QQOpenIDURL        string   `json:"qq_openid_url,omitempty"`        // Optional QQ /oauth2.0/me override
+	Scopes             []string `json:"scopes,omitempty"`
+	PKCE               *bool    `json:"pkce,omitempty"` // nil inherits preset default
 }
 
 // Provider is an immutable, validated OAuth2/OIDC provider specification.
 type Provider struct {
-	id              string
-	kind            string
-	displayName     string
-	icon            string
-	clientID        string
-	clientSecret    string
-	tenant          string
-	issuer          string
-	authURL         string
-	tokenURL        string
-	userInfoURL     string
-	jwksURL         string
-	githubEmailsURL string
-	qqOpenIDURL     string
-	scopes          []string
-	pkce            bool
-}
-
-// BuiltinPresets returns the canonical list of built-in OAuth2/OIDC provider preset names.
-func BuiltinPresets() []string {
-	return slices.Clone(builtinPresetList)
-}
-
-// IsBuiltinPreset reports whether kind is one of the 7 built-in presets.
-func IsBuiltinPreset(kind string) bool {
-	_, ok := canonicalOrder[strings.ToLower(strings.TrimSpace(kind))]
-	return ok
-}
-
-// CanonicalOrder returns the UI display ordering key for a preset kind (999 for non-built-ins).
-func CanonicalOrder(kind string) int {
-	if ord, ok := canonicalOrder[strings.ToLower(strings.TrimSpace(kind))]; ok {
-		return ord
-	}
-	return 999
+	id                 string
+	kind               string
+	displayName        string
+	icon               string
+	clientID           string
+	clientSecret       string
+	tenant             string
+	domain             string
+	policy             string
+	host               string
+	apiKey             string
+	issuer             string
+	authURL            string
+	tokenURL           string
+	userInfoURL        string
+	jwksURL            string
+	githubEmailsURL    string
+	bitbucketEmailsURL string
+	qqOpenIDURL        string
+	scopes             []string
+	scopeSeparator     string
+	tokenAuthMethod    string
+	usesIDToken        bool
+	tokenUserOnly      bool
+	pkce               bool
 }
 
 // NewProvider validates cfg with strict HTTPS/loopback and SSRF checks and resolves preset defaults.
@@ -144,88 +111,56 @@ func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider
 	}
 
 	p := &Provider{
-		id:           id,
-		kind:         kind,
-		icon:         kind,
-		clientID:     clientID,
-		clientSecret: strings.TrimSpace(cfg.ClientSecret),
+		id:              id,
+		kind:            kind,
+		icon:            kind,
+		clientID:        clientID,
+		clientSecret:    strings.TrimSpace(cfg.ClientSecret),
+		tenant:          strings.TrimSpace(cfg.Tenant),
+		domain:          strings.TrimRight(strings.TrimSpace(cfg.Domain), "/"),
+		policy:          strings.TrimSpace(cfg.Policy),
+		host:            strings.TrimSpace(cfg.Host),
+		apiKey:          strings.TrimSpace(cfg.APIKey),
+		scopeSeparator:  " ",
+		tokenAuthMethod: TokenAuthPost,
 	}
 
-	switch kind {
-	case PresetGitHub:
-		p.displayName = "GitHub"
-		p.issuer = "https://github.com"
-		p.authURL = "https://github.com/login/oauth/authorize"
-		p.tokenURL = "https://github.com/login/oauth/access_token"
-		p.userInfoURL = "https://api.github.com/user"
-		p.githubEmailsURL = defaultGitHubEmailsURL
-		p.scopes = []string{"read:user", "user:email"}
-		p.pkce = true
-	case PresetGoogle:
-		p.displayName = "Google"
-		p.issuer = "https://accounts.google.com"
-		p.authURL = "https://accounts.google.com/o/oauth2/v2/auth"
-		p.tokenURL = "https://oauth2.googleapis.com/token"
-		p.userInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
-		p.scopes = []string{"openid", "email", "profile"}
-		p.pkce = true
-	case PresetApple:
-		p.displayName = "Apple"
-		p.issuer = "https://appleid.apple.com"
-		p.authURL = "https://appleid.apple.com/auth/authorize"
-		p.tokenURL = "https://appleid.apple.com/auth/token"
-		p.jwksURL = defaultAppleJWKSURL
-		p.scopes = []string{"name", "email"}
-		p.pkce = false
-	case PresetFacebook:
-		p.displayName = "Facebook"
-		p.issuer = "https://www.facebook.com"
-		p.authURL = "https://www.facebook.com/v19.0/dialog/oauth"
-		p.tokenURL = "https://graph.facebook.com/v19.0/oauth/access_token"
-		p.userInfoURL = "https://graph.facebook.com/v19.0/me?fields=id,name,email,picture"
-		p.scopes = []string{"email", "public_profile"}
-		p.pkce = false
-	case PresetMicrosoft:
-		tenant := strings.TrimSpace(cfg.Tenant)
-		if tenant == "" {
-			tenant = "common"
+	explicitEndpoints := strings.TrimSpace(cfg.AuthURL) != "" && strings.TrimSpace(cfg.TokenURL) != ""
+
+	if spec, ok := builtinPresetSpecByKey[kind]; ok {
+		d := spec.desc
+		p.displayName = d.DisplayName
+		p.issuer = d.DefaultIssuer
+		p.authURL = d.DefaultAuthURL
+		p.tokenURL = d.DefaultTokenURL
+		p.userInfoURL = d.DefaultUserInfoURL
+		p.jwksURL = d.DefaultJWKSURL
+		p.scopes = slices.Clone(d.DefaultScopes)
+		p.pkce = d.DefaultPKCE
+		p.scopeSeparator = spec.scopeSeparator
+		p.tokenAuthMethod = d.TokenAuthMethod
+		p.usesIDToken = spec.usesIDToken
+		p.tokenUserOnly = spec.tokenUserOnly
+
+		if err := applyPresetDerivedEndpoints(p, spec, explicitEndpoints, allowPrivateIPs); err != nil {
+			return nil, err
 		}
-		if !msTenantPattern.MatchString(tenant) || strings.Contains(tenant, "..") {
-			return nil, fmt.Errorf("%w: invalid microsoft tenant %q", ErrInvalidProviderConfig, tenant)
+		switch kind {
+		case PresetGitHub:
+			p.githubEmailsURL = defaultGitHubEmailsURL
+		case PresetBitbucket:
+			p.bitbucketEmailsURL = defaultBitbucketEmailsURL
+		case PresetQQ:
+			p.qqOpenIDURL = defaultQQOpenIDURL
 		}
-		p.tenant = tenant
-		p.displayName = "Microsoft"
-		p.issuer = fmt.Sprintf("https://login.microsoftonline.com/%s/v2.0", tenant)
-		p.authURL = fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/authorize", tenant)
-		p.tokenURL = fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", tenant)
-		p.userInfoURL = "https://graph.microsoft.com/v1.0/me"
-		p.scopes = []string{"openid", "profile", "email", "User.Read"}
-		p.pkce = true
-	case PresetWeChat:
-		p.displayName = "WeChat"
-		p.issuer = "https://open.weixin.qq.com"
-		p.authURL = "https://open.weixin.qq.com/connect/qrconnect"
-		p.tokenURL = "https://api.weixin.qq.com/sns/oauth2/access_token"
-		p.userInfoURL = "https://api.weixin.qq.com/sns/userinfo"
-		p.scopes = []string{"snsapi_login"}
-		p.pkce = false
-	case PresetQQ:
-		p.displayName = "QQ"
-		p.issuer = "https://graph.qq.com"
-		p.authURL = "https://graph.qq.com/oauth2.0/authorize"
-		p.tokenURL = "https://graph.qq.com/oauth2.0/token"
-		p.userInfoURL = "https://graph.qq.com/user/get_user_info"
-		p.qqOpenIDURL = defaultQQOpenIDURL
-		p.scopes = []string{"get_user_info"}
-		p.pkce = false
-	case PresetOIDC, PresetCustom:
+	} else if kind == PresetOIDC || kind == PresetCustom {
 		p.displayName = id
 		p.icon = "oauth"
 		p.pkce = true
 		if kind == PresetOIDC {
 			p.scopes = []string{"openid", "email", "profile"}
 		}
-	default:
+	} else {
 		return nil, fmt.Errorf("%w: unsupported provider kind %q", ErrInvalidProviderConfig, kind)
 	}
 
@@ -253,6 +188,9 @@ func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider
 	if v := strings.TrimSpace(cfg.GitHubEmailsURL); v != "" {
 		p.githubEmailsURL = v
 	}
+	if v := strings.TrimSpace(cfg.BitbucketEmailsURL); v != "" {
+		p.bitbucketEmailsURL = v
+	}
 	if v := strings.TrimSpace(cfg.QQOpenIDURL); v != "" {
 		p.qqOpenIDURL = v
 	}
@@ -274,11 +212,11 @@ func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider
 	if p.authURL == "" || p.tokenURL == "" {
 		return nil, fmt.Errorf("%w: auth_url and token_url are required for provider %q", ErrInvalidProviderConfig, id)
 	}
-	if p.kind != PresetApple && p.userInfoURL == "" {
+	if !p.usesIDToken && !p.tokenUserOnly && p.userInfoURL == "" {
 		return nil, fmt.Errorf("%w: user_info_url is required for provider %q", ErrInvalidProviderConfig, id)
 	}
-	if p.kind == PresetApple && p.jwksURL == "" {
-		return nil, fmt.Errorf("%w: jwks_url is required for apple provider %q", ErrInvalidProviderConfig, id)
+	if p.usesIDToken && p.userInfoURL == "" && p.jwksURL == "" {
+		return nil, fmt.Errorf("%w: jwks_url is required for %s provider %q", ErrInvalidProviderConfig, p.kind, id)
 	}
 
 	for _, endpoint := range []string{
@@ -287,6 +225,7 @@ func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider
 		p.userInfoURL,
 		p.jwksURL,
 		p.githubEmailsURL,
+		p.bitbucketEmailsURL,
 		p.qqOpenIDURL,
 	} {
 		if endpoint != "" {
@@ -310,22 +249,140 @@ func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider
 	return p, nil
 }
 
-func (p *Provider) ID() string          { return p.id }
-func (p *Provider) Kind() string        { return p.kind }
-func (p *Provider) DisplayName() string { return p.displayName }
-func (p *Provider) Icon() string        { return p.icon }
-func (p *Provider) ClientID() string    { return p.clientID }
-func (p *Provider) UsesPKCE() bool      { return p.pkce }
-func (p *Provider) Issuer() string      { return p.issuer }
-func (p *Provider) AuthURL() string     { return p.authURL }
-func (p *Provider) TokenURL() string    { return p.tokenURL }
-func (p *Provider) UserInfoURL() string { return p.userInfoURL }
-func (p *Provider) JWKSURL() string     { return p.jwksURL }
-func (p *Provider) Scopes() []string    { return slices.Clone(p.scopes) }
+func applyPresetDerivedEndpoints(p *Provider, spec presetSpec, explicitEndpoints, allowPrivateIPs bool) error {
+	switch p.kind {
+	case PresetMicrosoft:
+		tenant := p.tenant
+		if tenant == "" {
+			tenant = spec.defaultTenant
+		}
+		if !validIdentifierSegment(tenant) {
+			return fmt.Errorf("%w: invalid microsoft tenant %q", ErrInvalidProviderConfig, tenant)
+		}
+		p.tenant = tenant
+		p.issuer = fmt.Sprintf("https://login.microsoftonline.com/%s/v2.0", tenant)
+		p.authURL = fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/authorize", tenant)
+		p.tokenURL = fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", tenant)
+	case PresetGitLab:
+		if p.domain != "" {
+			base, err := validateBaseDomain(p.domain, p.id, allowPrivateIPs)
+			if err != nil {
+				return err
+			}
+			p.domain = base
+			p.issuer = base
+			p.authURL = base + "/oauth/authorize"
+			p.tokenURL = base + "/oauth/token"
+			p.userInfoURL = base + "/oauth/userinfo"
+		}
+	case PresetAWSCognito:
+		if p.domain == "" {
+			if !explicitEndpoints {
+				return fmt.Errorf("%w: domain is required for aws_cognito provider %q", ErrInvalidProviderConfig, p.id)
+			}
+			return nil
+		}
+		base, err := validateBaseDomain(p.domain, p.id, allowPrivateIPs)
+		if err != nil {
+			return err
+		}
+		p.domain = base
+		p.issuer = base
+		p.authURL = base + "/oauth2/authorize"
+		p.tokenURL = base + "/oauth2/token"
+		p.userInfoURL = base + "/oauth2/userInfo"
+	case PresetAzureADB2C:
+		if p.tenant == "" || p.policy == "" {
+			if !explicitEndpoints {
+				return fmt.Errorf("%w: tenant and policy are required for azure_ad_b2c provider %q", ErrInvalidProviderConfig, p.id)
+			}
+			return nil
+		}
+		if !validIdentifierSegment(p.tenant) {
+			return fmt.Errorf("%w: invalid azure_ad_b2c tenant %q", ErrInvalidProviderConfig, p.tenant)
+		}
+		if !validIdentifierSegment(p.policy) {
+			return fmt.Errorf("%w: invalid azure_ad_b2c policy %q", ErrInvalidProviderConfig, p.policy)
+		}
+		baseHost := fmt.Sprintf("https://%s.b2clogin.com/%s.onmicrosoft.com/%s", p.tenant, p.tenant, p.policy)
+		p.issuer = baseHost + "/v2.0/"
+		p.authURL = baseHost + "/oauth2/v2.0/authorize"
+		p.tokenURL = baseHost + "/oauth2/v2.0/token"
+		p.jwksURL = baseHost + "/discovery/v2.0/keys"
+	case PresetAsgardeo:
+		if p.tenant == "" {
+			if !explicitEndpoints {
+				return fmt.Errorf("%w: tenant is required for asgardeo provider %q", ErrInvalidProviderConfig, p.id)
+			}
+			return nil
+		}
+		if !validIdentifierSegment(p.tenant) {
+			return fmt.Errorf("%w: invalid asgardeo tenant %q", ErrInvalidProviderConfig, p.tenant)
+		}
+		base := "https://api.asgardeo.io/t/" + p.tenant
+		p.issuer = base + "/oauth2/token"
+		p.authURL = base + "/oauth2/authorize"
+		p.tokenURL = base + "/oauth2/token"
+		p.userInfoURL = base + "/oauth2/userinfo"
+	case PresetShopify:
+		if p.host == "" {
+			if !explicitEndpoints {
+				return fmt.Errorf("%w: host is required for shopify provider %q", ErrInvalidProviderConfig, p.id)
+			}
+			return nil
+		}
+		if !validHostName(p.host) {
+			return fmt.Errorf("%w: invalid shopify host %q", ErrInvalidProviderConfig, p.host)
+		}
+		base := "https://" + p.host
+		p.issuer = base
+		p.authURL = base + "/admin/oauth/authorize"
+		p.tokenURL = base + "/admin/oauth/access_token"
+		p.userInfoURL = base + "/admin/api/2025-01/shop.json"
+	}
+	return nil
+}
+
+func validIdentifierSegment(s string) bool {
+	return tenantPattern.MatchString(s) && !strings.Contains(s, "..")
+}
+
+func validHostName(s string) bool {
+	return hostPattern.MatchString(s) && !strings.Contains(s, "..") && !strings.HasSuffix(s, ".")
+}
+
+func validateBaseDomain(raw, id string, allowPrivateIPs bool) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if err := ValidateEndpointURLWithOptions(trimmed, allowPrivateIPs); err != nil {
+		return "", errx.SafeError(
+			fmt.Sprintf("%s (%s): %s", ErrInvalidProviderConfig.Error(), id, err.Error()),
+			errors.Join(ErrInvalidProviderConfig, err),
+		)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return "", fmt.Errorf("%w: invalid domain %q for provider %q", ErrInvalidProviderConfig, raw, id)
+	}
+	return trimmed, nil
+}
+
+func (p *Provider) ID() string              { return p.id }
+func (p *Provider) Kind() string            { return p.kind }
+func (p *Provider) DisplayName() string     { return p.displayName }
+func (p *Provider) Icon() string            { return p.icon }
+func (p *Provider) ClientID() string        { return p.clientID }
+func (p *Provider) UsesPKCE() bool          { return p.pkce }
+func (p *Provider) TokenAuthMethod() string { return p.tokenAuthMethod }
+func (p *Provider) Issuer() string          { return p.issuer }
+func (p *Provider) AuthURL() string         { return p.authURL }
+func (p *Provider) TokenURL() string        { return p.tokenURL }
+func (p *Provider) UserInfoURL() string     { return p.userInfoURL }
+func (p *Provider) JWKSURL() string         { return p.jwksURL }
+func (p *Provider) Scopes() []string        { return slices.Clone(p.scopes) }
 
 // RegistrationFingerprint returns a deterministic SHA-256 fingerprint binding the provider's
 // endpoints, issuer, and client_id so callback state cannot be replayed across reconfigured providers.
 func (p *Provider) RegistrationFingerprint() string {
-	b, _ := json.Marshal([6]string{p.kind, p.issuer, p.authURL, p.tokenURL, p.userInfoURL, p.clientID})
+	b, _ := json.Marshal([7]string{p.kind, p.issuer, p.authURL, p.tokenURL, p.userInfoURL, p.jwksURL, p.clientID})
 	return fmt.Sprintf("provider:%x", sha256.Sum256(b))
 }

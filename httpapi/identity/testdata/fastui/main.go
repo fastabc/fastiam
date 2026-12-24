@@ -61,6 +61,20 @@ func main() {
 				}
 			case "/gh/emails":
 				return jsonResp(http.StatusOK, `[{"email":"owner-gh@personal.test","primary":true,"verified":true}]`), nil
+			case "/x/token":
+				if u, p, ok := r.BasicAuth(); !ok || u != "x_fixture" || p != "x_secret" {
+					return jsonResp(http.StatusUnauthorized, `{"error":"invalid_client"}`), nil
+				}
+				_ = r.ParseForm()
+				if r.FormValue("code_verifier") == "" {
+					return jsonResp(http.StatusBadRequest, `{"error":"invalid_grant"}`), nil
+				}
+				return jsonResp(http.StatusOK, `{"access_token":"tok_`+r.FormValue("code")+`"}`), nil
+			case "/x/me":
+				if r.Header.Get("Authorization") != "Bearer tok_x_owner" {
+					return jsonResp(http.StatusUnauthorized, `{"error":"unauthorized"}`), nil
+				}
+				return jsonResp(http.StatusOK, `{"data":{"id":"x_9002","name":"Owner X","username":"ownerx","confirmed_email":"owner-x@personal.test"}}`), nil
 			default:
 				return jsonResp(http.StatusNotFound, `{"error":"not_found"}`), nil
 			}
@@ -93,6 +107,20 @@ func main() {
 			must(err)
 			rm.AuthPolicy.SelfRegisterEnabled = true
 			_, err = auth.Realms().UpdateRealm(ctx, rm)
+			must(err)
+			must(enc.Encode(true))
+		case "oauth-catalog":
+			must(enc.Encode(auth.IdPs().OAuthProviderCatalog()))
+		case "enable-oauth-x":
+			_, err := auth.IdPs().UpsertOAuthProvider(ctx, id.SystemRealmID, iam.OAuthIdPInput{
+				ID: "x", Name: "X (Twitter)", Kind: id.IdPKindX, Enabled: true, AutoRegister: true,
+				Config: iam.OAuthIdPConfig{
+					ClientID: "x_fixture", ClientSecret: "x_secret",
+					AuthURL:     "https://x.fixture.test/x/auth",
+					TokenURL:    "https://x.fixture.test/x/token",
+					UserInfoURL: "https://x.fixture.test/x/me",
+				},
+			})
 			must(err)
 			must(enc.Encode(true))
 		case "enable-oauth":

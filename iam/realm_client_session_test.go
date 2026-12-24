@@ -356,7 +356,7 @@ func TestIdPServiceEncryptionAADOrderingAndSecretGuard(t *testing.T) {
 		t.Fatalf("endpoint change without secret: %v", err)
 	}
 
-	// Ordering of ListEnabledOAuth + TestLDAPConfig guard.
+	// Ordering of ListEnabledOAuth (popularity order: google -> github -> discord -> aws_cognito) + parameterized secret guard + TestLDAPConfig guard.
 	_, _ = idps.UpsertOAuthProvider(ctx, "app", identity.OAuthIdPInput{
 		ID: "google", Kind: domainid.IdPKindGoogle, Enabled: true,
 		Config: identity.OAuthIdPConfig{ClientID: "gg", ClientSecret: "sec", Scopes: []string{"openid", "email", "openid"}, AllowedDomains: []string{"App.Test", "app.test"}},
@@ -364,8 +364,27 @@ func TestIdPServiceEncryptionAADOrderingAndSecretGuard(t *testing.T) {
 	_, _ = idps.UpsertOAuthProvider(ctx, "app", identity.OAuthIdPInput{
 		ID: "disabled-ms", Kind: domainid.IdPKindMicrosoft, Enabled: false, Config: identity.OAuthIdPConfig{ClientID: "ms"},
 	})
-	if enabled, err := idps.ListEnabledOAuth(ctx, "app"); err != nil || len(enabled) != 2 || enabled[0].ID != "github" || enabled[1].ID != "google" {
+	if enabled, err := idps.ListEnabledOAuth(ctx, "app"); err != nil || len(enabled) != 2 || enabled[0].ID != "google" || enabled[1].ID != "github" {
 		t.Fatalf("ListEnabledOAuth: %+v err=%v", enabled, err)
+	}
+	if _, err := idps.UpsertOAuthProvider(ctx, "app", identity.OAuthIdPInput{
+		ID: "cognito", Kind: domainid.IdPKindAWSCognito, Enabled: true,
+		Config: identity.OAuthIdPConfig{ClientID: "cog_cid", ClientSecret: "cog_secret", Domain: "https://demo.auth.us-east-1.amazoncognito.com"},
+	}); err != nil {
+		t.Fatalf("UpsertOAuthProvider aws_cognito: %v", err)
+	}
+	// Changing derived-endpoint domain without explicit client_secret must be rejected.
+	if _, err := idps.UpsertOAuthProvider(ctx, "app", identity.OAuthIdPInput{
+		ID: "cognito", Kind: domainid.IdPKindAWSCognito, Enabled: true,
+		Config: identity.OAuthIdPConfig{ClientID: "cog_cid", Domain: "https://evil.auth.us-east-1.amazoncognito.com"},
+	}); !errors.Is(err, identity.ErrInvalidIdP) {
+		t.Fatalf("aws_cognito domain change without secret: %v", err)
+	}
+	if cat := idps.OAuthProviderCatalog(); len(cat) != 54 || cat[0].Kind != "google" || cat[1].Kind != "github" {
+		t.Fatalf("OAuthProviderCatalog: len=%d first=%v", len(cat), cat[:2])
+	}
+	if err := idps.Delete(ctx, "app", "cognito"); err != nil {
+		t.Fatalf("delete cognito: %v", err)
 	}
 	if err := idps.TestLDAPConfig(ctx, ldap.Config{Host: "remote.invalid"}); err == nil {
 		t.Fatal("expected plain remote LDAP TestLDAPConfig error")

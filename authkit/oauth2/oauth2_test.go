@@ -95,7 +95,7 @@ func TestPKCEStateNonceAndSSRFProtection(t *testing.T) {
 }
 
 func TestPresetsBuildAuthURLAndValidation(t *testing.T) {
-	if len(BuiltinPresets()) != 7 || !IsBuiltinPreset("github") || IsBuiltinPreset("oidc") || CanonicalOrder("github") >= CanonicalOrder("google") || CanonicalOrder("custom") != 999 {
+	if len(BuiltinPresets()) != 52 || !IsBuiltinPreset("github") || !IsBuiltinPreset("discord") || IsBuiltinPreset("oidc") || CanonicalOrder("google") >= CanonicalOrder("github") || CanonicalOrder("custom") != 999 {
 		t.Fatal("preset metadata mismatch")
 	}
 	for _, bad := range []ProviderConfig{

@@ -2,6 +2,10 @@
 
 English | [中文](./README.zh.md)
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/fastabc/fastiam.svg)](https://pkg.go.dev/github.com/fastabc/fastiam)
+[![CI](https://github.com/fastabc/fastiam/actions/workflows/ci.yml/badge.svg)](https://github.com/fastabc/fastiam/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/fastabc/fastiam)](https://github.com/fastabc/fastiam/releases)
+
 `fastiam` is a standalone, modular Go Identity & Access Management (IAM), RBAC+ABAC policy engine, and fail-closed Policy Decision Point (PDP) library.
 
 The root module (`github.com/fastabc/fastiam`, Go `1.25.0+`) has **zero third-party dependencies**—it builds solely on the Go standard library and `github.com/fastabc/fastkit`. Heavy drivers and transports live in isolated optional submodules with their own `go.mod` files.
@@ -14,7 +18,7 @@ The root module (`github.com/fastabc/fastiam`, Go `1.25.0+`) has **zero third-pa
 - **Identity & Auth Primitives (`authkit/`)**:
   - `password`: `PBKDF2Hasher`, `CompositeHasher` (zero-reset multi-algorithm verification and optional login rehash), complexity `Policy`, and `DomainTokenPolicy` over `fastkit/cryptox.TokenRing`.
   - `totp`: RFC 6238 constant-time ±1 step verification with `matchedStep` replay protection (90s limiter window) and recovery codes.
-  - `oauth2`: Built-in provider presets, OIDC Discovery, JWKS verification (RSA/ECDSA/Ed25519), and PKCE S256 using `fastkit/netx/ssrf` outbound protection, `fastkit/errx` secret-safe error wrapping, and `fastkit/iox` + `fastkit/jsonx` bounded single-value decoding.
+  - `oauth2`: 52 built-in third-party OAuth2/OIDC presets aligned with `github.com/golang/oauth2` (ordered by global adoption, plus generic `oidc` / `custom`), inspectable configuration & parameter key catalog (`PresetCatalog` / `IdPService.OAuthProviderCatalog`), OIDC Discovery, JWKS verification (RSA/ECDSA/Ed25519), and PKCE S256 using `fastkit/netx/ssrf` outbound protection, `fastkit/errx` secret-safe error wrapping, and `fastkit/iox` + `fastkit/jsonx` bounded single-value decoding. See [docs/oauth-providers.md](./docs/oauth-providers.md).
   - `ldap`: Pure-stdlib LDAPv3 / Active Directory BER client with TLS and StartTLS.
   - `ipfilter`: Fail-closed CIDR/IP allowlist delegating interval matching to `fastkit/ruleset.IPSet`.
 - **Security-First Session & Account Flows (`iam/`)**: HTTPS `__Host-` session cookies with no fallback to unprefixed names, `LockAccountForLogin` TOCTOU guard, single-use atomic Step-Up proofs (`GetAndDelete`), per-realm OIDC IdP with PKCE S256 and `client_credentials`, invitation CAS transitions, and `fastkit/cryptox.SecretBox` encryption at rest.

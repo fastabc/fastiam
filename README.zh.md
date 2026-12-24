@@ -2,6 +2,10 @@
 
 [English](./README.md) | 中文
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/fastabc/fastiam.svg)](https://pkg.go.dev/github.com/fastabc/fastiam)
+[![CI](https://github.com/fastabc/fastiam/actions/workflows/ci.yml/badge.svg)](https://github.com/fastabc/fastiam/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/fastabc/fastiam)](https://github.com/fastabc/fastiam/releases)
+
 `fastiam` 是一个独立的模块化 Go 身份与访问管理（IAM）、RBAC+ABAC 策略引擎以及 Fail-Closed 策略决策点（PDP）基础库。
 
 根模块（`github.com/fastabc/fastiam`，Go `1.25.0+`）保持**零第三方依赖**，仅依赖 Go 标准库与 `github.com/fastabc/fastkit`。数据库驱动、Redis、Argon2id 与 gRPC 等重型依赖全部隔离在拥有独立 `go.mod` 的可选子模块中。
@@ -14,7 +18,7 @@
 - **认证原语（`authkit/`）**：
   - `password`：`PBKDF2Hasher`、`CompositeHasher`（多算法无重置兼容验证与可选登录重哈希）、复杂度策略以及委托 `fastkit/cryptox.TokenRing` 的 `DomainTokenPolicy`。
   - `totp`：RFC 6238 恒定时间 ±1 步长校验，返回 `matchedStep` 以配合 90 秒重放防护，并支持恢复码。
-  - `oauth2`：内置常用提供商预设、OIDC Discovery、JWKS 验签（RSA/ECDSA/Ed25519）与 PKCE S256，全部外呼经由 `fastkit/netx/ssrf` 防护，并结合 `fastkit/errx` 安全错误脱敏与 `fastkit/iox`、`fastkit/jsonx` 有界严格解码。
+  - `oauth2`：参照 `github.com/golang/oauth2` 内置 52 个主流第三方 OAuth2/OIDC 预设（按使用广泛程度排序，并支持通用 `oidc` / `custom`），提供 `PresetCatalog` / `IdPService.OAuthProviderCatalog` 配置说明与参数 KEY 元数据、OIDC Discovery、JWKS 验签（RSA/ECDSA/Ed25519）与 PKCE S256，全部外呼经由 `fastkit/netx/ssrf` 防护，并结合 `fastkit/errx` 安全错误脱敏与 `fastkit/iox`、`fastkit/jsonx` 有界严格解码。详见 [docs/oauth-providers.md](./docs/oauth-providers.md)。
   - `ldap`：纯标准库 LDAPv3 / Active Directory BER 客户端，支持 TLS 与 StartTLS。
   - `ipfilter`：Fail-Closed 的 CIDR/IP 白名单薄壳，底层区间匹配委托 `fastkit/ruleset.IPSet`。
 - **会话与账户安全流（`iam/`）**：HTTPS 下强制 `__Host-` 会话 Cookie 且严禁回退读取无前缀 Cookie、`LockAccountForLogin` 防 TOCTOU 双重校验、单次原子消费 Step-Up 凭证（`GetAndDelete`）、每 Realm 独立 OIDC IdP（PKCE S256 与 `client_credentials`）、邀请函 CAS 状态流转以及基于 `fastkit/cryptox.SecretBox` 的静态加密。
