@@ -3,6 +3,7 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,23 +20,46 @@ import (
 // TargetResolver extracts a policy evaluation target from an HTTP request.
 type TargetResolver func(*http.Request) (authz.EvalTarget, error)
 
+func isAuthRejection(err error) bool {
+	return errors.Is(err, iam.ErrUnauthorized) ||
+		errors.Is(err, iam.ErrInvalidCredentials) ||
+		errors.Is(err, iam.ErrSessionExpired) ||
+		errors.Is(err, iam.ErrTokenExpired) ||
+		errors.Is(err, iam.ErrInvalidToken) ||
+		errors.Is(err, iam.ErrRealmMismatch) ||
+		errors.Is(err, iam.ErrSessionBindingMismatch) ||
+		errors.Is(err, iam.ErrAccountInactive) ||
+		errors.Is(err, iam.ErrAccountLocked) ||
+		errors.Is(err, iam.ErrAccountExpired) ||
+		errors.Is(err, iam.ErrRealmDisabled) ||
+		errors.Is(err, iam.ErrInvalidAccessToken) ||
+		errors.Is(err, iam.ErrClientDisabled) ||
+		errors.Is(err, iam.ErrClientNotFound) ||
+		errors.Is(err, iam.ErrForbidden)
+}
+
 // Authenticate extracts and verifies Bearer, X-API-Key, or realm-scoped session cookies.
-// When required is true, anonymous requests receive 401; invalid credentials always receive 401.
+// When required is true, anonymous requests receive 401; invalid credentials receive 401;
+// backend store/dependency failures receive 503.
 func Authenticate(auth *iam.AuthService, allowed domainid.RealmSet, required bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if auth == nil {
-				writeError(w, http.StatusServiceUnavailable, "ERR_AUTH_UNAVAILABLE", "authentication unavailable")
+				WriteError(w, http.StatusServiceUnavailable, "ERR_AUTH_UNAVAILABLE", "authentication unavailable")
 				return
 			}
 			p, present, err := auth.AuthenticateAllowedRealms(r, allowed)
 			if err != nil {
-				writeError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "invalid credentials")
+				if isAuthRejection(err) {
+					WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "invalid credentials")
+					return
+				}
+				WriteError(w, http.StatusServiceUnavailable, "ERR_AUTH_UNAVAILABLE", "authentication unavailable")
 				return
 			}
 			if !present {
 				if required {
-					writeError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
+					WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
 					return
 				}
 				next.ServeHTTP(w, r)
@@ -145,18 +169,37 @@ type CSRFConfig struct {
 	CookieName     string // optional double-submit cookie name; when set, token match is also accepted
 }
 
+// NewCSRF validates cfg and builds a CSRF protection middleware.
+// Unlike CSRF, NewCSRF fails fast if any AllowedOrigins entry is malformed.
+func NewCSRF(cfg CSRFConfig) (func(http.Handler) http.Handler, error) {
+	allowedOrigins := make(map[string]struct{}, len(cfg.AllowedOrigins))
+	for _, o := range cfg.AllowedOrigins {
+		parsed, err := httpx.ParseOrigin(strings.TrimSpace(o), httpx.OriginOptions{})
+		if err != nil {
+			return nil, errors.New("middleware: invalid AllowedOrigins entry")
+		}
+		allowedOrigins[parsed.Canonical] = struct{}{}
+	}
+	return buildCSRF(cfg, len(cfg.AllowedOrigins) > 0, allowedOrigins), nil
+}
+
 // CSRF enforces Sec-Fetch-Site + Origin same-origin checks (or double-submit CSRF token) on
 // state-changing requests authenticated via cookies. Pure Bearer/X-API-Key/mTLS requests are exempt.
+// If AllowedOrigins is configured but no entries parse validly, requests fail closed with 403.
 func CSRF(cfg CSRFConfig) func(http.Handler) http.Handler {
-	headerName := strings.TrimSpace(cfg.HeaderName)
-	if headerName == "" {
-		headerName = "X-CSRF-Token"
-	}
 	allowedOrigins := make(map[string]struct{}, len(cfg.AllowedOrigins))
 	for _, o := range cfg.AllowedOrigins {
 		if parsed, err := httpx.ParseOrigin(strings.TrimSpace(o), httpx.OriginOptions{}); err == nil {
 			allowedOrigins[parsed.Canonical] = struct{}{}
 		}
+	}
+	return buildCSRF(cfg, len(cfg.AllowedOrigins) > 0, allowedOrigins)
+}
+
+func buildCSRF(cfg CSRFConfig, hasAllowlist bool, allowedOrigins map[string]struct{}) func(http.Handler) http.Handler {
+	headerName := strings.TrimSpace(cfg.HeaderName)
+	if headerName == "" {
+		headerName = "X-CSRF-Token"
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,8 +220,34 @@ func CSRF(cfg CSRFConfig) func(http.Handler) http.Handler {
 					return
 				}
 			}
+			if len(r.Header.Values("Origin")) > 1 || len(r.Header.Values("Sec-Fetch-Site")) > 1 {
+				WriteError(w, http.StatusForbidden, "ERR_CSRF", "ambiguous origin headers")
+				return
+			}
+			if hasAllowlist {
+				if len(allowedOrigins) == 0 {
+					WriteError(w, http.StatusForbidden, "ERR_CSRF", "invalid csrf allowlist")
+					return
+				}
+				origin := strings.TrimSpace(r.Header.Get("Origin"))
+				if origin == "" {
+					WriteError(w, http.StatusForbidden, "ERR_CSRF", "missing Origin header")
+					return
+				}
+				parsed, err := httpx.ParseOrigin(origin, httpx.OriginOptions{})
+				if err != nil {
+					WriteError(w, http.StatusForbidden, "ERR_CSRF", "invalid Origin header")
+					return
+				}
+				if _, ok := allowedOrigins[parsed.Canonical]; !ok {
+					WriteError(w, http.StatusForbidden, "ERR_CSRF", "origin not allowed")
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
 			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
-				writeError(w, http.StatusForbidden, "ERR_CSRF", "cross-site request blocked")
+				WriteError(w, http.StatusForbidden, "ERR_CSRF", "cross-site request blocked")
 				return
 			}
 			origin := strings.TrimSpace(r.Header.Get("Origin"))
@@ -190,29 +259,26 @@ func CSRF(cfg CSRFConfig) func(http.Handler) http.Handler {
 				}
 			}
 			if origin == "" {
-				writeError(w, http.StatusForbidden, "ERR_CSRF", "missing Origin header")
+				WriteError(w, http.StatusForbidden, "ERR_CSRF", "missing Origin header")
 				return
 			}
 			parsed, err := httpx.ParseOrigin(origin, httpx.OriginOptions{})
 			if err != nil {
-				writeError(w, http.StatusForbidden, "ERR_CSRF", "invalid Origin header")
+				WriteError(w, http.StatusForbidden, "ERR_CSRF", "invalid Origin header")
 				return
 			}
-			if len(allowedOrigins) > 0 {
-				if _, ok := allowedOrigins[parsed.Canonical]; !ok {
-					writeError(w, http.StatusForbidden, "ERR_CSRF", "origin not allowed")
-					return
-				}
-				next.ServeHTTP(w, r)
-				return
+			expectedHTTPS := RequestMetaForRequest(r).HTTPS || r.TLS != nil
+			expectedScheme, defaultPort := "http", uint16(80)
+			if expectedHTTPS {
+				expectedScheme, defaultPort = "https", 443
 			}
-			defaultPort := uint16(80)
-			if parsed.Scheme == "https" {
-				defaultPort = 443
+			if parsed.Scheme != expectedScheme {
+				WriteError(w, http.StatusForbidden, "ERR_CSRF", "origin scheme mismatch")
+				return
 			}
 			reqAuth, err := netx.ParseAuthority(strings.TrimSpace(r.Host), netx.AuthorityOptions{DefaultPort: defaultPort})
 			if err != nil || parsed.Authority.Canonical != reqAuth.Canonical {
-				writeError(w, http.StatusForbidden, "ERR_CSRF", "origin host mismatch")
+				WriteError(w, http.StatusForbidden, "ERR_CSRF", "origin host mismatch")
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -225,12 +291,12 @@ func StepUp(auth *iam.AuthService, action string, targetID func(*http.Request) s
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p, ok := domainid.PrincipalFrom(r.Context())
-			if !ok || p.SessionID == "" {
-				writeError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "interactive session required")
+			if !ok || p.Kind != domainid.AccountKindHuman || p.CredentialKind != domainid.AuthenticatedSession || p.SessionID == "" || p.Ceiling != nil {
+				WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "interactive session required")
 				return
 			}
 			if auth == nil {
-				writeError(w, http.StatusServiceUnavailable, "ERR_AUTH_UNAVAILABLE", "authentication unavailable")
+				WriteError(w, http.StatusServiceUnavailable, "ERR_AUTH_UNAVAILABLE", "authentication unavailable")
 				return
 			}
 			tid := ""
@@ -245,7 +311,16 @@ func StepUp(auth *iam.AuthService, action string, targetID func(*http.Request) s
 				err = auth.ConsumeStepUpToken(r.Context(), p.SessionID, p.RealmID, p.AccountID, action, tid, proof)
 			}
 			if err != nil {
-				writeError(w, http.StatusForbidden, "ERR_STEP_UP_REQUIRED", err.Error())
+				switch {
+				case errors.Is(err, iam.ErrStepUpTOTPRequired):
+					WriteError(w, http.StatusForbidden, "ERR_STEP_UP_REQUIRED", "totp step-up verification required")
+				case errors.Is(err, iam.ErrStepUpRequired):
+					WriteError(w, http.StatusForbidden, "ERR_STEP_UP_REQUIRED", "step-up authentication required")
+				case errors.Is(err, iam.ErrStepUpInvalid), errors.Is(err, iam.ErrForbidden), errors.Is(err, iam.ErrUnauthorized), errors.Is(err, iam.ErrSessionExpired):
+					WriteError(w, http.StatusForbidden, "ERR_STEP_UP_REQUIRED", "invalid or expired step-up proof")
+				default:
+					WriteError(w, http.StatusServiceUnavailable, "ERR_AUTH_UNAVAILABLE", "step-up verification unavailable")
+				}
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -267,9 +342,14 @@ func isNonCookieRequest(r *http.Request) bool {
 	return r.TLS != nil && len(r.TLS.VerifiedChains) > 0
 }
 
-func writeError(w http.ResponseWriter, status int, code, msg string) {
+// WriteError writes a standard JSON error envelope {"code": ..., "error": ...}.
+func WriteError(w http.ResponseWriter, status int, code, msg string) {
 	_ = httpx.WriteJSON(w, status, struct {
 		Code  string `json:"code"`
 		Error string `json:"error"`
 	}{Code: code, Error: msg})
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	WriteError(w, status, code, msg)
 }

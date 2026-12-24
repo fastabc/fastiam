@@ -9,10 +9,22 @@ import (
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/pdp/decision"
 	"github.com/fastabc/fastiam/policy"
 	"github.com/fastabc/fastiam/store"
 )
+
+// TokenAuthenticator verifies a raw Bearer token across Realms and resolves an immutable Principal.
+type TokenAuthenticator interface {
+	AuthenticateAnyToken(ctx context.Context, rawToken string) (domainid.Principal, error)
+}
+
+// StoreTokenAuthenticator verifies a raw Bearer token on an already-open consistent store.Store
+// snapshot to keep verification atomic and avoid single-connection SQLite deadlocks.
+type StoreTokenAuthenticator interface {
+	AuthenticateAnyTokenOnStore(ctx context.Context, st store.Store, rawToken string) (domainid.Principal, error)
+}
 
 type storeAuthority struct {
 	store  store.Store
@@ -47,13 +59,53 @@ func NewObservedStoreService(
 	return New(authority, opts...)
 }
 
+func isPDPAuthRejection(err error) bool {
+	return errors.Is(err, decision.ErrUnauthorized) ||
+		errors.Is(err, iam.ErrUnauthorized) ||
+		errors.Is(err, iam.ErrInvalidCredentials) ||
+		errors.Is(err, iam.ErrSessionExpired) ||
+		errors.Is(err, iam.ErrTokenExpired) ||
+		errors.Is(err, iam.ErrInvalidToken) ||
+		errors.Is(err, iam.ErrRealmMismatch) ||
+		errors.Is(err, iam.ErrSessionBindingMismatch) ||
+		errors.Is(err, iam.ErrAccountInactive) ||
+		errors.Is(err, iam.ErrAccountLocked) ||
+		errors.Is(err, iam.ErrAccountExpired) ||
+		errors.Is(err, iam.ErrRealmDisabled) ||
+		errors.Is(err, iam.ErrInvalidAccessToken) ||
+		errors.Is(err, iam.ErrClientDisabled) ||
+		errors.Is(err, iam.ErrClientNotFound) ||
+		errors.Is(err, iam.ErrForbidden)
+}
+
 func (a *storeAuthority) Evaluate(ctx context.Context, clientURI, token string, checks []decision.CheckInput) ([]decision.Decision, int64, error) {
 	storeAuthn, hasStoreAuth := a.authn.(StoreTokenAuthenticator)
+
+	// When the authenticator does not support snapshot-bound authentication,
+	// verify the workload mTLS client and allowed permissions BEFORE calling
+	// AuthenticateAnyToken so untrusted workloads cannot trigger token verification
+	// side effects (e.g. TouchSession) and we avoid holding a snapshot open across
+	// external auth calls (which could deadlock single-connection SQLite).
 	var (
 		prePrincipal domainid.Principal
 		preAuthErr   error
 	)
 	if !hasStoreAuth {
+		client, err := a.store.GetClientBySPIFFEURI(ctx, clientURI)
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, 0, decision.ErrForbidden
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if !client.Enabled || len(client.AllowedPermissions) == 0 {
+			return nil, 0, decision.ErrForbidden
+		}
+		for _, q := range checks {
+			if !policy.MatchAnyPattern(client.AllowedPermissions, q.Permission) {
+				return nil, 0, decision.ErrForbidden
+			}
+		}
 		prePrincipal, preAuthErr = a.authn.AuthenticateAnyToken(ctx, token)
 	}
 
@@ -70,6 +122,11 @@ func (a *storeAuthority) Evaluate(ctx context.Context, clientURI, token string, 
 		if !client.Enabled || len(client.AllowedPermissions) == 0 {
 			return decision.ErrForbidden
 		}
+		for _, q := range checks {
+			if !policy.MatchAnyPattern(client.AllowedPermissions, q.Permission) {
+				return decision.ErrForbidden
+			}
+		}
 
 		var (
 			principal domainid.Principal
@@ -81,10 +138,13 @@ func (a *storeAuthority) Evaluate(ctx context.Context, clientURI, token string, 
 			principal, authErr = prePrincipal, preAuthErr
 		}
 		if authErr != nil {
-			if errors.Is(authErr, decision.ErrUnavailable) || errors.Is(authErr, context.Canceled) || errors.Is(authErr, context.DeadlineExceeded) {
+			if errors.Is(authErr, context.Canceled) || errors.Is(authErr, context.DeadlineExceeded) {
 				return authErr
 			}
-			return decision.ErrUnauthorized
+			if isPDPAuthRejection(authErr) {
+				return decision.ErrUnauthorized
+			}
+			return decision.ErrUnavailable
 		}
 		if principal.AccountID == "" || principal.RealmID == "" {
 			return decision.ErrUnauthorized
@@ -94,12 +154,6 @@ func (a *storeAuthority) Evaluate(ctx context.Context, clientURI, token string, 
 			return decision.ErrUnauthorized
 		}
 		principal.ClientID = client.ID
-
-		for _, q := range checks {
-			if !policy.MatchAnyPattern(client.AllowedPermissions, q.Permission) {
-				return decision.ErrForbidden
-			}
-		}
 
 		now := time.Now().UTC()
 		reqs := make([]authz.PolicyRequest, len(checks))
@@ -120,7 +174,7 @@ func (a *storeAuthority) Evaluate(ctx context.Context, clientURI, token string, 
 			}
 		}
 
-		decs, rev, err := a.engine.EvaluateBatchOnSnapshot(ctx, tx, reqs)
+		decs, rev, err := a.engine.CheckDecisionsOnSnapshot(ctx, tx, reqs)
 		if err != nil {
 			return err
 		}

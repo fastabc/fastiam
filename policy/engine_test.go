@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/policy"
@@ -146,10 +147,10 @@ func setupFixture(t *testing.T) (*instrumentedStore, *scope.Service, *policy.Eng
 				return err
 			}
 		}
-		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: domainid.SystemOwnerRoleID, RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID, SystemRealmOnly: true, BuiltIn: true, Name: "System Owner", Rules: map[string]string{"*": authz.EffectAllow}})
+		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: domainid.SystemOwnerRoleID, RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID, SystemRealmOnly: true, BuiltIn: true, Name: "System Owner", Rules: map[string]authz.Effect{"*": authz.EffectAllow}})
 		_ = tx.UpsertRole(ctx, authz.PolicyRole{
 			ID: "role_subadmin", RealmID: domainid.SystemRealmID, ScopeID: "org_a", SystemRealmOnly: true, Name: "Org A Orders Admin",
-			Rules: map[string]string{"iam:roles.write": authz.EffectAllow, "iam:bindings.write": authz.EffectAllow, "orders:items.read": authz.EffectAllow, "orders:items.write": authz.EffectAllow},
+			Rules: map[string]authz.Effect{"iam:roles.write": authz.EffectAllow, "iam:bindings.write": authz.EffectAllow, "orders:items.read": authz.EffectAllow, "orders:items.write": authz.EffectAllow},
 		})
 		_ = tx.CreateBinding(ctx, authz.PolicyBinding{ID: "bnd_owner", ScopeID: authz.RootScopeID, RealmID: domainid.SystemRealmID, SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_owner", RoleID: domainid.SystemOwnerRoleID, Inheritable: true})
 		return tx.CreateBinding(ctx, authz.PolicyBinding{ID: "bnd_subadmin", ScopeID: "org_a", RealmID: domainid.SystemRealmID, SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_subadmin", RoleID: "role_subadmin", Inheritable: true})
@@ -166,30 +167,30 @@ func TestSecurityRegressionsAntiEscalationAndFailClosed(t *testing.T) {
 	subAdmin := domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: "acc_subadmin"}
 
 	// 1. System role tamper & ScopeID immutability.
-	if err := eng.ValidateRoleWrite(ctx, st, owner, authz.PolicyRole{ID: domainid.SystemOwnerRoleID, RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID, SystemRealmOnly: true, Name: "Tampered", Rules: map[string]string{"*": authz.EffectAllow}}); !errors.Is(err, policy.ErrSystemRoleImmutable) {
+	if err := eng.ValidateRoleWrite(ctx, st, owner, authz.PolicyRole{ID: domainid.SystemOwnerRoleID, RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID, SystemRealmOnly: true, Name: "Tampered", Rules: map[string]authz.Effect{"*": authz.EffectAllow}}); !errors.Is(err, policy.ErrSystemRoleImmutable) {
 		t.Fatalf("1a: %v", err)
 	}
 	if err := eng.ValidateRoleWrite(ctx, st, owner, authz.PolicyRole{ID: "role_fake_sys", ScopeID: authz.RootScopeID, SystemRealmOnly: true, BuiltIn: true, Name: "Fake"}); !errors.Is(err, policy.ErrSystemRoleImmutable) {
 		t.Fatalf("1b: %v", err)
 	}
-	if err := eng.ValidateRoleWrite(ctx, st, owner, authz.PolicyRole{ID: "role_subadmin", RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID, SystemRealmOnly: true, Name: "Moved", Rules: map[string]string{"orders:items.read": authz.EffectAllow}}); !errors.Is(err, policy.ErrRoleScopeImmutable) {
+	if err := eng.ValidateRoleWrite(ctx, st, owner, authz.PolicyRole{ID: "role_subadmin", RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID, SystemRealmOnly: true, Name: "Moved", Rules: map[string]authz.Effect{"orders:items.read": authz.EffectAllow}}); !errors.Is(err, policy.ErrRoleScopeImmutable) {
 		t.Fatalf("1c: %v", err)
 	}
 
 	// 2. Role escalation (concrete, wildcard escape, platform-reserved on business role).
-	if err := eng.ValidateRoleWrite(ctx, st, subAdmin, authz.PolicyRole{ID: "role_esc_concrete", RealmID: domainid.SystemRealmID, ScopeID: "org_a", SystemRealmOnly: true, Name: "Esc", Rules: map[string]string{"orders:billing.export": authz.EffectAllow}}); !errors.Is(err, policy.ErrPrivilegeEscalation) {
+	if err := eng.ValidateRoleWrite(ctx, st, subAdmin, authz.PolicyRole{ID: "role_esc_concrete", RealmID: domainid.SystemRealmID, ScopeID: "org_a", SystemRealmOnly: true, Name: "Esc", Rules: map[string]authz.Effect{"orders:billing.export": authz.EffectAllow}}); !errors.Is(err, policy.ErrPrivilegeEscalation) {
 		t.Fatalf("2a: %v", err)
 	}
-	if err := eng.ValidateRoleWrite(ctx, st, subAdmin, authz.PolicyRole{ID: "role_esc_wild", RealmID: domainid.SystemRealmID, ScopeID: "org_a", SystemRealmOnly: true, Name: "Wild", Rules: map[string]string{"orders:items.*": authz.EffectAllow}}); !errors.Is(err, policy.ErrPrivilegeEscalation) {
+	if err := eng.ValidateRoleWrite(ctx, st, subAdmin, authz.PolicyRole{ID: "role_esc_wild", RealmID: domainid.SystemRealmID, ScopeID: "org_a", SystemRealmOnly: true, Name: "Wild", Rules: map[string]authz.Effect{"orders:items.*": authz.EffectAllow}}); !errors.Is(err, policy.ErrPrivilegeEscalation) {
 		t.Fatalf("2b: %v", err)
 	}
-	if err := eng.ValidateRoleWrite(ctx, st, owner, authz.PolicyRole{ID: "role_biz_bad", RealmID: "customers", ScopeID: "org_a", Name: "BadBiz", Rules: map[string]string{"iam:accounts.read": authz.EffectAllow}}); !errors.Is(err, policy.ErrPlatformReservedPermission) {
+	if err := eng.ValidateRoleWrite(ctx, st, owner, authz.PolicyRole{ID: "role_biz_bad", RealmID: "customers", ScopeID: "org_a", Name: "BadBiz", Rules: map[string]authz.Effect{"iam:accounts.read": authz.EffectAllow}}); !errors.Is(err, domain.ErrPlatformReservedPermission) {
 		t.Fatalf("2c: %v", err)
 	}
 
 	// 3. Cross-subtree binding blocked on write AND ignored at runtime.
 	_, _ = st.WithPolicyTx(ctx, func(tx storage.Store) error {
-		return tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_org_a_only", RealmID: domainid.SystemRealmID, ScopeID: "org_a", SystemRealmOnly: true, Name: "Local", Rules: map[string]string{"orders:items.read": authz.EffectAllow}})
+		return tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_org_a_only", RealmID: domainid.SystemRealmID, ScopeID: "org_a", SystemRealmOnly: true, Name: "Local", Rules: map[string]authz.Effect{"orders:items.read": authz.EffectAllow}})
 	})
 	if err := eng.ValidateBindingWrite(ctx, st, owner, authz.PolicyBinding{ID: "bnd_cross", ScopeID: "org_b", RealmID: domainid.SystemRealmID, SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_subadmin", RoleID: "role_org_a_only"}); !errors.Is(err, policy.ErrOutsideRoleScope) {
 		t.Fatalf("3a: %v", err)
@@ -208,7 +209,7 @@ func TestSecurityRegressionsAntiEscalationAndFailClosed(t *testing.T) {
 	if err := eng.ValidateGrantWrite(ctx, st, owner, authz.ResourceGrant{ID: "g2", ScopeID: "org_b", RealmID: "customers", ResourceType: "order", ResourceID: "o1", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_alice", Action: "orders:items.read", Effect: authz.EffectAllow}); !errors.Is(err, policy.ErrOutsideRealmScope) {
 		t.Fatalf("4b: %v", err)
 	}
-	if err := eng.ValidateGrantWrite(ctx, st, owner, authz.ResourceGrant{ID: "g3", ScopeID: "org_a", RealmID: "customers", ResourceType: "order", ResourceID: "o1", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_alice", Action: "orders:billing.export", Effect: authz.EffectAllow}); !errors.Is(err, policy.ErrPlatformReservedPermission) {
+	if err := eng.ValidateGrantWrite(ctx, st, owner, authz.ResourceGrant{ID: "g3", ScopeID: "org_a", RealmID: "customers", ResourceType: "order", ResourceID: "o1", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_alice", Action: "orders:billing.export", Effect: authz.EffectAllow}); !errors.Is(err, domain.ErrPlatformReservedPermission) {
 		t.Fatalf("4c: %v", err)
 	}
 
@@ -221,12 +222,12 @@ func TestSecurityRegressionsAntiEscalationAndFailClosed(t *testing.T) {
 	}
 
 	// 6. Malformed ABAC condition rejected on write + fail-closed on DENY role at runtime.
-	if err := eng.ValidateRoleWrite(ctx, st, owner, authz.PolicyRole{ID: "r_bad", RealmID: "customers", ScopeID: "org_a", Name: "Bad", Rules: map[string]string{"orders:items.read": authz.EffectAllow}, ConditionJSON: `{"field":"subject.tier","op":"bogus","value":"vip"}`}); !errors.Is(err, policy.ErrInvalidCondition) {
+	if err := eng.ValidateRoleWrite(ctx, st, owner, authz.PolicyRole{ID: "r_bad", RealmID: "customers", ScopeID: "org_a", Name: "Bad", Rules: map[string]authz.Effect{"orders:items.read": authz.EffectAllow}, ConditionJSON: `{"field":"subject.tier","op":"bogus","value":"vip"}`}); !errors.Is(err, policy.ErrInvalidCondition) {
 		t.Fatalf("6a: %v", err)
 	}
 	_, _ = st.WithPolicyTx(ctx, func(tx storage.Store) error {
-		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "r_allow", RealmID: "customers", ScopeID: "org_a", Name: "Allow", Rules: map[string]string{"orders:items.read": authz.EffectAllow}})
-		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "r_bdeny", RealmID: "customers", ScopeID: "org_a", Name: "BrokenDeny", Rules: map[string]string{"orders:items.read": authz.EffectDeny}, ConditionJSON: `{BROKEN JSON`})
+		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "r_allow", RealmID: "customers", ScopeID: "org_a", Name: "Allow", Rules: map[string]authz.Effect{"orders:items.read": authz.EffectAllow}})
+		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "r_bdeny", RealmID: "customers", ScopeID: "org_a", Name: "BrokenDeny", Rules: map[string]authz.Effect{"orders:items.read": authz.EffectDeny}, ConditionJSON: `{BROKEN JSON`})
 		_ = tx.CreateBinding(ctx, authz.PolicyBinding{ID: "ba1", ScopeID: "org_a", RealmID: "customers", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_alice", RoleID: "r_allow", Inheritable: true})
 		return tx.CreateBinding(ctx, authz.PolicyBinding{ID: "ba2", ScopeID: "org_a", RealmID: "customers", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_alice", RoleID: "r_bdeny", Inheritable: true})
 	})
@@ -252,7 +253,7 @@ func TestSnapshotCacheSingleflightMetricsAndZeroNPlusOne(t *testing.T) {
 	eng.SetMetrics(&metrics)
 
 	_, _ = st.WithPolicyTx(ctx, func(tx storage.Store) error {
-		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_cust_reader", RealmID: "customers", ScopeID: "org_a", Name: "Reader", Rules: map[string]string{"orders:items.read": authz.EffectAllow}})
+		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_cust_reader", RealmID: "customers", ScopeID: "org_a", Name: "Reader", Rules: map[string]authz.Effect{"orders:items.read": authz.EffectAllow}})
 		return tx.CreateBinding(ctx, authz.PolicyBinding{ID: "bnd_alice", ScopeID: "org_a", RealmID: "customers", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_alice", RoleID: "role_cust_reader", Inheritable: true})
 	})
 
@@ -355,12 +356,12 @@ func TestDryRunTreeAndFastPathParity(t *testing.T) {
 	// DryRunRoleReport: subadmin reduction + bounded active inheritance + ownership guards.
 	if rpt, err := eng.DryRunRoleReport(ctx, authz.PolicyRole{
 		ID: "role_subadmin", RealmID: domainid.SystemRealmID, ScopeID: "org_a", SystemRealmOnly: true, Name: "Reduced",
-		Rules: map[string]string{"orders:items.read": authz.EffectAllow},
+		Rules: map[string]authz.Effect{"orders:items.read": authz.EffectAllow},
 	}, 20); err != nil || len(rpt.Impacts) != 3 || len(rpt.Impacts[0].Lost) == 0 || rpt.Impacts[0].ScopeID != "org_a" || rpt.Impacts[2].ScopeID != "prj_core" {
 		t.Fatalf("subadmin dry-run: %+v %v", rpt, err)
 	}
 
-	base := authz.PolicyRole{ID: "base", ScopeID: "org_a", RealmID: "customers", Name: "Base", Rules: map[string]string{"orders:items.read": authz.EffectAllow}}
+	base := authz.PolicyRole{ID: "base", ScopeID: "org_a", RealmID: "customers", Name: "Base", Rules: map[string]authz.Effect{"orders:items.read": authz.EffectAllow}}
 	_, _ = st.WithPolicyTx(ctx, func(tx storage.Store) error {
 		_ = tx.UpsertRole(ctx, base)
 		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "derived", ScopeID: "org_a", RealmID: "customers", Name: "Derived", InheritsFrom: base.ID})
@@ -375,7 +376,7 @@ func TestDryRunTreeAndFastPathParity(t *testing.T) {
 	if rpt, err := eng.DryRunRoleReport(ctx, base, 1); err != nil || rpt.SampledCount != 1 || !rpt.Truncated || len(rpt.Impacts) != 0 {
 		t.Fatalf("unchanged sample: %+v %v", rpt, err)
 	}
-	base.Rules = map[string]string{}
+	base.Rules = map[string]authz.Effect{}
 	rpt, err := eng.DryRunRoleReport(ctx, base, 4)
 	if err != nil || rpt.SampledCount != 4 || rpt.Truncated || len(rpt.Impacts) != 4 {
 		t.Fatalf("bounded inheritance dry-run: %+v %v", rpt, err)
@@ -398,7 +399,7 @@ func TestDryRunTreeAndFastPathParity(t *testing.T) {
 
 	// Check / CheckDecision / Evaluate parity across RBAC, ABAC, and boundary deny.
 	_, _ = st.WithPolicyTx(ctx, func(tx storage.Store) error {
-		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_abac_vip", RealmID: "customers", ScopeID: "org_a", Name: "VIP", Rules: map[string]string{"orders:items.write": authz.EffectAllow}, ConditionJSON: `{"field":"subject.tier","op":"eq","value":"vip"}`})
+		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_abac_vip", RealmID: "customers", ScopeID: "org_a", Name: "VIP", Rules: map[string]authz.Effect{"orders:items.write": authz.EffectAllow}, ConditionJSON: `{"field":"subject.tier","op":"eq","value":"vip"}`})
 		_ = tx.CreateBinding(ctx, authz.PolicyBinding{ID: "bnd_a_vip", ScopeID: "org_a", RealmID: "customers", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_alice", RoleID: "role_abac_vip", Inheritable: true})
 		return tx.CreateBinding(ctx, authz.PolicyBinding{ID: "bnd_b_vip", ScopeID: "org_a", RealmID: "customers", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_bob", RoleID: "role_abac_vip", Inheritable: true})
 	})
@@ -441,9 +442,9 @@ func TestCandidateScopesAndEvalSession500Scopes(t *testing.T) {
 		_ = st.CreateAccount(ctx, a)
 	}
 	for _, r := range []authz.PolicyRole{
-		{ID: "role_ed", Name: "Editor", ScopeID: authz.RootScopeID, SystemRealmOnly: true, Rules: map[string]string{"content:entries.read": "ALLOW", "media:assets.read": "ALLOW"}},
-		{ID: "role_deny", Name: "Deny", ScopeID: authz.RootScopeID, SystemRealmOnly: true, Rules: map[string]string{"content:*": "DENY", "media:*": "DENY"}},
-		{ID: "role_owner", Name: "Owner", ScopeID: authz.RootScopeID, SystemRealmOnly: true, Rules: map[string]string{"*": "ALLOW"}},
+		{ID: "role_ed", Name: "Editor", ScopeID: authz.RootScopeID, SystemRealmOnly: true, Rules: map[string]authz.Effect{"content:entries.read": "ALLOW", "media:assets.read": "ALLOW"}},
+		{ID: "role_deny", Name: "Deny", ScopeID: authz.RootScopeID, SystemRealmOnly: true, Rules: map[string]authz.Effect{"content:*": "DENY", "media:*": "DENY"}},
+		{ID: "role_owner", Name: "Owner", ScopeID: authz.RootScopeID, SystemRealmOnly: true, Rules: map[string]authz.Effect{"*": "ALLOW"}},
 	} {
 		_ = st.UpsertRole(ctx, r)
 	}
@@ -546,8 +547,8 @@ func BenchmarkPolicyEngine(b *testing.B) {
 	_, _ = st.WithPolicyTx(ctx, func(tx storage.Store) error {
 		_ = tx.CreateRealm(ctx, domainid.Realm{ID: "customers", Name: "C", Enabled: true, RootScopeID: "org_a", Boundary: []string{"orders:items.read", "orders:items.write"}})
 		_ = tx.CreateAccount(ctx, domainid.Account{ID: "acc_1", RealmID: "customers", Email: "a@b.c", AdminState: domainid.AccountAdminEnabled, Attributes: map[string]string{"tier": "vip"}})
-		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "r_rbac", RealmID: "customers", ScopeID: "org_a", Name: "RBAC", Rules: map[string]string{"orders:items.read": authz.EffectAllow}})
-		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "r_abac", RealmID: "customers", ScopeID: "org_a", Name: "ABAC", Rules: map[string]string{"orders:items.write": authz.EffectAllow}, ConditionJSON: `{"field":"subject.tier","op":"eq","value":"vip"}`})
+		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "r_rbac", RealmID: "customers", ScopeID: "org_a", Name: "RBAC", Rules: map[string]authz.Effect{"orders:items.read": authz.EffectAllow}})
+		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "r_abac", RealmID: "customers", ScopeID: "org_a", Name: "ABAC", Rules: map[string]authz.Effect{"orders:items.write": authz.EffectAllow}, ConditionJSON: `{"field":"subject.tier","op":"eq","value":"vip"}`})
 		_ = tx.CreateBinding(ctx, authz.PolicyBinding{ID: "b1", ScopeID: "org_a", RealmID: "customers", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_1", RoleID: "r_rbac", Inheritable: true})
 		return tx.CreateBinding(ctx, authz.PolicyBinding{ID: "b2", ScopeID: "org_a", RealmID: "customers", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc_1", RoleID: "r_abac", Inheritable: true})
 	})

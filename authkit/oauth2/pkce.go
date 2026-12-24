@@ -1,11 +1,12 @@
 package oauth2
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 const (
@@ -43,9 +44,24 @@ func ComputePKCEChallenge(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
+// ValidPKCEVerifier reports whether verifier conforms to RFC 7636 §4.1
+// (43..128 unreserved URI characters: ALPHA / DIGIT / "-" / "." / "_" / "~").
+func ValidPKCEVerifier(verifier string) bool {
+	if len(verifier) < 43 || len(verifier) > 128 {
+		return false
+	}
+	for i := 0; i < len(verifier); i++ {
+		c := verifier[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~') {
+			return false
+		}
+	}
+	return true
+}
+
 // VerifyPKCE verifies an RFC 7636 S256 verifier against an expected challenge in constant time.
 func VerifyPKCE(verifier, challenge string) bool {
-	if len(verifier) < 43 || len(verifier) > 128 || len(challenge) == 0 {
+	if !ValidPKCEVerifier(verifier) || len(challenge) == 0 {
 		return false
 	}
 	got := ComputePKCEChallenge(verifier)
@@ -67,9 +83,5 @@ func RandomToken(nBytes int) (string, error) {
 	if nBytes <= 0 {
 		return "", errors.New("oauth2: random token byte length must be positive")
 	}
-	b := make([]byte, nBytes)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
+	return cryptox.RandomBase64URL(nBytes)
 }

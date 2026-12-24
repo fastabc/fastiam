@@ -3,7 +3,9 @@ package iam
 import (
 	"context"
 
+	"github.com/fastabc/fastiam/audit"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
+	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
 )
 
@@ -32,9 +34,13 @@ func (s *AuthService) withAuditPolicyTx(ctx context.Context, fn func(store.Store
 }
 
 func (s *AuthService) runAuditTx(ctx context.Context, fn func(store.Store) error, policy bool) (int64, error) {
+	return runAuditedTx(ctx, s.store, s.audit, fn, policy)
+}
+
+func runAuditedTx(ctx context.Context, st store.Store, aud *audit.Recorder, fn func(store.Store) error, policy bool) (int64, error) {
 	var events []domainaudit.Event
-	run := func(st store.Store) error {
-		tx := &auditedTx{Store: st}
+	run := func(s store.Store) error {
+		tx := &auditedTx{Store: s}
 		err := fn(tx)
 		events = tx.events
 		return err
@@ -42,14 +48,21 @@ func (s *AuthService) runAuditTx(ctx context.Context, fn func(store.Store) error
 	var version int64
 	var err error
 	if policy {
-		version, err = s.store.WithPolicyTx(ctx, run)
+		version, err = st.WithPolicyTx(ctx, run)
 	} else {
-		err = s.store.WithTx(ctx, run)
+		err = st.WithTx(ctx, run)
 	}
-	if err == nil {
+	if err == nil && aud != nil {
 		for _, ev := range events {
-			s.audit.NotifySinks(ctx, ev)
+			aud.NotifySinks(ctx, ev)
 		}
 	}
 	return version, err
+}
+
+func auditActorFromContext(ctx context.Context, fallbackID string) (actorID, actorName string) {
+	if p, ok := domainid.PrincipalFrom(ctx); ok && p.AccountID != "" {
+		return p.AccountID, p.DisplayName
+	}
+	return fallbackID, ""
 }

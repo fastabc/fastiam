@@ -7,12 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
-)
-
-var (
-	ErrPlatformReservedPermission = domain.ErrPlatformReservedPermission
-	ErrEmptyBusinessBoundary      = domain.ErrEmptyBusinessBoundary
-	ErrInvalidPermissionKey       = domain.ErrInvalidPermissionCode
+	"sync/atomic"
 )
 
 // PermissionTreeResource groups permissions under one resource inside a module.
@@ -29,16 +24,19 @@ type PermissionTreeGroup struct {
 	Resources []PermissionTreeResource `json:"resources"`
 }
 
-// ValidPermissionKey reports whether code matches the canonical module:resource.action syntax.
-func ValidPermissionKey(code string) bool {
-	return domain.ValidatePermissionCode(code) == nil
-}
-
-// Registry holds all registered permissions for Studio UI rendering, validation, and Effective evaluation.
+// Registry holds all registered permissions for admin UI rendering, validation, and Effective evaluation.
 type Registry struct {
 	mu                       sync.RWMutex
 	perms                    map[string]authz.Permission
 	reservedResourcePrefixes []string
+	reservedVersion          atomic.Uint64
+}
+
+func (r *Registry) reservedRev() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.reservedVersion.Load()
 }
 
 // NewRegistry creates a permission registry pre-seeded with built-in core IAM platform permissions.
@@ -55,6 +53,7 @@ func (r *Registry) addReservedResourcePrefixLocked(prefix string) {
 	}
 	if !slices.Contains(r.reservedResourcePrefixes, p) {
 		r.reservedResourcePrefixes = append(r.reservedResourcePrefixes, p)
+		r.reservedVersion.Add(1)
 	}
 }
 
@@ -136,8 +135,8 @@ func (r *Registry) ValidateRoleForRealm(role authz.PolicyRole) error {
 		return nil
 	}
 	for pat, effect := range role.Rules {
-		if strings.EqualFold(effect, authz.EffectAllow) && r.IsPlatformReserved(pat) {
-			return ErrPlatformReservedPermission
+		if strings.EqualFold(string(effect), string(authz.EffectAllow)) && r.IsPlatformReserved(pat) {
+			return domain.ErrPlatformReservedPermission
 		}
 	}
 	return nil
@@ -156,13 +155,13 @@ func (r *Registry) Register(perms ...authz.Permission) {
 	}
 }
 
-// RegisterNew validates each permission key and inserts it only if not already registered.
+// RegisterNew validates each permission code and inserts it only if not already registered.
 func (r *Registry) RegisterNew(perms ...authz.Permission) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, p := range perms {
-		if !ValidPermissionKey(p.Code) {
-			return fmt.Errorf("%w: %q", ErrInvalidPermissionKey, p.Code)
+		if err := domain.ValidatePermissionCode(p.Code); err != nil {
+			return err
 		}
 		if _, exists := r.perms[p.Code]; exists {
 			return fmt.Errorf("policy: permission %q already registered", p.Code)
@@ -199,7 +198,7 @@ func (r *Registry) List(includeSystem bool) []authz.Permission {
 	return out
 }
 
-// Tree returns registered permissions grouped as Module -> Resource -> Permission for Studio UI pickers.
+// Tree returns registered permissions grouped as Module -> Resource -> Permission for admin UI pickers.
 func (r *Registry) Tree(includeSystem bool) []PermissionTreeGroup {
 	perms := r.List(includeSystem)
 	byMod := make(map[string]map[string][]authz.Permission)
@@ -244,7 +243,31 @@ func (r *Registry) Tree(includeSystem bool) []PermissionTreeGroup {
 
 // RegisterBuiltin seeds the core fastiam platform IAM permissions.
 func (r *Registry) RegisterBuiltin() {
-	r.Register(authz.Permission{Code: "realm:config.read", Description: "View realm configurations", SystemOnly: true}, authz.Permission{Code: "realm:config.write", Description: "Create, edit, or delete realms and boundaries", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "client:apps.read", Description: "View realm clients and workloads", SystemOnly: true}, authz.Permission{Code: "client:apps.write", Description: "Create, edit, rotate secrets, or delete clients", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "idp:providers.read", Description: "View identity providers", SystemOnly: true}, authz.Permission{Code: "idp:providers.write", Description: "Configure OAuth2, OIDC, or LDAP identity providers", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "scope:nodes.read", Description: "View scope tree nodes", SystemOnly: true}, authz.Permission{Code: "scope:nodes.write", Description: "Create, edit, or move scope tree nodes", SystemOnly: true}, authz.Permission{Code: "scope:nodes.delete", Description: "Soft-delete, restore, or purge scope tree nodes", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "scope:nodes.boundary", Description: "Modify scope permission boundaries", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "iam:accounts.read", Description: "View accounts directory", SystemOnly: true}, authz.Permission{Code: "iam:accounts.write", Description: "Create, update, unlock, disable, or reset accounts", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "iam:groups.read", Description: "View groups and memberships", SystemOnly: true}, authz.Permission{Code: "iam:groups.write", Description: "Manage groups and memberships", SystemOnly: true}, authz.Permission{Code: "iam:invitations.read", Description: "View account invitations", SystemOnly: true}, authz.Permission{Code: "iam:invitations.write", Description: "Create or revoke account invitations", SystemOnly: true}, authz.Permission{Code: "iam:roles.read", Description: "View roles and permission rules", SystemOnly: true}, authz.Permission{Code: "iam:roles.write", Description: "Create, edit, or delete roles", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "iam:bindings.read", Description: "View role bindings and resource grants", SystemOnly: true}, authz.Permission{Code: "iam:bindings.write", Description: "Assign or revoke role bindings and resource grants", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "audit:logs.read", Description: "View operational audit logs and login events", SystemOnly: true}, authz.Permission{Code: "system:settings.read", Description: "View system settings", SystemOnly: true}, authz.Permission{Code: "system:settings.write", Description: "Update system settings", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "tenant:catalog.read", Description: "View tenants and database pool bindings", SystemOnly: true}, authz.Permission{Code: "tenant:catalog.write", Description: "Create, update, or retire tenants", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "site:config.read", Description: "View site route and domain bindings", SystemOnly: true}, authz.Permission{Code: "site:config.write", Description: "Create, update, or delete site route bindings", Dangerous: true, SystemOnly: true}, authz.Permission{Code: "pool:config.read", Description: "View registered physical database pools", SystemOnly: true}, authz.Permission{Code: "pool:config.write", Description: "Manage physical database pool bindings", Dangerous: true, SystemOnly: true})
+	r.Register(
+		authz.Permission{Code: "realm:config.read", Description: "View realm configurations", SystemOnly: true},
+		authz.Permission{Code: "realm:config.write", Description: "Create, edit, or delete realms and boundaries", Dangerous: true, SystemOnly: true},
+		authz.Permission{Code: "client:apps.read", Description: "View realm clients and workloads", SystemOnly: true},
+		authz.Permission{Code: "client:apps.write", Description: "Create, edit, rotate secrets, or delete clients", Dangerous: true, SystemOnly: true},
+		authz.Permission{Code: "idp:providers.read", Description: "View identity providers", SystemOnly: true},
+		authz.Permission{Code: "idp:providers.write", Description: "Configure OAuth2, OIDC, or LDAP identity providers", Dangerous: true, SystemOnly: true},
+		authz.Permission{Code: "scope:nodes.read", Description: "View scope tree nodes", SystemOnly: true},
+		authz.Permission{Code: "scope:nodes.write", Description: "Create, edit, or move scope tree nodes", SystemOnly: true},
+		authz.Permission{Code: "scope:nodes.delete", Description: "Soft-delete, restore, or purge scope tree nodes", Dangerous: true, SystemOnly: true},
+		authz.Permission{Code: "scope:nodes.boundary", Description: "Modify scope permission boundaries", Dangerous: true, SystemOnly: true},
+		authz.Permission{Code: "iam:accounts.read", Description: "View accounts directory", SystemOnly: true},
+		authz.Permission{Code: "iam:accounts.write", Description: "Create, update, unlock, disable, or reset accounts", Dangerous: true, SystemOnly: true},
+		authz.Permission{Code: "iam:groups.read", Description: "View groups and memberships", SystemOnly: true},
+		authz.Permission{Code: "iam:groups.write", Description: "Manage groups and memberships", SystemOnly: true},
+		authz.Permission{Code: "iam:invitations.read", Description: "View account invitations", SystemOnly: true},
+		authz.Permission{Code: "iam:invitations.write", Description: "Create or revoke account invitations", SystemOnly: true},
+		authz.Permission{Code: "iam:roles.read", Description: "View roles and permission rules", SystemOnly: true},
+		authz.Permission{Code: "iam:roles.write", Description: "Create, edit, or delete roles", Dangerous: true, SystemOnly: true},
+		authz.Permission{Code: "iam:bindings.read", Description: "View role bindings and resource grants", SystemOnly: true},
+		authz.Permission{Code: "iam:bindings.write", Description: "Assign or revoke role bindings and resource grants", Dangerous: true, SystemOnly: true},
+		authz.Permission{Code: "audit:logs.read", Description: "View operational audit logs and login events", SystemOnly: true},
+		authz.Permission{Code: "system:settings.read", Description: "View system settings", SystemOnly: true},
+		authz.Permission{Code: "system:settings.write", Description: "Update system settings", Dangerous: true, SystemOnly: true},
+	)
 }
 
 // MatchPattern checks whether a concrete permission code matches a pattern supporting "*", "mod:*", "mod:res.*".
@@ -308,11 +331,4 @@ func PatternCoversAny(holders []string, target string) bool {
 // PatternsOverlap reports whether two permission patterns share at least one possible matching permission.
 func PatternsOverlap(a, b string) bool {
 	return PatternCovers(a, b) || PatternCovers(b, a)
-}
-
-// ValidateBusinessBoundary ensures a non-system Realm has a non-empty permission boundary
-// that never grants platform-reserved namespaces or "*".
-func ValidateBusinessBoundary(boundary []string) error {
-	_, err := domain.ValidateBusinessBoundary(boundary)
-	return err
 }

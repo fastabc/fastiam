@@ -68,7 +68,7 @@ func (e *Engine) DryRunRoleReport(ctx context.Context, proposed authz.PolicyRole
 		}
 		overrides := map[string]compiledRole{proposed.ID: override}
 		perms := e.registry.List(rm.System)
-		now := time.Now().UTC()
+		now := e.nowTime()
 		accounts := make(map[accountCacheKey]*domainid.Account)
 		samples, err := snap.dryRunSamples(ctx, tx, rm, proposed.ID, now, maxSamples, accounts)
 		if err != nil {

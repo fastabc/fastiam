@@ -19,12 +19,11 @@ const (
 // ClientCredentialsGrant binds a confidential service client to an audience,
 // scope, and service account. Permissions narrow, but never confer, that account's RBAC.
 type ClientCredentialsGrant struct {
-	TenantID         string   `json:"tenant_id,omitempty"`
-	SiteID           string   `json:"site_id,omitempty"`
-	Audience         string   `json:"audience,omitempty"`
-	ScopeID          string   `json:"scope_id,omitempty"`
-	ServiceAccountID string   `json:"service_account_id"`
-	Permissions      []string `json:"permissions"`
+	Audience         string            `json:"audience"`
+	ScopeID          string            `json:"scope_id,omitempty"`
+	ServiceAccountID string            `json:"service_account_id"`
+	Permissions      []string          `json:"permissions"`
+	Attributes       map[string]string `json:"attributes,omitempty"`
 }
 
 func (g *ClientCredentialsGrant) Clone() *ClientCredentialsGrant {
@@ -33,21 +32,29 @@ func (g *ClientCredentialsGrant) Clone() *ClientCredentialsGrant {
 	}
 	cp := *g
 	cp.Permissions = slices.Clone(g.Permissions)
+	cp.Attributes = maps.Clone(g.Attributes)
 	return &cp
 }
 
-// OAuthResource identifies the exact HTTPS resource server and scope
+// OAuthResource identifies the exact resource audience and scope
 // to which an opaque access token may be presented.
 type OAuthResource struct {
-	SiteModule    string    `json:"site_module,omitempty"`
-	TenantID      string    `json:"tenant_id,omitempty"`
-	SiteID        string    `json:"site_id,omitempty"`
-	Audience      string    `json:"audience,omitempty"`
-	Origin        string    `json:"origin"`
-	Path          string    `json:"path"`
-	ScopeID       string    `json:"scope_id"`
-	RouteRevision int64     `json:"route_revision,omitempty"`
-	VerifiedAt    time.Time `json:"verified_at"`
+	Audience   string            `json:"audience"`
+	Origin     string            `json:"origin,omitempty"`
+	Path       string            `json:"path,omitempty"`
+	ScopeID    string            `json:"scope_id"`
+	Attributes map[string]string `json:"attributes,omitempty"`
+	VerifiedAt time.Time         `json:"verified_at"`
+}
+
+// Clone returns a deep copy of OAuthResource.
+func (r *OAuthResource) Clone() *OAuthResource {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Attributes = maps.Clone(r.Attributes)
+	return &cp
 }
 
 // Client unifies OAuth2/OIDC clients and mTLS SPIFFE PDP workloads under a single Realm-scoped entity.
@@ -114,10 +121,7 @@ type OAuthAccessToken struct {
 
 // Clone returns a deep copy of OAuthAccessToken.
 func (t OAuthAccessToken) Clone() OAuthAccessToken {
-	if t.Audience != nil {
-		a := *t.Audience
-		t.Audience = &a
-	}
+	t.Audience = t.Audience.Clone()
 	t.RevokedAt = cloneTimePtr(t.RevokedAt)
 	return t
 }

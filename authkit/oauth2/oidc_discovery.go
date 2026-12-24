@@ -1,0 +1,92 @@
+package oauth2
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/fastabc/fastkit/errx"
+)
+
+// OIDCDiscovery holds the validated OpenID Connect provider metadata document.
+type OIDCDiscovery struct {
+	Issuer                string `json:"issuer"`
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	UserInfoEndpoint      string `json:"userinfo_endpoint"`
+	JWKSURI               string `json:"jwks_uri"`
+}
+
+type cachedDiscovery struct {
+	doc       OIDCDiscovery
+	expiresAt time.Time
+}
+
+// DiscoverOIDC fetches and validates `<issuer>/.well-known/openid-configuration` via fastkit/netx/ssrf,
+// coalescing concurrent requests with singleflight and caching responses within [1m, 1h].
+func (c *Client) DiscoverOIDC(ctx context.Context, issuerURL string) (OIDCDiscovery, error) {
+	rawIss := strings.TrimSpace(issuerURL)
+	if u, err := url.Parse(rawIss); err != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.User != nil {
+		return OIDCDiscovery{}, ErrInvalidEndpointURL
+	}
+	iss := strings.TrimRight(rawIss, "/")
+	if err := validateOutboundURL(iss, c.allowPrivateIPs, c.allowLoopback); err != nil {
+		return OIDCDiscovery{}, err
+	}
+
+	now := c.now().UTC()
+	c.discoveryMu.RLock()
+	if entry, ok := c.discoveryCache[rawIss]; ok && now.Before(entry.expiresAt) {
+		c.discoveryMu.RUnlock()
+		return entry.doc, nil
+	}
+	c.discoveryMu.RUnlock()
+
+	doc, _, err := c.discoveryFlight.Do(ctx, rawIss, func(callCtx context.Context) (OIDCDiscovery, error) {
+		metaURL := iss + "/.well-known/openid-configuration"
+		req, err := http.NewRequestWithContext(callCtx, http.MethodGet, metaURL, nil)
+		if err != nil {
+			return OIDCDiscovery{}, safeRequestError(ErrInvalidEndpointURL, "oidc discovery", err)
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", userAgent)
+		body, _, hdrs, err := doHTTPWithHeaders(c.httpClient, req, c.allowPrivateIPs, c.allowLoopback)
+		if err != nil {
+			return OIDCDiscovery{}, fmt.Errorf("oauth2: oidc discovery failed: %w", err)
+		}
+		var doc OIDCDiscovery
+		if err := decodeJSONStrict(body, &doc); err != nil {
+			return OIDCDiscovery{}, fmt.Errorf("oauth2: invalid oidc discovery document: %w", err)
+		}
+		// OpenID Connect Discovery 1.0 §4.3 requires exact issuer string equality.
+		if strings.TrimSpace(doc.Issuer) != rawIss {
+			return OIDCDiscovery{}, fmt.Errorf("%w: discovery issuer mismatch", ErrInvalidProviderConfig)
+		}
+		for _, ep := range []string{doc.AuthorizationEndpoint, doc.TokenEndpoint, doc.UserInfoEndpoint, doc.JWKSURI} {
+			if ep != "" {
+				if err := validateOutboundURL(ep, c.allowPrivateIPs, c.allowLoopback); err != nil {
+					return OIDCDiscovery{}, errx.SafeError(
+						fmt.Sprintf("%s: invalid discovery endpoint", ErrInvalidProviderConfig.Error()),
+						errors.Join(ErrInvalidProviderConfig, err),
+					)
+				}
+			}
+		}
+		ttl := cacheTTLFromHeaders(hdrs)
+		c.discoveryMu.Lock()
+		if c.discoveryCache == nil {
+			c.discoveryCache = make(map[string]cachedDiscovery)
+		}
+		c.discoveryCache[rawIss] = cachedDiscovery{
+			doc:       doc,
+			expiresAt: c.now().UTC().Add(ttl),
+		}
+		c.discoveryMu.Unlock()
+		return doc, nil
+	})
+	return doc, err
+}

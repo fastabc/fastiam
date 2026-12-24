@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package fastiam.authz.v1;
 
-option go_package = "github.com/fastabc/fastiam/sdk/pdpclient/authzv1;authzv1";
+option go_package = "github.com/fastabc/fastiam/api/gen/authzv1;authzv1";
 
 // The calling workload identity comes exclusively from the verified mTLS client certificate (SPIFFE URI).
 // Subject credentials travel in authorization: Bearer metadata, never in target payloads.

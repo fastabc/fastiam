@@ -26,9 +26,6 @@ var (
 		"audit:",
 		"client:",
 		"idp:",
-		"tenant:",
-		"site:",
-		"pool:",
 	}
 
 	moduleIDPattern         = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,31}$`)
@@ -109,6 +106,17 @@ func IsPlatformReserved(pattern string) bool {
 	return IsPlatformReservedWith(pattern, nil)
 }
 
+func patternTouchesPrefix(pattern, prefix string) bool {
+	if strings.HasPrefix(pattern, prefix) {
+		return true
+	}
+	if strings.HasSuffix(pattern, "*") {
+		bare := strings.TrimSuffix(pattern, "*")
+		return bare == "" || strings.HasPrefix(prefix, bare)
+	}
+	return false
+}
+
 // IsPlatformReservedWith reports case-insensitively whether a permission pattern touches
 // built-in system-only namespaces, global wildcard "*", or any extra module-declared
 // resource prefix (formatted as "<module>:<resource>.").
@@ -118,19 +126,13 @@ func IsPlatformReservedWith(pattern string, extraResourcePrefixes []string) bool
 		return true
 	}
 	for _, raw := range extraResourcePrefixes {
-		if prefix, ok := NormalizePlatformReservedResourcePrefix(raw); ok && strings.HasPrefix(p, prefix) {
+		if prefix, ok := NormalizePlatformReservedResourcePrefix(raw); ok && patternTouchesPrefix(p, prefix) {
 			return true
 		}
 	}
 	for _, prefix := range platformReservedPrefixes {
-		if strings.HasPrefix(p, prefix) {
+		if patternTouchesPrefix(p, prefix) {
 			return true
-		}
-		if strings.HasSuffix(p, "*") {
-			bare := strings.TrimSuffix(p, "*")
-			if bare == "" || strings.HasPrefix(prefix, bare) {
-				return true
-			}
 		}
 	}
 	return false

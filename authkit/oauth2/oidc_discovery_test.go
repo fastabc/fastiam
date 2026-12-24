@@ -71,7 +71,7 @@ func TestDiscoverOIDCAndMultiAlgIDToken(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 
-	cl := NewClient(WithNow(func() time.Time { return now }))
+	cl := NewClient(WithNow(func() time.Time { return now }), WithAllowLoopback(true))
 	doc, err := cl.DiscoverOIDC(context.Background(), srv.URL)
 	if err != nil {
 		t.Fatalf("DiscoverOIDC: %v", err)
@@ -98,14 +98,14 @@ func TestDiscoverOIDCAndMultiAlgIDToken(t *testing.T) {
 		}
 		return append(pad32(r.Bytes()), pad32(s.Bytes())...)
 	})
-	if prof, err := VerifyIDToken(context.Background(), nil, doc.JWKSURI, srv.URL, "client-1", "", esToken, now, false); err != nil || prof.Subject != "user-42" {
+	if prof, err := verifyIDTokenWithPolicy(context.Background(), nil, doc.JWKSURI, srv.URL, "client-1", "", esToken, now, false, true); err != nil || prof.Subject != "user-42" {
 		t.Fatalf("ES256 VerifyIDToken: %+v err=%v", prof, err)
 	}
 
 	edToken := makeToken("EdDSA", "ed-1", func(in []byte) []byte {
 		return ed25519.Sign(edPriv, in)
 	})
-	if prof, err := VerifyIDToken(context.Background(), nil, doc.JWKSURI, srv.URL, "client-1", "", edToken, now, false); err != nil || prof.Email != "u@example.test" || !prof.EmailVerified {
+	if prof, err := verifyIDTokenWithPolicy(context.Background(), nil, doc.JWKSURI, srv.URL, "client-1", "", edToken, now, false, true); err != nil || prof.Email != "u@example.test" || !prof.EmailVerified {
 		t.Fatalf("EdDSA VerifyIDToken: %+v err=%v", prof, err)
 	}
 }

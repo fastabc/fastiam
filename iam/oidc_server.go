@@ -7,28 +7,23 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/fastabc/fastiam/authkit/oauth2"
-	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/domain"
+	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 const (
-	oidcConsentPrefix = "fd_consent_"
-	oidcCodePrefix    = "fd_code_"
-	oidcTokenPrefix   = "fd_idp_"
-
 	oidcConsentTTL     = 5 * time.Minute
 	oidcAuthCodeTTL    = 5 * time.Minute
 	oidcAccessTokenTTL = 15 * time.Minute
 )
-
-var pkceVerifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 
 // OIDCDiscovery is the RFC 8414 / OpenID Connect Discovery 1.0 metadata document for a Realm.
 type OIDCDiscovery struct {
@@ -207,7 +202,7 @@ func (s *OIDCServer) BeginAuthorization(ctx context.Context, realmID string, pri
 		CodeChallengeMethod: req.CodeChallengeMethod,
 		ExpiresAt:           now.Add(oidcConsentTTL),
 	}
-	raw, digest, err := s.auth.tokens.Issue(oidcConsentPrefix+rm.ID+".", password.Domain("oidc", "consent", rm.ID))
+	raw, digest, err := s.auth.tokens.Issue(s.auth.tokenPolicy.OIDCConsentPrefixFor(rm.ID), cryptox.Domain("oidc", "consent", rm.ID))
 	if err != nil {
 		return ConsentChallenge{}, err
 	}
@@ -242,7 +237,7 @@ func (s *OIDCServer) CompleteAuthorization(ctx context.Context, realmID string, 
 		return "", ErrUnauthorized
 	}
 
-	digest, err := s.auth.tokens.Hash(oidcConsentPrefix+rm.ID+".", password.Domain("oidc", "consent", rm.ID), strings.TrimSpace(consentToken))
+	digest, err := s.auth.tokens.Hash(s.auth.tokenPolicy.OIDCConsentPrefixFor(rm.ID), cryptox.Domain("oidc", "consent", rm.ID), strings.TrimSpace(consentToken))
 	if err != nil {
 		return "", ErrInvalidGrant
 	}
@@ -273,7 +268,7 @@ func (s *OIDCServer) CompleteAuthorization(ctx context.Context, realmID string, 
 	}
 	q := u.Query()
 	if allow {
-		codeRaw, codeHash, err := s.auth.tokens.Issue(oidcCodePrefix+rm.ID+".", password.Domain("oidc", "code", rm.ID))
+		codeRaw, codeHash, err := s.auth.tokens.Issue(s.auth.tokenPolicy.OIDCCodePrefixFor(rm.ID), cryptox.Domain("oidc", "code", rm.ID))
 		if err != nil {
 			return "", err
 		}
@@ -326,56 +321,89 @@ func (s *OIDCServer) ExchangeCode(ctx context.Context, realmID string, req Token
 		return OIDCTokenResponse{}, ErrInvalidClientSecret
 	}
 
-	codeHash, err := s.auth.tokens.Hash(oidcCodePrefix+rm.ID+".", password.Domain("oidc", "code", rm.ID), strings.TrimSpace(req.Code))
+	codeHash, err := s.auth.tokens.Hash(s.auth.tokenPolicy.OIDCCodePrefixFor(rm.ID), cryptox.Domain("oidc", "code", rm.ID), strings.TrimSpace(req.Code))
 	if err != nil {
 		return OIDCTokenResponse{}, ErrInvalidGrant
 	}
 	now := s.auth.now().UTC()
-	authCode, err := s.auth.store.ConsumeOAuthAuthCode(ctx, codeHash, now)
-	if errors.Is(err, domain.ErrNotFound) {
-		return OIDCTokenResponse{}, ErrInvalidGrant
-	}
-	if err != nil {
-		return OIDCTokenResponse{}, err
-	}
-	if authCode.RealmID != rm.ID || authCode.ClientID != c.ID || authCode.ClientRevision != c.Revision || authCode.RedirectURI != req.RedirectURI {
-		return OIDCTokenResponse{}, ErrInvalidGrant
-	}
-
-	if authCode.CodeChallenge != "" {
-		if authCode.CodeChallengeMethod != oauth2.PKCEChallengeMethodS256 ||
-			!pkceVerifierPattern.MatchString(req.CodeVerifier) ||
-			!oauth2.VerifyPKCE(req.CodeVerifier, authCode.CodeChallenge) {
-			return OIDCTokenResponse{}, ErrInvalidCodeVerifier
+	var (
+		authErr error
+		out     OIDCTokenResponse
+	)
+	txErr := s.auth.withAuditTx(ctx, func(tx storage.Store) error {
+		authCode, err := tx.ConsumeOAuthAuthCode(ctx, codeHash, now)
+		if errors.Is(err, domain.ErrNotFound) {
+			return ErrInvalidGrant
 		}
-	} else if c.Public || c.RequirePKCE || req.CodeVerifier != "" {
-		return OIDCTokenResponse{}, ErrInvalidCodeVerifier
-	}
+		if err != nil {
+			return err
+		}
+		if authCode.RealmID != rm.ID || authCode.ClientID != c.ID || authCode.ClientRevision != c.Revision || authCode.RedirectURI != req.RedirectURI {
+			// Commit the single-use code consumption so mismatched probes cannot replay it.
+			authErr = ErrInvalidGrant
+			return nil
+		}
 
-	rawTok, tokHash, err := s.auth.tokens.Issue(oidcTokenPrefix+rm.ID+".", password.Domain("oidc", "access_token", rm.ID))
-	if err != nil {
-		return OIDCTokenResponse{}, err
+		if authCode.CodeChallenge != "" {
+			if authCode.CodeChallengeMethod != oauth2.PKCEChallengeMethodS256 ||
+				!oauth2.VerifyPKCE(req.CodeVerifier, authCode.CodeChallenge) {
+				// Commit consumption on PKCE mismatch to prevent brute-force retries.
+				authErr = ErrInvalidCodeVerifier
+				return nil
+			}
+		} else if c.Public || c.RequirePKCE || req.CodeVerifier != "" {
+			authErr = ErrInvalidCodeVerifier
+			return nil
+		}
+
+		rawTok, tokHash, err := s.auth.tokens.Issue(s.auth.tokenPolicy.OIDCTokenPrefixFor(rm.ID), cryptox.Domain("oidc", "access_token", rm.ID))
+		if err != nil {
+			return err
+		}
+		rec := domainid.OAuthAccessToken{
+			TokenHash:      tokHash,
+			RealmID:        rm.ID,
+			ClientID:       c.ID,
+			AccountID:      authCode.AccountID,
+			Scope:          authCode.Scope,
+			ClientRevision: c.Revision,
+			ExpiresAt:      now.Add(oidcAccessTokenTTL),
+			CreatedAt:      now,
+		}
+		if err := tx.CreateOAuthAccessToken(ctx, rec); err != nil {
+			return err
+		}
+		if err := s.auth.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+			RealmID:      rm.ID,
+			ActorID:      authCode.AccountID,
+			ScopeID:      rm.RootScopeID,
+			ResourceType: "client",
+			ResourceID:   c.ID,
+			Source:       "identity",
+			Action:       domainaudit.ActionOIDCCodeExchange,
+			Target:       c.ID,
+			Result:       domainaudit.OutcomeSuccess,
+			Detail:       map[string]any{"client_id": c.ID, "scope": authCode.Scope},
+			OccurredAt:   now,
+		}); err != nil {
+			return err
+		}
+		out = OIDCTokenResponse{
+			AccessToken: rawTok,
+			TokenType:   "Bearer",
+			ExpiresIn:   int(oidcAccessTokenTTL / time.Second),
+			Scope:       authCode.Scope,
+			AccountID:   authCode.AccountID,
+		}
+		return nil
+	})
+	if txErr != nil {
+		return OIDCTokenResponse{}, txErr
 	}
-	rec := domainid.OAuthAccessToken{
-		TokenHash:      tokHash,
-		RealmID:        rm.ID,
-		ClientID:       c.ID,
-		AccountID:      authCode.AccountID,
-		Scope:          authCode.Scope,
-		ClientRevision: c.Revision,
-		ExpiresAt:      now.Add(oidcAccessTokenTTL),
-		CreatedAt:      now,
+	if authErr != nil {
+		return OIDCTokenResponse{}, authErr
 	}
-	if err := s.auth.store.CreateOAuthAccessToken(ctx, rec); err != nil {
-		return OIDCTokenResponse{}, err
-	}
-	return OIDCTokenResponse{
-		AccessToken: rawTok,
-		TokenType:   "Bearer",
-		ExpiresIn:   int(oidcAccessTokenTTL / time.Second),
-		Scope:       authCode.Scope,
-		AccountID:   authCode.AccountID,
-	}, nil
+	return out, nil
 }
 
 // VerifyAccessToken validates a Realm-scoped OAuth access token and re-checks both the
@@ -388,7 +416,7 @@ func (s *OIDCServer) VerifyAccessToken(ctx context.Context, realmID, rawToken st
 	if !rm.Enabled {
 		return domainid.OAuthAccessToken{}, domainid.Account{}, ErrInvalidAccessToken
 	}
-	tokHash, err := s.auth.tokens.Hash(oidcTokenPrefix+rm.ID+".", password.Domain("oidc", "access_token", rm.ID), strings.TrimSpace(rawToken))
+	tokHash, err := s.auth.tokens.Hash(s.auth.tokenPolicy.OIDCTokenPrefixFor(rm.ID), cryptox.Domain("oidc", "access_token", rm.ID), strings.TrimSpace(rawToken))
 	if err != nil {
 		return domainid.OAuthAccessToken{}, domainid.Account{}, ErrInvalidAccessToken
 	}
@@ -439,7 +467,7 @@ func (s *OIDCServer) UserInfo(ctx context.Context, realmID, rawAccessToken strin
 // RevokeAccessToken revokes a Realm-scoped OAuth access token.
 func (s *OIDCServer) RevokeAccessToken(ctx context.Context, realmID, rawAccessToken string) error {
 	realmID = strings.TrimSpace(realmID)
-	tokHash, err := s.auth.tokens.Hash(oidcTokenPrefix+realmID+".", password.Domain("oidc", "access_token", realmID), strings.TrimSpace(rawAccessToken))
+	tokHash, err := s.auth.tokens.Hash(s.auth.tokenPolicy.OIDCTokenPrefixFor(realmID), cryptox.Domain("oidc", "access_token", realmID), strings.TrimSpace(rawAccessToken))
 	if err != nil {
 		return nil // RFC 7009: invalid tokens succeed silently
 	}

@@ -6,30 +6,17 @@ import (
 	"errors"
 	"time"
 
-	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/pdp/decision"
-	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
 )
 
 // DefaultTimeout bounds each PDP authorization evaluation.
 const DefaultTimeout = 2 * time.Second
 
-// TokenAuthenticator verifies a raw Bearer token across Realms and resolves an immutable Principal.
-type TokenAuthenticator interface {
-	AuthenticateAnyToken(ctx context.Context, rawToken string) (domainid.Principal, error)
-}
-
-// StoreTokenAuthenticator verifies a raw Bearer token on an already-open consistent store.Store
-// snapshot to keep verification atomic and avoid single-connection SQLite deadlocks.
-type StoreTokenAuthenticator interface {
-	AuthenticateAnyTokenOnStore(ctx context.Context, st store.Store, rawToken string) (domainid.Principal, error)
-}
-
 // DecisionService enforces fail-closed input validation, batch limits, timeouts, and minimum revisions.
 type DecisionService struct {
-	authority            decision.Authority
-	legacyDecisionHeader bool
+	authority decision.Authority
+	timeout   time.Duration
 }
 
 var _ decision.Decider = (*DecisionService)(nil)
@@ -37,10 +24,12 @@ var _ decision.Decider = (*DecisionService)(nil)
 // Option configures DecisionService behavior.
 type Option func(*DecisionService)
 
-// WithLegacyDecisionHeader emits X-FastDash-Decision-ID alongside X-FastIAM-Decision-ID on forward responses.
-func WithLegacyDecisionHeader(enabled bool) Option {
+// WithTimeout overrides the per-evaluation timeout (defaults to DefaultTimeout).
+func WithTimeout(d time.Duration) Option {
 	return func(s *DecisionService) {
-		s.legacyDecisionHeader = enabled
+		if d > 0 {
+			s.timeout = d
+		}
 	}
 }
 
@@ -49,7 +38,7 @@ func New(authority decision.Authority, opts ...Option) (*DecisionService, error)
 	if authority == nil {
 		return nil, decision.ErrInvalid
 	}
-	s := &DecisionService{authority: authority}
+	s := &DecisionService{authority: authority, timeout: DefaultTimeout}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -88,7 +77,11 @@ func (s *DecisionService) BatchCheck(ctx context.Context, uri, token string, che
 		}
 		floor = max(floor, q.AtLeastRevision)
 	}
-	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	timeout := s.timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -98,7 +91,7 @@ func (s *DecisionService) BatchCheck(ctx context.Context, uri, token string, che
 		return nil, cause
 	}
 	if err != nil {
-		for _, known := range []error{decision.ErrUnauthorized, decision.ErrForbidden, context.Canceled, context.DeadlineExceeded} {
+		for _, known := range []error{decision.ErrInvalid, decision.ErrUnauthorized, decision.ErrForbidden, context.Canceled, context.DeadlineExceeded} {
 			if errors.Is(err, known) {
 				return nil, known
 			}

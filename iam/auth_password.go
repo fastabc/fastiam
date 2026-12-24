@@ -47,13 +47,13 @@ func (s *AuthService) Login(ctx context.Context, in domainid.LoginInput) (Sessio
 
 	rateKey := fmt.Sprintf("login:%s:%s:%s", rm.ID, ip, normIdent)
 	if s.loginRateLimit > 0 && s.limiter != nil {
-		allowed, _, err := s.limiter.Take(ctx, rateKey, s.loginRateLimit, s.loginRateWindow)
+		allowed, resetAt, err := s.limiter.Take(ctx, rateKey, s.loginRateLimit, s.loginRateWindow)
 		if err != nil {
 			return SessionResult{}, err
 		}
 		if !allowed {
 			_ = s.recordSimpleLoginFailure(ctx, rm.ID, "", ident, ip, ua, "password", "rate_limited")
-			return SessionResult{}, ErrRateLimited
+			return SessionResult{}, RateLimitError{Retry: resetAt}
 		}
 	}
 
@@ -88,11 +88,11 @@ func (s *AuthService) Login(ctx context.Context, in domainid.LoginInput) (Sessio
 				_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, ident, ip, ua, "ldap", failureReasonForAvailability(availErr))
 				return SessionResult{}, availErr
 			}
-			totpHash, err := s.verifyAccountMFAOnLogin(ctx, rm, acc, "", in.TOTPCode, ident, ip, ua, "ldap", now)
+			totpHash, recoveryCredID, err := s.verifyAccountMFAOnLogin(ctx, rm, acc, "", in.TOTPCode, ident, ip, ua, "ldap", now)
 			if err != nil {
 				return SessionResult{}, err
 			}
-			res, err := s.issueSessionTx(ctx, rm, acc, "", totpHash, "", ip, ua, "ldap", https, now)
+			res, err := s.issueSessionTxWithRehash(ctx, rm, acc, "", nil, totpHash, recoveryCredID, "", ip, ua, "ldap", https, now)
 			if err == nil && s.limiter != nil {
 				_ = s.limiter.Reset(ctx, rateKey)
 			}
@@ -101,6 +101,9 @@ func (s *AuthService) Login(ctx context.Context, in domainid.LoginInput) (Sessio
 		if ldapErr != nil {
 			_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, ident, ip, ua, "ldap", "invalid_credentials")
 			return SessionResult{}, ErrInvalidCredentials
+		}
+		if s.dummyPasswordHash != "" {
+			_ = s.hasher.Verify(in.Password, s.dummyPasswordHash)
 		}
 		_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, ident, ip, ua, "password", "invalid_credentials")
 		return SessionResult{}, ErrInvalidCredentials
@@ -115,23 +118,21 @@ func (s *AuthService) Login(ctx context.Context, in domainid.LoginInput) (Sessio
 		return SessionResult{}, s.recordPasswordFailureAndLockout(ctx, rm, acc, pwCred.SecretHash, ident, ip, ua, "password", "invalid_password", ErrInvalidCredentials, now)
 	}
 
-	totpHash, err := s.verifyAccountMFAOnLogin(ctx, rm, acc, pwCred.SecretHash, in.TOTPCode, ident, ip, ua, "password", now)
+	totpHash, recoveryCredID, err := s.verifyAccountMFAOnLogin(ctx, rm, acc, pwCred.SecretHash, in.TOTPCode, ident, ip, ua, "password", now)
 	if err != nil {
 		return SessionResult{}, err
 	}
 
-	effectivePWHash := pwCred.SecretHash
+	var rehashCred *domainid.Credential
 	if reh, ok := s.hasher.(interface{ ShouldRehashOnLogin(string) bool }); ok && reh.ShouldRehashOnLogin(pwCred.SecretHash) {
 		if upgraded, herr := s.hasher.Hash(in.Password); herr == nil {
 			updated := pwCred
 			updated.SecretHash = upgraded
-			if err := s.store.UpdateCredential(ctx, updated); err == nil {
-				effectivePWHash = upgraded
-			}
+			rehashCred = &updated
 		}
 	}
 
-	res, err := s.issueSessionTx(ctx, rm, acc, effectivePWHash, totpHash, "", ip, ua, "password", https, now)
+	res, err := s.issueSessionTxWithRehash(ctx, rm, acc, pwCred.SecretHash, rehashCred, totpHash, recoveryCredID, "", ip, ua, "password", https, now)
 	if err != nil {
 		return SessionResult{}, err
 	}
@@ -219,7 +220,7 @@ func (s *AuthService) recordPasswordFailureAndLockout(
 				}
 			}
 		}
-		return s.audit.AppendLoginEventOnTx(ctx, tx, domainaudit.LoginInput{
+		return s.audit.AppendLoginEventOnTx(ctx, tx, domainaudit.LoginEventInput{
 			RealmID:       rm.ID,
 			AccountID:     acc.ID,
 			Identifier:    identifier,

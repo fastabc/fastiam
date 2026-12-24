@@ -12,9 +12,9 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-func credentialTokenLookupHash(credType, secretHash string) *string {
+func credentialTokenLookupHash(credType domainid.CredentialType, secretHash string) *string {
 	if (credType == domainid.CredentialTypePAT || credType == domainid.CredentialTypeServiceKey) && secretHash != "" {
-		v := credType + ":" + secretHash
+		v := string(credType) + ":" + secretHash
 		return &v
 	}
 	return nil
@@ -27,7 +27,7 @@ func newCredentialModel(c domainid.Credential) credentialModel {
 		c.CreatedAt = time.Now().UTC()
 	}
 	return credentialModel{
-		ID: c.ID, RealmID: c.RealmID, AccountID: c.AccountID, Type: c.Type, Name: c.Name,
+		ID: c.ID, RealmID: c.RealmID, AccountID: c.AccountID, Type: string(c.Type), Name: c.Name,
 		Prefix: c.Prefix, SecretHash: c.SecretHash, TokenLookupHash: credentialTokenLookupHash(c.Type, c.SecretHash),
 		ScopeID: c.ScopeID, PermissionsJSON: mustMarshal(c.Permissions, "[]"),
 		ExpiresAt: c.ExpiresAt, RevokedAt: c.RevokedAt, LastUsedAt: c.LastUsedAt, CreatedAt: c.CreatedAt,
@@ -45,13 +45,13 @@ func (s *Store) UpsertCredential(ctx context.Context, c domainid.Credential) err
 }
 
 func (s *Store) GetCredential(ctx context.Context, realmID, id string) (domainid.Credential, error) {
+	if strings.TrimSpace(realmID) == "" || strings.TrimSpace(id) == "" {
+		return domainid.Credential{}, domain.ErrNotFound
+	}
 	var m credentialModel
-	q := s.db.WithContext(ctx).Where("id = ?", id)
+	q := s.byRealmAndID(s.db.WithContext(ctx), realmID, id)
 	if s.writeTx {
 		q = s.withRowUpdateLock(q)
-	}
-	if realmID != "" {
-		q = q.Where("realm_id = ?", realmID)
 	}
 	if err := q.Take(&m).Error; err != nil {
 		return domainid.Credential{}, s.mapErr(err)
@@ -59,7 +59,7 @@ func (s *Store) GetCredential(ctx context.Context, realmID, id string) (domainid
 	return toCredential(m)
 }
 
-func (s *Store) GetCredentialBySecretHash(ctx context.Context, credType, secretHash string) (domainid.Credential, error) {
+func (s *Store) GetCredentialBySecretHash(ctx context.Context, credType domainid.CredentialType, secretHash string) (domainid.Credential, error) {
 	lookup := credentialTokenLookupHash(credType, secretHash)
 	if lookup == nil {
 		return domainid.Credential{}, domain.ErrNotFound
@@ -71,16 +71,16 @@ func (s *Store) GetCredentialBySecretHash(ctx context.Context, credType, secretH
 	return toCredential(m)
 }
 
-func (s *Store) ListCredentials(ctx context.Context, realmID, accountID, credType string) ([]domainid.Credential, error) {
-	q := s.db.WithContext(ctx).Model(&credentialModel{})
-	if realmID != "" {
-		q = q.Where("realm_id = ?", realmID)
+func (s *Store) ListCredentials(ctx context.Context, realmID, accountID string, credType domainid.CredentialType) ([]domainid.Credential, error) {
+	if strings.TrimSpace(realmID) == "" {
+		return []domainid.Credential{}, nil
 	}
+	q := s.db.WithContext(ctx).Model(&credentialModel{}).Where("realm_id = ?", realmID)
 	if accountID != "" {
 		q = q.Where("account_id = ?", accountID)
 	}
 	if credType != "" {
-		q = q.Where("type = ?", credType)
+		q = q.Where("type = ?", string(credType))
 	}
 	var models []credentialModel
 	if err := q.Order("id ASC").Find(&models).Error; err != nil {
@@ -98,28 +98,24 @@ func (s *Store) ListCredentials(ctx context.Context, realmID, accountID, credTyp
 }
 
 func (s *Store) UpdateCredential(ctx context.Context, c domainid.Credential) error {
-	q := s.db.WithContext(ctx).Model(&credentialModel{}).Where("id = ?", c.ID)
-	if c.RealmID != "" {
-		q = q.Where("realm_id = ?", c.RealmID)
+	if strings.TrimSpace(c.RealmID) == "" || strings.TrimSpace(c.ID) == "" {
+		return domain.ErrNotFound
 	}
 	credType := c.Type
 	if credType == "" {
 		var existing credentialModel
-		if err := q.Take(&existing).Error; err != nil {
+		if err := s.byRealmAndID(s.db.WithContext(ctx), c.RealmID, c.ID).Take(&existing).Error; err != nil {
 			return s.mapErr(err)
 		}
-		credType = existing.Type
+		credType = domainid.CredentialType(existing.Type)
 	}
-	res := s.db.WithContext(ctx).Model(&credentialModel{}).Where("id = ?", c.ID)
-	if c.RealmID != "" {
-		res = res.Where("realm_id = ?", c.RealmID)
-	}
-	return s.checkAffected(res.Updates(map[string]any{
+	res := s.byRealmAndID(s.db.WithContext(ctx).Model(&credentialModel{}), c.RealmID, c.ID).Updates(map[string]any{
 		"name": c.Name, "prefix": c.Prefix, "secret_hash": c.SecretHash,
 		"token_lookup_hash": credentialTokenLookupHash(credType, c.SecretHash),
 		"scope_id":          c.ScopeID, "permissions_json": mustMarshal(c.Permissions, "[]"),
 		"expires_at": c.ExpiresAt, "revoked_at": c.RevokedAt, "last_used_at": c.LastUsedAt,
-	}))
+	})
+	return s.checkAffectedOrExists(ctx, res, &credentialModel{}, "realm_id = ? AND id = ?", c.RealmID, c.ID)
 }
 
 func (s *Store) TouchCredentialUsage(ctx context.Context, id string, at, cutoff time.Time) error {
@@ -129,12 +125,19 @@ func (s *Store) TouchCredentialUsage(ctx context.Context, id string, at, cutoff 
 }
 
 func (s *Store) RevokeCredential(ctx context.Context, realmID, id string) error {
+	if strings.TrimSpace(realmID) == "" || strings.TrimSpace(id) == "" {
+		return domain.ErrNotFound
+	}
 	now := time.Now().UTC()
-	return s.checkAffected(s.groupScopeQuery(s.db.WithContext(ctx).Model(&credentialModel{}), realmID, id).Update("revoked_at", &now))
+	res := s.byRealmAndID(s.db.WithContext(ctx).Model(&credentialModel{}), realmID, id).Update("revoked_at", &now)
+	return s.checkAffectedOrExists(ctx, res, &credentialModel{}, "realm_id = ? AND id = ?", realmID, id)
 }
 
 func (s *Store) DeleteCredential(ctx context.Context, realmID, id string) error {
-	return s.checkAffected(s.groupScopeQuery(s.db.WithContext(ctx), realmID, id).Delete(&credentialModel{}))
+	if strings.TrimSpace(realmID) == "" || strings.TrimSpace(id) == "" {
+		return domain.ErrNotFound
+	}
+	return s.checkAffected(s.byRealmAndID(s.db.WithContext(ctx), realmID, id).Delete(&credentialModel{}))
 }
 
 // --- SessionStore ---
@@ -143,26 +146,22 @@ func (s *Store) CreateSession(ctx context.Context, sess domainid.Session) error 
 	if sess.CreatedAt.IsZero() {
 		sess.CreatedAt = time.Now().UTC()
 	}
-	bindingKey := strings.TrimSpace(sess.BindingKey)
-	if bindingKey == "" {
-		bindingKey = "platform"
-	}
 	m := sessionModel{
 		ID: sess.ID, RealmID: sess.RealmID, AccountID: sess.AccountID, ClientID: sess.ClientID,
-		BindingKey: bindingKey, TokenHash: sess.TokenHash, IP: sess.IP, UserAgent: sess.UserAgent,
+		BindingKey: strings.TrimSpace(sess.BindingKey), TokenHash: sess.TokenHash, IP: sess.IP, UserAgent: sess.UserAgent,
 		LastSeenAt: sess.LastSeenAt, ExpiresAt: sess.ExpiresAt, RevokedAt: sess.RevokedAt, CreatedAt: sess.CreatedAt,
 	}
 	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
 }
 
 func (s *Store) GetSession(ctx context.Context, realmID, id string) (domainid.Session, error) {
+	if strings.TrimSpace(realmID) == "" || strings.TrimSpace(id) == "" {
+		return domainid.Session{}, domain.ErrNotFound
+	}
 	var m sessionModel
-	q := s.db.WithContext(ctx).Where("id = ?", id)
+	q := s.byRealmAndID(s.db.WithContext(ctx), realmID, id)
 	if s.writeTx {
 		q = s.withRowUpdateLock(q)
-	}
-	if realmID != "" {
-		q = q.Where("realm_id = ?", realmID)
 	}
 	if err := q.Take(&m).Error; err != nil {
 		return domainid.Session{}, s.mapErr(err)
@@ -179,10 +178,10 @@ func (s *Store) GetSessionByTokenHash(ctx context.Context, tokenHash string) (do
 }
 
 func (s *Store) ListAccountSessions(ctx context.Context, realmID, accountID string) ([]domainid.Session, error) {
-	q := s.db.WithContext(ctx).Model(&sessionModel{})
-	if realmID != "" {
-		q = q.Where("realm_id = ?", realmID)
+	if strings.TrimSpace(realmID) == "" {
+		return []domainid.Session{}, nil
 	}
+	q := s.db.WithContext(ctx).Model(&sessionModel{}).Where("realm_id = ?", realmID)
 	if accountID != "" {
 		q = q.Where("account_id = ?", accountID)
 	}
@@ -204,8 +203,12 @@ func (s *Store) TouchSession(ctx context.Context, id string, at, cutoff time.Tim
 }
 
 func (s *Store) RevokeSession(ctx context.Context, realmID, id string) error {
+	if strings.TrimSpace(realmID) == "" || strings.TrimSpace(id) == "" {
+		return domain.ErrNotFound
+	}
 	now := time.Now().UTC()
-	return s.checkAffected(s.groupScopeQuery(s.db.WithContext(ctx).Model(&sessionModel{}), realmID, id).Update("revoked_at", &now))
+	res := s.byRealmAndID(s.db.WithContext(ctx).Model(&sessionModel{}), realmID, id).Update("revoked_at", &now)
+	return s.checkAffectedOrExists(ctx, res, &sessionModel{}, "realm_id = ? AND id = ?", realmID, id)
 }
 
 func (s *Store) RevokeAllAccountSessions(ctx context.Context, realmID, accountID string) error {
@@ -238,7 +241,34 @@ func (s *Store) RevokeAccountAuthTokens(ctx context.Context, realmID, accountID 
 }
 
 func (s *Store) PruneExpiredAuthTokens(ctx context.Context, before time.Time) (int64, error) {
-	return s.pruneBefore(ctx, &authTokenModel{}, "token_hash", "expires_at", before)
+	db := s.db.WithContext(ctx)
+	var total int64
+	for {
+		var rows []struct {
+			TokenHash string
+			Kind      string
+		}
+		if err := db.Model(&authTokenModel{}).Select("token_hash", "kind").Where("expires_at < ?", before).Order("expires_at ASC").Limit(500).Find(&rows).Error; err != nil {
+			return total, err
+		}
+		if len(rows) == 0 {
+			return total, nil
+		}
+		byKind := make(map[string][]string, 3)
+		for _, r := range rows {
+			byKind[r.Kind] = append(byKind[r.Kind], r.TokenHash)
+		}
+		for kind, hashes := range byKind {
+			res := db.Where("kind = ? AND token_hash IN ? AND expires_at < ?", kind, hashes, before).Delete(&authTokenModel{})
+			if res.Error != nil {
+				return total, res.Error
+			}
+			total += res.RowsAffected
+		}
+		if len(rows) < 500 {
+			return total, nil
+		}
+	}
 }
 
 // --- InvitationStore ---
@@ -255,12 +285,11 @@ func (s *Store) CreateInvitation(ctx context.Context, inv domainid.Invitation) e
 }
 
 func (s *Store) GetInvitation(ctx context.Context, realmID, id string) (domainid.Invitation, error) {
-	var row invitationModel
-	q := s.db.WithContext(ctx).Where("id = ?", id)
-	if realmID != "" {
-		q = q.Where("realm_id = ?", realmID)
+	if strings.TrimSpace(realmID) == "" || strings.TrimSpace(id) == "" {
+		return domainid.Invitation{}, domain.ErrNotFound
 	}
-	if err := q.Take(&row).Error; err != nil {
+	var row invitationModel
+	if err := s.byRealmAndID(s.db.WithContext(ctx), realmID, id).Take(&row).Error; err != nil {
 		return domainid.Invitation{}, s.mapErr(err)
 	}
 	return domainid.Invitation(row), nil
@@ -350,13 +379,21 @@ func (s *Store) RevokeInvitation(ctx context.Context, inv domainid.Invitation, n
 }
 
 func (s *Store) RevokePendingAccountInvitations(ctx context.Context, realmID, accountID, email string, now time.Time) (int64, error) {
+	realmID = strings.TrimSpace(realmID)
+	accountID = strings.TrimSpace(accountID)
 	normEmail := strings.ToLower(strings.TrimSpace(email))
+	if realmID == "" || (accountID == "" && normEmail == "") {
+		return 0, nil
+	}
 	q := s.db.WithContext(ctx).Model(&invitationModel{}).
-		Where("realm_id = ? AND status = ? AND revoked_at IS NULL", realmID, domainid.InvitationPending)
-	if normEmail != "" {
+		Where("realm_id = ? AND status = ? AND revoked_at IS NULL AND expires_at > ?", realmID, domainid.InvitationPending, now)
+	switch {
+	case accountID != "" && normEmail != "":
 		q = q.Where("(account_id = ? OR (account_id = '' AND LOWER(email) = ?))", accountID, normEmail)
-	} else {
+	case accountID != "":
 		q = q.Where("account_id = ?", accountID)
+	default:
+		q = q.Where("account_id = '' AND LOWER(email) = ?", normEmail)
 	}
 	res := q.Updates(map[string]any{"revoked_at": &now, "status": domainid.InvitationRevoked})
 	return res.RowsAffected, res.Error

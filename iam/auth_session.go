@@ -25,7 +25,7 @@ func requestIsHTTPS(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	return domain.RequestMetaForRequest(r).HTTPS || r.TLS != nil
+	return domain.RequestMetaFrom(r.Context()).HTTPS || r.TLS != nil
 }
 
 // RequestCookieName resolves the expected session cookie name for r and rm.
@@ -128,15 +128,8 @@ func (s *AuthService) authenticateSessionOnStore(
 	if sess.RevokedAt != nil || !now.Before(sess.ExpiresAt) {
 		return domainid.Principal{}, domainid.Session{}, ErrSessionExpired
 	}
-	if rm.SessionPolicy.IdleTimeoutSeconds > 0 {
-		lastActive := sess.CreatedAt
-		if sess.LastSeenAt != nil && sess.LastSeenAt.After(lastActive) {
-			lastActive = *sess.LastSeenAt
-		}
-		idleLimit := time.Duration(rm.SessionPolicy.IdleTimeoutSeconds) * time.Second
-		if !now.Before(lastActive.Add(idleLimit)) {
-			return domainid.Principal{}, domainid.Session{}, ErrSessionExpired
-		}
+	if isSessionIdleExpired(sess, rm.SessionPolicy, now) {
+		return domainid.Principal{}, domainid.Session{}, ErrSessionExpired
 	}
 
 	acc, err := st.GetAccount(ctx, rm.ID, sess.AccountID)
@@ -184,6 +177,11 @@ func (s *AuthService) RevokeOwnCredential(ctx context.Context, kind domainid.Aut
 		if err != nil {
 			return err
 		}
+		now := s.now().UTC()
+		scopeID := ""
+		if rm, err := tx.GetRealm(ctx, actor.RealmID); err == nil {
+			scopeID = rm.RootScopeID
+		}
 		switch kind {
 		case domainid.AuthenticatedSession:
 			sess, err := tx.GetSession(ctx, actor.RealmID, id)
@@ -193,7 +191,21 @@ func (s *AuthService) RevokeOwnCredential(ctx context.Context, kind domainid.Aut
 			if err != nil {
 				return err
 			}
-			return tx.RevokeSession(ctx, actor.RealmID, sess.ID)
+			if err := tx.RevokeSession(ctx, actor.RealmID, sess.ID); err != nil {
+				return err
+			}
+			return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      actor.RealmID,
+				ActorID:      actor.AccountID,
+				ActorName:    actor.DisplayName,
+				ScopeID:      scopeID,
+				ResourceType: "session",
+				ResourceID:   sess.ID,
+				Action:       domainaudit.ActionTokenRevoke,
+				Target:       sess.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				OccurredAt:   now,
+			})
 		case domainid.AuthenticatedPAT:
 			cred, err := tx.GetCredential(ctx, actor.RealmID, id)
 			if errors.Is(err, domain.ErrNotFound) || (err == nil && (cred.AccountID != actor.AccountID || cred.Type != domainid.CredentialTypePAT)) {
@@ -202,7 +214,21 @@ func (s *AuthService) RevokeOwnCredential(ctx context.Context, kind domainid.Aut
 			if err != nil {
 				return err
 			}
-			return tx.RevokeCredential(ctx, actor.RealmID, cred.ID)
+			if err := tx.RevokeCredential(ctx, actor.RealmID, cred.ID); err != nil {
+				return err
+			}
+			return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      actor.RealmID,
+				ActorID:      actor.AccountID,
+				ActorName:    actor.DisplayName,
+				ScopeID:      scopeOrDefault(cred.ScopeID, scopeID),
+				ResourceType: "credential",
+				ResourceID:   cred.ID,
+				Action:       domainaudit.ActionTokenRevoke,
+				Target:       cred.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				OccurredAt:   now,
+			})
 		default:
 			return ErrForbidden
 		}
@@ -232,9 +258,26 @@ func (s *AuthService) Logout(ctx context.Context, realmID, rawToken string, http
 	prefix := s.sessionTokenPrefix(rm.ID)
 	if strings.HasPrefix(strings.TrimSpace(rawToken), prefix) {
 		if hash, err := s.tokens.Hash(prefix, sessionTokenDomain(rm.ID), strings.TrimSpace(rawToken)); err == nil {
-			if sess, err := s.store.GetSessionByTokenHash(ctx, hash); err == nil && sess.RealmID == rm.ID {
-				_ = s.store.RevokeSession(ctx, rm.ID, sess.ID)
-			}
+			_ = s.withAuditTx(ctx, func(tx storage.Store) error {
+				sess, err := tx.GetSessionByTokenHash(ctx, hash)
+				if err != nil || sess.RealmID != rm.ID {
+					return nil
+				}
+				if err := tx.RevokeSession(ctx, rm.ID, sess.ID); err != nil {
+					return err
+				}
+				return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+					RealmID:      rm.ID,
+					ActorID:      sess.AccountID,
+					ScopeID:      rm.RootScopeID,
+					ResourceType: "session",
+					ResourceID:   sess.ID,
+					Action:       domainaudit.ActionAuthLogout,
+					Target:       sess.ID,
+					Result:       domainaudit.OutcomeSuccess,
+					OccurredAt:   s.now().UTC(),
+				})
+			})
 		}
 	}
 	return s.BuildLogoutCookieForContext(ctx, rm, https), nil
@@ -320,12 +363,84 @@ func readSessionCookie(ctx context.Context, r *http.Request, resolver SessionBin
 	return ""
 }
 
+func isSessionIdleExpired(sess domainid.Session, pol domainid.SessionPolicy, now time.Time) bool {
+	if pol.IdleTimeoutSeconds <= 0 {
+		return false
+	}
+	lastActive := sess.CreatedAt
+	if sess.LastSeenAt != nil && sess.LastSeenAt.After(lastActive) {
+		lastActive = *sess.LastSeenAt
+	}
+	idleLimit := time.Duration(pol.IdleTimeoutSeconds) * time.Second
+	return !now.Before(lastActive.Add(idleLimit))
+}
+
+func (s *AuthService) verifyActiveHumanSession(
+	ctx context.Context,
+	st storage.Store,
+	rm domainid.Realm,
+	p domainid.Principal,
+	now time.Time,
+) (domainid.Account, domainid.Session, error) {
+	if !rm.Enabled {
+		return domainid.Account{}, domainid.Session{}, ErrRealmDisabled
+	}
+	if p.RealmID != rm.ID || p.AccountID == "" || p.SessionID == "" || p.Ceiling != nil {
+		return domainid.Account{}, domainid.Session{}, ErrForbidden
+	}
+	if p.Kind != domainid.AccountKindHuman || p.CredentialKind != domainid.AuthenticatedSession {
+		return domainid.Account{}, domainid.Session{}, ErrForbidden
+	}
+	sess, err := st.GetSession(ctx, rm.ID, p.SessionID)
+	if err != nil || sess.AccountID != p.AccountID || sess.RevokedAt != nil || !now.Before(sess.ExpiresAt) {
+		return domainid.Account{}, domainid.Session{}, ErrSessionExpired
+	}
+	sessBinding := strings.TrimSpace(sess.BindingKey)
+	if sessBinding == "" {
+		sessBinding = DefaultSessionBindingResolver{}.BindingKey(ctx)
+	}
+	wantBinding := resolveBindingKey(ctx, s.sessionBinding)
+	if sessBinding != wantBinding {
+		return domainid.Account{}, domainid.Session{}, ErrSessionBindingMismatch
+	}
+	if isSessionIdleExpired(sess, rm.SessionPolicy, now) {
+		return domainid.Account{}, domainid.Session{}, ErrSessionExpired
+	}
+	acc, err := st.GetAccount(ctx, rm.ID, p.AccountID)
+	if err != nil {
+		return domainid.Account{}, domainid.Session{}, ErrUnauthorized
+	}
+	if acc.Kind != domainid.AccountKindHuman {
+		return domainid.Account{}, domainid.Session{}, ErrForbidden
+	}
+	if availErr := accountAvailable(acc, now); availErr != nil {
+		return domainid.Account{}, domainid.Session{}, availErr
+	}
+	return acc, sess, nil
+}
+
 func (s *AuthService) issueSessionTx(
 	ctx context.Context,
 	rm domainid.Realm,
 	acc domainid.Account,
 	expectedPWHash string,
 	expectedTOTPHash string,
+	clientID string,
+	ip, ua, method string,
+	https bool,
+	now time.Time,
+) (SessionResult, error) {
+	return s.issueSessionTxWithRehash(ctx, rm, acc, expectedPWHash, nil, expectedTOTPHash, "", clientID, ip, ua, method, https, now)
+}
+
+func (s *AuthService) issueSessionTxWithRehash(
+	ctx context.Context,
+	rm domainid.Realm,
+	acc domainid.Account,
+	expectedPWHash string,
+	rehashCred *domainid.Credential,
+	expectedTOTPHash string,
+	recoveryCredID string,
 	clientID string,
 	ip, ua, method string,
 	https bool,
@@ -373,6 +488,31 @@ func (s *AuthService) issueSessionTx(
 		if !s.totpHashUnchanged(ctx, tx, rm.ID, current.ID, expectedTOTPHash) {
 			return ErrUnauthorized
 		}
+		if recoveryCredID != "" {
+			if err := tx.DeleteCredential(ctx, rm.ID, recoveryCredID); err != nil {
+				if errors.Is(err, domain.ErrNotFound) {
+					return ErrInvalidTOTP
+				}
+				return err
+			}
+			if err := s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      rm.ID,
+				ActorID:      current.ID,
+				ActorName:    current.DisplayName,
+				ScopeID:      rm.RootScopeID,
+				ResourceType: "credential",
+				ResourceID:   recoveryCredID,
+				Action:       domainaudit.ActionTOTPRecoveryRedeem,
+				Target:       current.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				OccurredAt:   now,
+			}); err != nil {
+				return err
+			}
+		}
+		if rehashCred != nil {
+			_ = tx.UpdateCredential(ctx, *rehashCred)
+		}
 		if err := tx.CreateSession(ctx, sess); err != nil {
 			return err
 		}
@@ -384,7 +524,7 @@ func (s *AuthService) issueSessionTx(
 		if err := tx.SetAccountLastLogin(ctx, rm.ID, current.ID, now, normIP, method); err != nil {
 			return err
 		}
-		if err := s.audit.AppendLoginEventOnTx(ctx, tx, domainaudit.LoginInput{
+		if err := s.audit.AppendLoginEventOnTx(ctx, tx, domainaudit.LoginEventInput{
 			RealmID:    rm.ID,
 			AccountID:  current.ID,
 			SessionID:  sess.ID,
@@ -405,7 +545,7 @@ func (s *AuthService) issueSessionTx(
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "session",
 			ResourceID:   sess.ID,
-			Action:       "auth.login",
+			Action:       domainaudit.ActionAuthLogin,
 			Target:       current.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:   now,

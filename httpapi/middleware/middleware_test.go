@@ -59,7 +59,7 @@ func TestCSRFAndAuthMiddlewareR3(t *testing.T) {
 	st := memory.New()
 	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{
 		SigningKeyID:  "k1",
-		SigningSecret: "0123456789abcdef0123456789abcdef",
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
 		Hasher:        password.PBKDF2Hasher{Iterations: 1000},
 	})
 	if err != nil {

@@ -27,12 +27,63 @@ func TestArgon2PHCAndCompositeHasher(t *testing.T) {
 		t.Fatal("same params should not require rehash")
 	}
 
+	// SaltLen upgrade must trigger NeedsRehash (F-ROB-07).
+	longerSalt, err := New(Params{Memory: 8 * 1024, Time: 1, Threads: 1, SaltLen: 24, KeyLen: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !longerSalt.NeedsRehash(hash) {
+		t.Fatal("longer SaltLen must trigger NeedsRehash")
+	}
+
+	// Nil and zero-value Hasher must fail closed without panicking.
+	var nilHasher *Hasher
+	if _, err := nilHasher.Hash("pw"); !errors.Is(err, ErrInvalidParams) {
+		t.Fatalf("nil Hasher.Hash = %v, want ErrInvalidParams", err)
+	}
+	if nilHasher.Verify("pw", hash) {
+		t.Fatal("nil Hasher.Verify must return false")
+	}
+	zeroHasher := &Hasher{}
+	if _, err := zeroHasher.Hash("pw"); !errors.Is(err, ErrInvalidParams) {
+		t.Fatalf("zero Hasher.Hash = %v, want ErrInvalidParams", err)
+	}
+	if !zeroHasher.NeedsRehash(hash) {
+		t.Fatal("zero Hasher.NeedsRehash must return true")
+	}
+
+	// Empty and >MaxPasswordBytes passwords must be rejected.
+	if _, err := low.Hash(""); err == nil {
+		t.Fatal("empty password should be rejected")
+	}
+	hugePW := strings.Repeat("a", password.MaxPasswordBytes+1)
+	if _, err := low.Hash(hugePW); err == nil {
+		t.Fatal("oversized password should be rejected")
+	}
+	if low.Verify(hugePW, hash) {
+		t.Fatal("oversized password must fail Verify")
+	}
+
+	// Strict PHC parser rejects malformed cost params (duplicate, out-of-order, leading zero, wrong version).
+	for _, badPHC := range []string{
+		"$argon2id$v=19$m=99999999,t=99,p=1$AAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"$argon2id$v=19$m=08192,t=1,p=1$AAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"$argon2id$v=19$t=1,m=8192,p=1$AAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"$argon2id$v=19$m=8192,m=8192,p=1$AAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"$argon2id$v=18$m=8192,t=1,p=1$AAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"$argon2i$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	} {
+		if low.Verify("pw", badPHC) {
+			t.Fatalf("malformed PHC %q must fail Verify", badPHC)
+		}
+		if !low.NeedsRehash(badPHC) {
+			t.Fatalf("malformed PHC %q should report NeedsRehash=true", badPHC)
+		}
+	}
+
 	// DoS bound rejection (excessive memory & invalid threads).
 	if _, err := New(Params{Memory: 1024 * 1024}); !errors.Is(err, ErrInvalidParams) {
 		t.Fatalf("expected ErrInvalidParams for excessive memory, got %v", err)
-	}
-	if low.Verify("pw", "$argon2id$v=19$m=99999999,t=99,p=1$AAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") {
-		t.Fatal("excessive PHC cost parameters must fail closed")
 	}
 
 	// CompositeHasher mixing argon2id primary + PBKDF2 legacy verify-only.

@@ -82,7 +82,7 @@ func policyBenchmarkFixture(b *testing.B, bindings int) (*policy.Engine, []authz
 	st := memory.New()
 	reg := policy.NewRegistry()
 	codes := []string{"orders:items.read", "orders:items.write", "orders:items.list", "orders:items.delete", "orders:items.view"}
-	role := authz.PolicyRole{ID: "reader", RealmID: "customers", ScopeID: "org_a", Name: "Reader", Rules: map[string]string{}}
+	role := authz.PolicyRole{ID: "reader", RealmID: "customers", ScopeID: "org_a", Name: "Reader", Rules: map[string]authz.Effect{}}
 	var reqs []authz.PolicyRequest
 	now := time.Now().UTC()
 	for i, code := range codes {

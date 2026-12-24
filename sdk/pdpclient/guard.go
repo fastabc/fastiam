@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	pb "github.com/fastabc/fastiam/sdk/pdpclient/authzv1"
+	pb "github.com/fastabc/fastiam/api/gen/authzv1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -71,7 +71,15 @@ func Guard(o GuardOptions) (func(http.Handler) http.Handler, error) {
 						case slots <- struct{}{}:
 							snapshot := proto.CloneOf(q)
 							go func() {
-								defer func() { <-slots }()
+								defer func() {
+									<-slots
+									if rec := recover(); rec != nil {
+										func() {
+											defer func() { _ = recover() }()
+											o.Observe(ShadowEvent{LocalAllowed: allowed, Unavailable: true})
+										}()
+									}
+								}()
 								ctx, cancel := context.WithTimeout(context.Background(), o.Timeout)
 								defer cancel()
 								out, err := o.Client.Check(ctx, token, snapshot)
@@ -132,8 +140,13 @@ func query(o GuardOptions, r *http.Request) (*pb.CheckRequest, string, error) {
 	if len(hs) != 1 {
 		return nil, "", ErrUnauthorized
 	}
-	scheme, tok, ok := strings.Cut(hs[0], " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") || tok == "" {
+	raw := strings.TrimSpace(hs[0])
+	scheme, tok, ok := strings.Cut(raw, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return nil, "", ErrUnauthorized
+	}
+	tok = strings.TrimSpace(tok)
+	if !validToken(tok) {
 		return nil, "", ErrUnauthorized
 	}
 	q, err := o.Resolve(r)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
@@ -16,6 +17,7 @@ import (
 type Service struct {
 	store        storage.Store
 	schema       authz.ScopeSchema
+	mu           sync.RWMutex
 	onPurge      func(ctx context.Context, scopeIDs []string) error
 	anchorGuards []AnchorGuard
 }
@@ -27,7 +29,9 @@ func NewService(store storage.Store, schema authz.ScopeSchema) *Service {
 
 // SetOnPurge registers a post-commit hook invoked with all purged scope IDs when Purge succeeds.
 func (s *Service) SetOnPurge(fn func(ctx context.Context, scopeIDs []string) error) {
+	s.mu.Lock()
 	s.onPurge = fn
+	s.mu.Unlock()
 }
 
 // AddAnchorGuard registers a transaction-scoped AnchorGuard checked before move, soft-delete, and purge.
@@ -35,7 +39,26 @@ func (s *Service) AddAnchorGuard(g AnchorGuard) {
 	if g == nil {
 		return
 	}
+	s.mu.Lock()
 	s.anchorGuards = append(s.anchorGuards, g)
+	s.mu.Unlock()
+}
+
+func (s *Service) snapshotGuards() []AnchorGuard {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.anchorGuards) == 0 {
+		return nil
+	}
+	out := make([]AnchorGuard, len(s.anchorGuards))
+	copy(out, s.anchorGuards)
+	return out
+}
+
+func (s *Service) snapshotOnPurge() func(ctx context.Context, scopeIDs []string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.onPurge
 }
 
 func collectSubtreeIDs(target authz.ScopeNode, subtree []authz.ScopeNode) []string {
@@ -74,7 +97,7 @@ func (s *Service) EnsureRoot(ctx context.Context, name string) (authz.ScopeNode,
 	root := authz.ScopeNode{
 		ID:       authz.RootScopeID,
 		ParentID: "",
-		Kind:     "platform",
+		Kind:     authz.ScopeKindPlatform,
 		Slug:     "root",
 		Name:     name,
 	}
@@ -185,13 +208,24 @@ func (s *Service) UpdateNodeOnTx(ctx context.Context, tx storage.Store, n authz.
 	if err != nil {
 		return authz.ScopeNode{}, authz.ScopeNode{}, err
 	}
+	var cleanBoundary []string
+	if len(n.Boundary) > 0 {
+		cleanBoundary = make([]string, 0, len(n.Boundary))
+		for _, raw := range n.Boundary {
+			p := strings.TrimSpace(raw)
+			if err := domain.ValidatePermissionRule(p); err != nil {
+				return authz.ScopeNode{}, authz.ScopeNode{}, fmt.Errorf("%w: invalid scope boundary %q: %w", domain.ErrInvalid, raw, err)
+			}
+			cleanBoundary = append(cleanBoundary, p)
+		}
+	}
 	before := existing.Clone()
 	// Keep structural hierarchy fields immutable via UpdateNode (use MoveSubtree to relocate).
 	existing.Name = n.Name
 	if n.Slug != "" {
 		existing.Slug = n.Slug
 	}
-	existing.Boundary = n.Boundary
+	existing.Boundary = cleanBoundary
 	existing.OwnerID = n.OwnerID
 	existing.Attributes = n.Attributes
 	if err := tx.UpdateScopeNode(ctx, existing); err != nil {
@@ -243,17 +277,28 @@ func (s *Service) MoveSubtreeOnTx(ctx context.Context, tx storage.Store, nodeID,
 		return authz.ScopeNode{}, authz.ScopeNode{}, err
 	}
 	maxRelDepth := 0
+	newNodePathLen := len(newParent.Path) + 1 + len(node.ID)
+	if newNodePathLen > maxScopePathBytes {
+		return authz.ScopeNode{}, authz.ScopeNode{}, fmt.Errorf("%w: materialized path exceeds %d bytes", authz.ErrInvalidScopePath, maxScopePathBytes)
+	}
 	for _, cur := range subtree {
 		if d := cur.Depth - node.Depth; d > maxRelDepth {
 			maxRelDepth = d
+		}
+		if cur.ID != node.ID && strings.HasPrefix(cur.Path, node.Path+"/") {
+			relSuffix := strings.TrimPrefix(cur.Path, node.Path)
+			if newNodePathLen+len(relSuffix) > maxScopePathBytes {
+				return authz.ScopeNode{}, authz.ScopeNode{}, fmt.Errorf("%w: materialized path exceeds %d bytes", authz.ErrInvalidScopePath, maxScopePathBytes)
+			}
 		}
 	}
 	if newParent.Depth+1+maxRelDepth > maxDepth {
 		return authz.ScopeNode{}, authz.ScopeNode{}, authz.ErrMaxDepthExceeded
 	}
-	if len(s.anchorGuards) > 0 {
+	guards := s.snapshotGuards()
+	if len(guards) > 0 {
 		subtreeIDs := collectSubtreeIDs(node, subtree)
-		for _, g := range s.anchorGuards {
+		for _, g := range guards {
 			if err := g.BeforeMove(ctx, tx, node, newParent, subtreeIDs); err != nil {
 				return authz.ScopeNode{}, authz.ScopeNode{}, err
 			}
@@ -283,17 +328,13 @@ func (s *Service) MoveSubtree(ctx context.Context, nodeID, newParentID string) (
 
 // ensureSubtreeNotAnchoredByRealm rejects deleting or purging any scope whose subtree
 // contains an active non-system Realm's RootScopeID.
-func ensureSubtreeNotAnchoredByRealm(ctx context.Context, tx storage.Store, target authz.ScopeNode) error {
+func ensureSubtreeNotAnchoredByRealm(ctx context.Context, tx storage.Store, target authz.ScopeNode, subtree []authz.ScopeNode) error {
 	realms, err := tx.ListRealms(ctx)
 	if err != nil {
 		return err
 	}
 	if len(realms) == 0 {
 		return nil
-	}
-	subtree, err := tx.ListScopeNodes(ctx, storage.ScopeFilter{RootPath: target.Path, IncludeDeleted: true})
-	if err != nil {
-		return err
 	}
 	inSubtree := make(map[string]struct{}, len(subtree)+1)
 	inSubtree[target.ID] = struct{}{}
@@ -305,7 +346,7 @@ func ensureSubtreeNotAnchoredByRealm(ctx context.Context, tx storage.Store, targ
 			continue
 		}
 		if _, anchored := inSubtree[rm.RootScopeID]; anchored {
-			return fmt.Errorf("%w: scope %q anchors realm %q (root_scope_id=%q)", storage.ErrScopeAnchoredByRealm, target.ID, rm.ID, rm.RootScopeID)
+			return fmt.Errorf("%w: scope %q anchors realm %q (root_scope_id=%q)", storage.ErrScopeAnchoredRealm, target.ID, rm.ID, rm.RootScopeID)
 		}
 	}
 	return nil
@@ -321,16 +362,17 @@ func (s *Service) SoftDeleteOnTx(ctx context.Context, tx storage.Store, id strin
 	if err != nil {
 		return err
 	}
-	if err := ensureSubtreeNotAnchoredByRealm(ctx, tx, target); err != nil {
+	subtree, err := tx.ListScopeNodes(ctx, storage.ScopeFilter{RootPath: target.Path, IncludeDeleted: true})
+	if err != nil {
 		return err
 	}
-	if len(s.anchorGuards) > 0 {
-		subtree, err := tx.ListScopeNodes(ctx, storage.ScopeFilter{RootPath: target.Path, IncludeDeleted: true})
-		if err != nil {
-			return err
-		}
+	if err := ensureSubtreeNotAnchoredByRealm(ctx, tx, target, subtree); err != nil {
+		return err
+	}
+	guards := s.snapshotGuards()
+	if len(guards) > 0 {
 		subtreeIDs := collectSubtreeIDs(target, subtree)
-		for _, g := range s.anchorGuards {
+		for _, g := range guards {
 			if err := g.BeforeSoftDelete(ctx, tx, target, subtreeIDs); err != nil {
 				return err
 			}
@@ -387,16 +429,17 @@ func (s *Service) PurgeSubtreeOnTx(ctx context.Context, tx storage.Store, id str
 	if !found {
 		return nil, tx.PurgeScopeNode(ctx, id)
 	}
-	if err := ensureSubtreeNotAnchoredByRealm(ctx, tx, target); err != nil {
-		return nil, err
-	}
 	subtree, err := tx.ListScopeNodes(ctx, storage.ScopeFilter{RootPath: target.Path, IncludeDeleted: true})
 	if err != nil {
 		return nil, err
 	}
+	if err := ensureSubtreeNotAnchoredByRealm(ctx, tx, target, subtree); err != nil {
+		return nil, err
+	}
 	subtreeIDs := collectSubtreeIDs(target, subtree)
-	if len(s.anchorGuards) > 0 {
-		for _, g := range s.anchorGuards {
+	guards := s.snapshotGuards()
+	if len(guards) > 0 {
+		for _, g := range guards {
 			if err := g.BeforePurge(ctx, tx, target, subtreeIDs); err != nil {
 				return nil, err
 			}
@@ -429,8 +472,8 @@ func (s *Service) Purge(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if s.onPurge != nil && len(purgedIDs) > 0 {
-		return s.onPurge(ctx, purgedIDs)
+	if onPurge := s.snapshotOnPurge(); onPurge != nil && len(purgedIDs) > 0 {
+		return onPurge(ctx, purgedIDs)
 	}
 	return nil
 }

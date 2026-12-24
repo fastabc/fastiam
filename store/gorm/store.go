@@ -32,11 +32,12 @@ type Options struct {
 	Owned       bool
 }
 
-// Store implements all 12 fastiam/store.Store ports over GORM with configurable table prefixing.
+// Store implements all 12 fastiam/store.Store ports over GORM with configurable table prefixing and SQL schema.
 type Store struct {
 	db          *gorm.DB
 	dialect     Dialect
 	adapter     DialectAdapter
+	schema      string
 	prefix      string
 	owned       bool
 	transaction bool
@@ -49,10 +50,6 @@ func Open(dialector gorm.Dialector, opts Options) (*Store, error) {
 	if dialector == nil {
 		return nil, errors.New("gormstore: nil dialector")
 	}
-	prefix, err := opts.Table.Normalize()
-	if err != nil {
-		return nil, err
-	}
 	dialect := NormalizeDialect(string(opts.Dialect))
 	if dialect == "" {
 		dialect = NormalizeDialect(dialector.Name())
@@ -60,12 +57,16 @@ func Open(dialector gorm.Dialector, opts Options) (*Store, error) {
 	if dialect == "" {
 		dialect = SQLite
 	}
+	resolved, err := ValidateTableOptionsForDialect(dialect, opts.Table)
+	if err != nil {
+		return nil, err
+	}
 	lvl := opts.LogLevel
 	if lvl == 0 {
 		lvl = logger.Silent
 	}
 	gcfg := &gorm.Config{
-		NamingStrategy:       newPrefixNamer(prefix),
+		NamingStrategy:       newPrefixNamer(resolved),
 		Logger:               logger.Default.LogMode(lvl),
 		TranslateError:       true,
 		DisableAutomaticPing: true,
@@ -88,7 +89,8 @@ func Open(dialector gorm.Dialector, opts Options) (*Store, error) {
 		db:      db,
 		dialect: dialect,
 		adapter: adapter,
-		prefix:  prefix,
+		schema:  resolved.Schema,
+		prefix:  resolved.Prefix,
 		owned:   opts.Owned,
 	}
 	if opts.AutoMigrate {
@@ -106,10 +108,6 @@ func New(db *gorm.DB, opts Options) (*Store, error) {
 	if db == nil || db.Dialector == nil {
 		return nil, errors.New("gormstore: nil *gorm.DB")
 	}
-	prefix, err := opts.Table.Normalize()
-	if err != nil {
-		return nil, err
-	}
 	dialect := NormalizeDialect(string(opts.Dialect))
 	if dialect == "" {
 		dialect = NormalizeDialect(db.Dialector.Name())
@@ -117,17 +115,27 @@ func New(db *gorm.DB, opts Options) (*Store, error) {
 	if dialect == "" {
 		dialect = SQLite
 	}
+	resolved, err := ValidateTableOptionsForDialect(dialect, opts.Table)
+	if err != nil {
+		return nil, err
+	}
 	lvl := opts.LogLevel
 	if lvl == 0 {
 		lvl = logger.Silent
 	}
-	gdb, err := gorm.Open(db.Dialector, &gorm.Config{
+	gcfg := &gorm.Config{
 		ConnPool:             db.ConnPool,
-		NamingStrategy:       newPrefixNamer(prefix),
+		NamingStrategy:       newPrefixNamer(resolved),
 		Logger:               logger.Default.LogMode(lvl),
 		TranslateError:       true,
 		DisableAutomaticPing: true,
-	})
+		PrepareStmt:          opts.PrepareStmt,
+	}
+	if opts.PrepareStmt {
+		gcfg.PrepareStmtMaxSize = 128
+		gcfg.PrepareStmtTTL = 10 * 365 * 24 * time.Hour
+	}
+	gdb, err := gorm.Open(db.Dialector, gcfg)
 	if err != nil {
 		return nil, fmt.Errorf("gormstore: wrap *gorm.DB (%s): %w", dialect, err)
 	}
@@ -139,7 +147,8 @@ func New(db *gorm.DB, opts Options) (*Store, error) {
 		db:      gdb,
 		dialect: dialect,
 		adapter: adapter,
-		prefix:  prefix,
+		schema:  resolved.Schema,
+		prefix:  resolved.Prefix,
 		owned:   false,
 	}
 	if opts.AutoMigrate {
@@ -153,8 +162,11 @@ func New(db *gorm.DB, opts Options) (*Store, error) {
 // DB exposes the underlying *gorm.DB for host transactional integration.
 func (s *Store) DB() *gorm.DB { return s.db }
 
-// Prefix returns the effective SQL table prefix (e.g. "iam_" or "fd_").
+// Prefix returns the effective SQL table prefix (e.g. "iam_", "app_", or "" with NoPrefix).
 func (s *Store) Prefix() string { return s.prefix }
+
+// Schema returns the optional SQL schema name (empty when using connection default schema).
+func (s *Store) Schema() string { return s.schema }
 
 // AutoMigrate applies the 3 versioned cross-dialect IAM migrations, runs DialectAdapter.AfterAutoMigrate,
 // and idempotently seeds meta:policy_version=1 and the root ScopeNode.
@@ -163,7 +175,8 @@ func (s *Store) AutoMigrate(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("gormstore: automigrate sql db: %w", err)
 	}
-	if err := ApplyMigrations(ctx, sqlDB, s.dialect, store.TableOptions{Prefix: s.prefix}); err != nil {
+	tableOpts := store.TableOptions{Schema: s.schema, Prefix: s.prefix, NoPrefix: s.prefix == ""}
+	if err := ApplyMigrations(ctx, sqlDB, s.dialect, tableOpts); err != nil {
 		return fmt.Errorf("gormstore: apply migrations (%s): %w", s.dialect, err)
 	}
 	if s.adapter != nil {
@@ -215,6 +228,10 @@ func (s *Store) Close() error {
 	return sqlDB.Close()
 }
 
+type sqlStateError interface {
+	SQLState() string
+}
+
 func (s *Store) mapErr(err error) error {
 	if err == nil {
 		return nil
@@ -222,16 +239,74 @@ func (s *Store) mapErr(err error) error {
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return domain.ErrNotFound
 	}
-	if errors.Is(err, gorm.ErrDuplicatedKey) || (s.adapter != nil && s.adapter.IsDuplicateKeyError(err)) {
+	if errors.Is(err, gorm.ErrDuplicatedKey) || errors.Is(err, gorm.ErrForeignKeyViolated) ||
+		(s.adapter != nil && s.adapter.IsDuplicateKeyError(err)) {
 		return domain.ErrConflict
+	}
+	var stErr sqlStateError
+	if errors.As(err, &stErr) {
+		switch stErr.SQLState() {
+		case "23505", "23503":
+			return domain.ErrConflict
+		}
 	}
 	msg := err.Error()
 	if strings.Contains(msg, "UNIQUE constraint failed") ||
+		strings.Contains(msg, "FOREIGN KEY constraint failed") ||
 		strings.Contains(msg, "duplicate key value") ||
-		strings.Contains(msg, "Duplicate entry") {
+		strings.Contains(msg, "Duplicate entry") ||
+		strings.Contains(msg, "SQLSTATE 23505") ||
+		strings.Contains(msg, "SQLSTATE 23503") ||
+		strings.Contains(msg, "Error 1062") ||
+		strings.Contains(msg, "Error 1451") ||
+		strings.Contains(msg, "Error 1452") {
 		return domain.ErrConflict
 	}
 	return err
+}
+
+func (s *Store) checkAffectedOrExists(ctx context.Context, res *gorm.DB, model any, where string, args ...any) error {
+	if res.Error != nil {
+		return s.mapErr(res.Error)
+	}
+	if res.RowsAffected > 0 {
+		return nil
+	}
+	if s.adapter != nil && s.adapter.NeedsMySQLRowsAffectedRecheck() {
+		exists, err := hasReference(s.db.WithContext(ctx), model, where, args...)
+		if err != nil {
+			return s.mapErr(err)
+		}
+		if exists {
+			return nil
+		}
+	}
+	return domain.ErrNotFound
+}
+
+func whereChunkedIn(q *gorm.DB, column string, values []string) *gorm.DB {
+	if len(values) == 0 {
+		return q
+	}
+	if len(values) <= 500 {
+		return q.Where(column+" IN ?", values)
+	}
+	var parts []string
+	var args []any
+	for i := 0; i < len(values); i += 500 {
+		end := min(i+500, len(values))
+		parts = append(parts, column+" IN ?")
+		args = append(args, values[i:end])
+	}
+	return q.Where("("+strings.Join(parts, " OR ")+")", args...)
+}
+
+func whereChunkedNotIn(q *gorm.DB, column string, values []string) *gorm.DB {
+	for i := 0; i < len(values); i += 500 {
+		end := min(i+500, len(values))
+		q = q.Where(column+" NOT IN ?", values[i:end])
+	}
+	return q
 }
 
 func makePage[T any](items []T, total, limit, offset int) domain.Page[T] {
@@ -276,10 +351,10 @@ func derefString(p *string) string {
 }
 
 func searchPattern(q string) string {
-	return "%" + escapeLikePrefix(strings.ToLower(q)) + "%"
+	return "%" + escapeLike(strings.ToLower(q)) + "%"
 }
 
-func escapeLikePrefix(s string) string {
+func escapeLike(s string) string {
 	return strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(s)
 }
 

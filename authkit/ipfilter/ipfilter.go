@@ -2,10 +2,10 @@ package ipfilter
 
 import (
 	"fmt"
-	"net"
 	"net/netip"
 	"strings"
 
+	"github.com/fastabc/fastkit/netx"
 	"github.com/fastabc/fastkit/ruleset"
 )
 
@@ -15,9 +15,10 @@ type Config struct {
 	CIDRs   []string `json:"cidrs"`
 }
 
-// Validate verifies that every non-empty entry in CIDRs is a valid IP address or CIDR prefix.
+// Validate verifies that every non-empty entry in CIDRs is a valid IP address or CIDR prefix,
+// regardless of whether Enabled is currently true or false.
 func (c Config) Validate() error {
-	_, err := New(c)
+	_, err := parsePrefixes(c.CIDRs)
 	return err
 }
 
@@ -28,41 +29,32 @@ type Matcher struct {
 	set     *ruleset.IPSet
 }
 
-// New validates cfg and pre-compiles all IP addresses and CIDR prefixes.
-// When Enabled is true and CIDRs contains no effective entries, the matcher fails closed.
-func New(cfg Config) (*Matcher, error) {
-	if !cfg.Enabled {
-		return &Matcher{enabled: false}, nil
-	}
+func parsePrefixes(cidrs []string) ([]netip.Prefix, error) {
 	var prefixes []netip.Prefix
-	for _, raw := range cfg.CIDRs {
+	for _, raw := range cidrs {
 		s := strings.TrimSpace(raw)
 		if s == "" {
 			continue
 		}
-		if strings.Contains(s, "/") {
-			pfx, err := netip.ParsePrefix(s)
-			if err != nil {
-				return nil, fmt.Errorf("ipfilter: invalid CIDR %q: %w", s, err)
-			}
-			// Do not unmap <96-bit IPv4-mapped IPv6 prefixes; ruleset.CompileIPSet keeps
-			// them in IPv6 range space so they never collapse to 0.0.0.0/0.
-			prefixes = append(prefixes, pfx)
-		} else {
-			addr, err := netip.ParseAddr(s)
-			if err != nil {
-				return nil, fmt.Errorf("ipfilter: invalid IP %q: %w", s, err)
-			}
-			unmapped := addr.Unmap()
-			bits := 128
-			if unmapped.Is4() {
-				bits = 32
-			}
-			prefixes = append(prefixes, netip.PrefixFrom(unmapped, bits))
+		pfx, err := netx.ParsePrefixOrAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("ipfilter: invalid entry %q: %w", s, err)
 		}
+		prefixes = append(prefixes, pfx)
 	}
-	if len(prefixes) == 0 {
-		return &Matcher{enabled: true, set: ruleset.CompileIPSet(nil)}, nil
+	return prefixes, nil
+}
+
+// New validates cfg (including CIDRs even when Enabled is false) and pre-compiles all
+// IP addresses and CIDR prefixes. When Enabled is true and CIDRs has no effective entries,
+// the matcher fails closed.
+func New(cfg Config) (*Matcher, error) {
+	prefixes, err := parsePrefixes(cfg.CIDRs)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.Enabled {
+		return &Matcher{enabled: false}, nil
 	}
 	return &Matcher{enabled: true, set: ruleset.CompileIPSet(prefixes)}, nil
 }
@@ -73,20 +65,15 @@ func (m *Matcher) Enabled() bool {
 }
 
 // Allow reports whether addr is permitted by the allowlist policy.
-// When enforcement is enabled, an invalid address or empty allowlist is denied.
+// When enforcement is enabled, an invalid or zoned address or empty allowlist is denied.
 func (m *Matcher) Allow(addr netip.Addr) bool {
 	if m == nil || !m.enabled {
 		return true
 	}
-	if !addr.IsValid() || m.set == nil {
+	if !addr.IsValid() || addr.Zone() != "" || m.set == nil {
 		return false
 	}
 	return m.set.Contains(addr.Unmap())
-}
-
-// AllowedAddr is an alias for Allow.
-func (m *Matcher) AllowedAddr(addr netip.Addr) bool {
-	return m.Allow(addr)
 }
 
 // Allowed reports whether remoteIP is permitted by the allowlist policy.
@@ -101,16 +88,21 @@ func (m *Matcher) Allowed(remoteIP string) bool {
 	return m.Allow(addr)
 }
 
-// AllowedRemoteAddr accepts either a bare IP or a host:port string (such as http.Request.RemoteAddr).
+// AllowedRemoteAddr accepts a bare IP, bracketed IPv6 literal ("[::1]"), or host:port string.
 func (m *Matcher) AllowedRemoteAddr(remoteAddr string) bool {
 	if m == nil || !m.enabled {
 		return true
 	}
-	s := strings.TrimSpace(remoteAddr)
-	if host, _, err := net.SplitHostPort(s); err == nil {
-		s = host
+	if addr, err := netx.ParseRemoteAddr(remoteAddr); err == nil {
+		return m.Allow(addr)
 	}
-	return m.Allowed(s)
+	s := strings.TrimSpace(remoteAddr)
+	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		if addr, ok := parseAddr(s[1 : len(s)-1]); ok {
+			return m.Allow(addr)
+		}
+	}
+	return false
 }
 
 // Contains strictly checks whether remoteIP matches at least one configured IP or CIDR.
@@ -139,7 +131,7 @@ func parseAddr(raw string) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	addr, err := netip.ParseAddr(s)
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return netip.Addr{}, false
 	}
 	return addr.Unmap(), true

@@ -23,6 +23,7 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("PolicyRevocation", func(t *testing.T) { checkPolicyRevocation(t, newStore(t)) })
 	t.Run("AccountDeletion", func(t *testing.T) { checkAccountDeletion(t, newStore(t)) })
 	t.Run("InvitationCAS", func(t *testing.T) { checkInvitationCAS(t, newStore(t)) })
+	t.Run("ParityMatrix", func(t *testing.T) { checkParityMatrix(t, newStore) })
 	t.Run("ExternalIdentityLifecycle", func(t *testing.T) {
 		ctx, st := t.Context(), newStore(t)
 		seedAccount(t, st)
@@ -221,7 +222,7 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 		}
 		// Mutating fence advances policy version.
 		f1, err := st.WithPolicyFence(ctx, func(tx store.Store) error {
-			return tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_f", ScopeID: authz.RootScopeID, Name: "Fence", Rules: map[string]string{"app:read": authz.EffectAllow}})
+			return tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_f", ScopeID: authz.RootScopeID, Name: "Fence", Rules: map[string]authz.Effect{"app:read": authz.EffectAllow}})
 		})
 		if err != nil || f1 <= v1 {
 			t.Fatalf("dirty WithPolicyFence = (%d, %v), want > %d", f1, err, v1)
@@ -349,7 +350,7 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 			t.Errorf("access token hash not preserved: %v", err)
 		}
 		// Policy Role, Binding, Grant (including ConstraintJSON round-trip).
-		if err := st.UpsertRole(ctx, authz.PolicyRole{ID: "role1", RealmID: "r1", ScopeID: "org2", Name: "Reader", Rules: map[string]string{"app:doc.read": authz.EffectAllow}, CreatedAt: now, UpdatedAt: now}); err != nil {
+		if err := st.UpsertRole(ctx, authz.PolicyRole{ID: "role1", RealmID: "r1", ScopeID: "org2", Name: "Reader", Rules: map[string]authz.Effect{"app:doc.read": authz.EffectAllow}, CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
 		if err := st.CreateBinding(ctx, authz.PolicyBinding{ID: "bind1", ScopeID: "org2", RealmID: "r1", SubjectType: authz.SubjectTypeAccount, SubjectID: "acc1", RoleID: "role1", Inheritable: true, CreatedAt: now}); err != nil {
@@ -370,7 +371,7 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 		if err := st.AppendLoginEvent(ctx, domainaudit.LoginEvent{ID: "log1", OccurredAt: now.Add(-2 * time.Hour), RealmID: "r1", AccountID: "acc1", Method: "password", Result: domainaudit.LoginOutcomeSuccess}); err != nil {
 			t.Fatal(err)
 		}
-		if p, err := st.PageAudits(ctx, domainaudit.Filter{RealmID: "r1", Limit: 10}); err != nil || p.Total != 1 {
+		if p, err := st.PageAudits(ctx, store.AuditEventFilter{RealmID: "r1", Limit: 10}); err != nil || p.Total != 1 {
 			t.Fatalf("PageAudits: %+v err=%v", p, err)
 		}
 		if n, err := st.PruneAudits(ctx, now.Add(-time.Hour)); err != nil || n != 1 {

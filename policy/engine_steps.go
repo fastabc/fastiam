@@ -249,7 +249,7 @@ func (snap *policySnapshot) evaluatePolicyBindings(
 			if !rsOK || !scope.IsWithinSubtree(node.Path, roleScope.Path) {
 				continue
 			}
-			if len(role.raw.AllowedScopeKinds) > 0 && !slices.Contains(role.raw.AllowedScopeKinds, string(node.Kind)) {
+			if len(role.raw.AllowedScopeKinds) > 0 && !slices.Contains(role.raw.AllowedScopeKinds, node.Kind) {
 				continue
 			}
 			res := evaluateRoleChain(snap, roleOverrides, role.raw.ID, node.Path, realmObj.System, realmObj.ID, permission, evalCtx, wantTrace)
@@ -327,7 +327,7 @@ func evaluateResourceGrants(
 			}
 			rule, parseErr := parseConstraint(c, g.ResourceType, []string{g.Action}, g.ConstraintJSON)
 			if parseErr != nil {
-				if strings.ToUpper(g.Effect) == authz.EffectDeny {
+				if authz.Effect(strings.ToUpper(string(g.Effect))) == authz.EffectDeny {
 					out.hasDeny = true
 					if out.denySource == "" {
 						out.denySource = fmt.Sprintf("resource_grant %s [fail-closed invalid constraint]", g.ID)
@@ -339,7 +339,7 @@ func evaluateResourceGrants(
 				continue
 			}
 		}
-		switch strings.ToUpper(g.Effect) {
+		switch authz.Effect(strings.ToUpper(string(g.Effect))) {
 		case authz.EffectDeny:
 			out.hasDeny = true
 			if !wantTrace {

@@ -87,21 +87,3 @@ type InvitationSpec struct {
 	MaxUses   int           `json:"max_uses,omitempty"`
 	TTL       time.Duration `json:"ttl,omitempty"`
 }
-
-// LoginInput carries credentials and request context for interactive login.
-type LoginInput struct {
-	RealmID    string
-	Identifier string
-	Password   string `json:"-"`
-	TOTPCode   string `json:"-"`
-	IP         string
-	UserAgent  string
-	HTTPS      bool
-}
-
-// AuthResult is the transport-independent outcome of interactive login.
-type AuthResult struct {
-	Token   string  `json:"token"`
-	Session Session `json:"session"`
-	Account Account `json:"account"`
-}

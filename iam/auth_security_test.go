@@ -1,6 +1,7 @@
 package iam_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,8 +29,8 @@ import (
 func testAuthConfig() identity.AuthConfig {
 	return identity.AuthConfig{
 		SigningKeyID:   "k1",
-		SigningSecret:  "test-signing-secret-0123456789abcdef0123456789",
-		TOTPIssuer:     "FastDashTest",
+		SigningSecret:  []byte("test-signing-secret-0123456789abcdef0123456789"),
+		TOTPIssuer:     "FastIAMTest",
 		LoginRateLimit: 100,
 	}
 }
@@ -184,8 +185,8 @@ func TestBootstrapIdempotencyCrossRealm401CookiesAndKeyRotation(t *testing.T) {
 	// TokenRing key rotation k1 -> k2 (accepts k1 while in PreviousSigningKeys, rejects once retired).
 	cfgRot := fastTestAuthConfig(func() time.Time { return f.now })
 	prevSecret := cfgRot.SigningSecret
-	cfgRot.SigningKeyID, cfgRot.SigningSecret = "k2", "rotated-signing-secret-fedcba9876543210fedcba9876"
-	cfgRot.PreviousSigningKeys = map[string]string{"k1": prevSecret}
+	cfgRot.SigningKeyID, cfgRot.SigningSecret = "k2", []byte("rotated-signing-secret-fedcba9876543210fedcba9876")
+	cfgRot.PreviousSigningKeys = map[string][]byte{"k1": prevSecret}
 	svcRot, err := identity.NewAuthService(f.st, nil, cfgRot)
 	if err != nil {
 		t.Fatal(err)
@@ -276,12 +277,12 @@ func TestEncryptedTOTPTwoStepSetupReplayAndDisable(t *testing.T) {
 
 	var actions []string
 	f.svc.Audit().AddSink(invitationAuditSink(func(ctx context.Context, ev domainaudit.Event) {
-		if ev.Action != "auth.totp.enable" && ev.Action != "auth.totp.disable" { return }
+		if ev.Action != domainaudit.ActionTOTPEnable && ev.Action != domainaudit.ActionTOTPDisable { return }
 		active, err := f.svc.HasActiveTOTP(ctx, ev.RealmID, ev.ActorID)
-		if err != nil || ev.ActorID != owner.ID || ev.RealmID != domainid.SystemRealmID || ev.ScopeID == "" || active != (ev.Action == "auth.totp.enable") {
+		if err != nil || ev.ActorID != owner.ID || ev.RealmID != domainid.SystemRealmID || ev.ScopeID == "" || active != (ev.Action == domainaudit.ActionTOTPEnable) {
 			t.Errorf("MFA observer must see a committed change: %s active=%v err=%v", ev.Action, active, err)
 		}
-		actions = append(actions,ev.Action)
+		actions = append(actions, ev.Action)
 	}))
 	setup, err := f.svc.SetupTOTP(ctx, domainid.SystemRealmID, owner.ID)
 	if err != nil || setup.Secret == "" || !strings.HasPrefix(setup.OTPAuthURI, "otpauth://totp/") ||
@@ -400,7 +401,7 @@ func TestEncryptedTOTPTwoStepSetupReplayAndDisable(t *testing.T) {
 	if rem, _ := f.svc.CountActiveRecoveryCodes(ctx, domainid.SystemRealmID, owner.ID); rem != 0 {
 		t.Fatalf("remaining recovery codes after disable: %d", rem)
 	}
-	if strings.Join(actions,",") != "auth.totp.enable,auth.totp.disable" {
+	if strings.Join(actions, ",") != domainaudit.ActionTOTPEnable+","+domainaudit.ActionTOTPDisable {
 		t.Fatalf("MFA success exactly once and failures never: %v", actions)
 	}
 }
@@ -460,7 +461,7 @@ func TestRecoveryCodeConcurrencyAdminResetMFAAndUsernameOnly(t *testing.T) {
 	if _, err := f.svc.Login(ctx, domainid.LoginInput{RealmID: domainid.SystemRealmID, Identifier: owner.Email, Password: "AdminPass-2026!", IP: "198.51.100.31"}); err != nil {
 		t.Fatalf("login after AdminResetAccountMFA: %v", err)
 	}
-	if audPage, err := f.st.PageAudits(ctx, domainaudit.Filter{RealmID: domainid.SystemRealmID, Action: "auth.totp.admin_reset"}); err != nil || audPage.Total != 1 {
+	if audPage, err := f.st.PageAudits(ctx, storage.AuditEventFilter{RealmID: domainid.SystemRealmID, Action: domainaudit.ActionTOTPAdminReset}); err != nil || audPage.Total != 1 {
 		t.Fatalf("admin_reset audit: total=%d err=%v", audPage.Total, err)
 	}
 
@@ -503,7 +504,7 @@ func TestSelfRegisterAtomicityPasswordResetAndChangePassword(t *testing.T) {
 	f.ensureSystemRealm()
 	f.createRealm("app", "scope_app", []string{"app:data.read"}, true, "role_member")
 	if err := f.st.UpsertRole(ctx, authz.PolicyRole{
-		ID: "role_member", RealmID: "app", ScopeID: "scope_app", Name: "Member", Rules: map[string]string{"app:data.read": authz.EffectAllow},
+		ID: "role_member", RealmID: "app", ScopeID: "scope_app", Name: "Member", Rules: map[string]authz.Effect{"app:data.read": authz.EffectAllow},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -576,8 +577,8 @@ func TestRateLimitIdleTimeoutLogoutServiceKeyAndSessionLifecycle(t *testing.T) {
 		cfg.LoginRateLimit = 2
 		cfg.LoginRateWindow = time.Minute
 		cfg.EncryptionKeyID = "ek1"
-		cfg.EncryptionKey = strings.Repeat("a1", 32)
-		cfg.PreviousEncryptionKeys = map[string]string{"ek0": strings.Repeat("b2", 32)}
+		cfg.EncryptionKey = bytes.Repeat([]byte{0xa1}, 32)
+		cfg.PreviousEncryptionKeys = map[string][]byte{"ek0": bytes.Repeat([]byte{0xb2}, 32)}
 	})
 	ctx := f.ctx
 	f.svc.SetOAuthClient(oauth2.NewClient())
@@ -719,7 +720,7 @@ func TestConfigValidationDisabledRealmAndTokenErrorGuards(t *testing.T) {
 		t.Fatal("expected nil store error")
 	}
 	badShort := testAuthConfig()
-	badShort.SigningSecret = "short"
+	badShort.SigningSecret = []byte("short")
 	if _, err := identity.NewTokenRing(badShort); err == nil {
 		t.Fatal("expected short signing secret error")
 	}
@@ -727,14 +728,14 @@ func TestConfigValidationDisabledRealmAndTokenErrorGuards(t *testing.T) {
 		t.Fatal("expected short secretbox derivation error")
 	}
 	for _, mutate := range []func(*identity.AuthConfig){
-		func(c *identity.AuthConfig) { c.EncryptionKey = "not-hex" },
+		func(c *identity.AuthConfig) { c.EncryptionKey = []byte("too-short") },
 		func(c *identity.AuthConfig) {
-			c.PreviousEncryptionKeys = map[string]string{"ek1": strings.Repeat("bb", 32)}
+			c.PreviousEncryptionKeys = map[string][]byte{"ek1": bytes.Repeat([]byte{0xbb}, 32)}
 		},
-		func(c *identity.AuthConfig) { c.PreviousEncryptionKeys = map[string]string{"ek0": "short"} },
+		func(c *identity.AuthConfig) { c.PreviousEncryptionKeys = map[string][]byte{"ek0": []byte("short")} },
 	} {
 		c := testAuthConfig()
-		c.RequireEncryptionKey, c.EncryptionKeyID, c.EncryptionKey = true, "ek1", strings.Repeat("aa", 32)
+		c.RequireEncryptionKey, c.EncryptionKeyID, c.EncryptionKey = true, "ek1", bytes.Repeat([]byte{0xaa}, 32)
 		mutate(&c)
 		if _, err := identity.NewSecretBox(c); err == nil {
 			t.Fatalf("expected NewSecretBox error for config %+v", c)
@@ -745,6 +746,9 @@ func TestConfigValidationDisabledRealmAndTokenErrorGuards(t *testing.T) {
 	ctx := f.ctx
 	f.bootstrapOwner("admin@fastdash.local", "AdminPass-2026!", "Admin")
 
+	_ = f.st.CreateScopeNode(ctx, authz.ScopeNode{
+		ID: "scope_dis", ParentID: authz.RootScopeID, Path: "/root/scope_dis", Depth: 1, Kind: "org", Slug: "dis", Name: "Disabled",
+	})
 	disabled := false
 	rmDis, err := f.svc.Realms().CreateRealm(ctx, domainid.RealmSpec{
 		ID: "disabled_rm", Name: "Disabled", Enabled: &disabled, RootScopeID: "scope_dis", Boundary: []string{"dis:items.read"},
@@ -796,7 +800,7 @@ func TestConfigValidationDisabledRealmAndTokenErrorGuards(t *testing.T) {
 			t.Errorf("%s: got %v, want ErrRealmDisabled", tc.name, tc.err)
 		}
 	}
-	for _, bad := range []string{"", "unknown_prefix.k1.abc", "fd_sess_bad!realm.k1.abc", "fd_pat_bad!realm.k1.abc", "fd_svc_bad!realm.k1.abc"} {
+	for _, bad := range []string{"", "unknown_prefix.k1.abc", "iam_sess_bad!realm.k1.abc", "iam_pat_bad!realm.k1.abc", "iam_svc_bad!realm.k1.abc"} {
 		if _, err := f.svc.AuthenticateAnyToken(ctx, bad); !errors.Is(err, identity.ErrUnauthorized) {
 			t.Errorf("AuthenticateAnyToken(%q) = %v", bad, err)
 		}

@@ -45,7 +45,7 @@ func BenchmarkPolicyEngine_CompileSnapshot10K(b *testing.B) {
 	st := &snapshotBenchData{
 		realms: []domainid.Realm{{ID: realm, RootScopeID: root, Enabled: true, Boundary: []string{permission}}},
 		scopes: []authz.ScopeNode{{ID: root}},
-		roles:  []authz.PolicyRole{{ID: "reader", RealmID: realm, ScopeID: root, Rules: map[string]string{permission: authz.EffectAllow}}},
+		roles:  []authz.PolicyRole{{ID: "reader", RealmID: realm, ScopeID: root, Rules: map[string]authz.Effect{permission: authz.EffectAllow}}},
 		groups: []domainid.Group{{ID: "all", RealmID: realm, ScopeID: root}},
 	}
 	for i := range 100 {

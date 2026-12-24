@@ -14,16 +14,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
-	pb "github.com/fastabc/fastiam/sdk/pdpclient/authzv1"
+	pb "github.com/fastabc/fastiam/api/gen/authzv1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -31,6 +31,7 @@ const (
 	TransportHTTP         = "http"
 	TransportGRPC         = "grpc"
 	DefaultDecisionHeader = "X-FastIAM-Decision-ID"
+	MaxTokenBytes         = 8192
 	maxBytes              = 256 << 10
 	MaxBatchItems         = 200
 	MaxResourceAttributes = 32
@@ -69,12 +70,22 @@ func New(opts Options) (*Client, error) {
 	}
 	switch opts.Transport {
 	case TransportGRPC:
-		host, port, err := net.SplitHostPort(opts.Endpoint)
-		if err != nil || host == "" || port == "" || strings.ContainsAny(opts.Endpoint, "/?#@") {
+		rawEndpoint := opts.Endpoint
+		targetPrefix := "passthrough:///"
+		if strings.HasPrefix(rawEndpoint, "dns:///") {
+			targetPrefix = "dns:///"
+			rawEndpoint = strings.TrimPrefix(rawEndpoint, "dns:///")
+		}
+		host, portStr, err := net.SplitHostPort(rawEndpoint)
+		if err != nil || host == "" || portStr == "" || strings.ContainsAny(rawEndpoint, "/?#@") {
+			return nil, ErrInvalid
+		}
+		portNum, err := strconv.Atoi(portStr)
+		if err != nil || portNum < 1 || portNum > 65535 || strconv.Itoa(portNum) != portStr {
 			return nil, ErrInvalid
 		}
 		cfg.ServerName = host
-		c.conn, err = grpc.NewClient("passthrough:///"+opts.Endpoint,
+		c.conn, err = grpc.NewClient(targetPrefix+rawEndpoint,
 			grpc.WithTransportCredentials(credentials.NewTLS(cfg)),
 			grpc.WithDisableRetry(),
 			grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxBytes), grpc.MaxCallRecvMsgSize(maxBytes)),
@@ -89,7 +100,16 @@ func New(opts Options) (*Client, error) {
 			return nil, ErrInvalid
 		}
 		c.base = strings.TrimRight(opts.Endpoint, "/") + "/api/v1/pdp/"
-		tr := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, MaxResponseHeaderBytes: 16 << 10}
+		dialer := &net.Dialer{Timeout: min(c.timeout, 5*time.Second), KeepAlive: 30 * time.Second}
+		tr := &http.Transport{
+			DialContext:            dialer.DialContext,
+			TLSClientConfig:        cfg,
+			TLSHandshakeTimeout:    min(c.timeout, 5*time.Second),
+			ResponseHeaderTimeout:  c.timeout,
+			ForceAttemptHTTP2:      true,
+			IdleConnTimeout:        90 * time.Second,
+			MaxResponseHeaderBytes: 16 << 10,
+		}
 		c.http = &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	default:
 		return nil, ErrInvalid
@@ -98,6 +118,9 @@ func New(opts Options) (*Client, error) {
 }
 
 func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
 	if c.conn != nil {
 		return c.conn.Close()
 	}
@@ -107,7 +130,58 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) post(ctx context.Context, route, token string, input, output proto.Message) error {
+type httpCheckRequest struct {
+	ScopeID            string            `json:"scope_id"`
+	Permission         string            `json:"permission"`
+	ResourceType       string            `json:"resource_type,omitempty"`
+	ResourceID         string            `json:"resource_id,omitempty"`
+	ResourceAttributes map[string]string `json:"resource_attributes,omitempty"`
+	AtLeastRevision    int64             `json:"at_least_revision,omitempty"`
+}
+
+type httpBatchCheckRequest struct {
+	Checks []httpCheckRequest `json:"checks"`
+}
+
+type httpCheckResponse struct {
+	Decision          string `json:"decision"`
+	DecisionID        string `json:"decision_id"`
+	EvaluatedRevision int64  `json:"evaluated_revision"`
+}
+
+type httpBatchCheckResponse struct {
+	Results []httpCheckResponse `json:"results"`
+}
+
+func toHTTPCheckRequest(q *pb.CheckRequest) httpCheckRequest {
+	return httpCheckRequest{
+		ScopeID:            q.ScopeId,
+		Permission:         q.Permission,
+		ResourceType:       q.ResourceType,
+		ResourceID:         q.ResourceId,
+		ResourceAttributes: q.ResourceAttributes,
+		AtLeastRevision:    q.AtLeastRevision,
+	}
+}
+
+func fromHTTPCheckResponse(r httpCheckResponse) *pb.CheckResponse {
+	var dec pb.Decision
+	switch r.Decision {
+	case "DECISION_ALLOW":
+		dec = pb.Decision_DECISION_ALLOW
+	case "DECISION_DENY":
+		dec = pb.Decision_DECISION_DENY
+	default:
+		dec = pb.Decision_DECISION_UNSPECIFIED
+	}
+	return &pb.CheckResponse{
+		Decision:          dec,
+		DecisionId:        r.DecisionID,
+		EvaluatedRevision: r.EvaluatedRevision,
+	}
+}
+
+func (c *Client) postJSON(ctx context.Context, route, token string, input, output any) error {
 	data, err := json.Marshal(input)
 	if err != nil || len(data) > maxBytes {
 		return ErrInvalid
@@ -137,24 +211,31 @@ func (c *Client) post(ctx context.Context, route, token string, input, output pr
 		return ErrUnavailable
 	}
 	data, err = io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil || len(data) > maxBytes || protojson.Unmarshal(data, output) != nil {
+	if err != nil || len(data) > maxBytes || json.Unmarshal(data, output) != nil {
 		return ErrUnavailable
 	}
 	return nil
 }
 
-func valid(token string, q *pb.CheckRequest) bool {
-	if len(token) == 0 || len(token) > 8192 || q == nil || q.ScopeId == "" || q.Permission == "" ||
-		q.AtLeastRevision < 0 || len(q.ResourceAttributes) > MaxResourceAttributes || proto.Size(q) > maxBytes {
-		return false
-	}
-	if (q.ResourceType == "") != (q.ResourceId == "") {
+func validToken(token string) bool {
+	if len(token) == 0 || len(token) > MaxTokenBytes {
 		return false
 	}
 	for _, ch := range token {
 		if ch <= 32 || ch > 126 || ch == ',' {
 			return false
 		}
+	}
+	return true
+}
+
+func valid(token string, q *pb.CheckRequest) bool {
+	if !validToken(token) || q == nil || q.ScopeId == "" || q.Permission == "" ||
+		q.AtLeastRevision < 0 || len(q.ResourceAttributes) > MaxResourceAttributes || proto.Size(q) > maxBytes {
+		return false
+	}
+	if (q.ResourceType == "") != (q.ResourceId == "") {
+		return false
 	}
 	return true
 }
@@ -181,6 +262,9 @@ func normalize(err error) error {
 }
 
 func (c *Client) Check(ctx context.Context, token string, q *pb.CheckRequest) (*pb.CheckResponse, error) {
+	if c == nil {
+		return nil, ErrUnavailable
+	}
 	if !valid(token, q) {
 		return nil, ErrInvalid
 	}
@@ -192,8 +276,11 @@ func (c *Client) Check(ctx context.Context, token string, q *pb.CheckRequest) (*
 	case c.rpc != nil:
 		out, err = c.rpc.Check(metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+token)), q)
 	case c.http != nil:
-		out = new(pb.CheckResponse)
-		err = c.post(ctx, "check", token, q, out)
+		var raw httpCheckResponse
+		err = c.postJSON(ctx, "check", token, toHTTPCheckRequest(q), &raw)
+		if err == nil {
+			out = fromHTTPCheckResponse(raw)
+		}
 	default:
 		return nil, ErrUnavailable
 	}
@@ -207,6 +294,9 @@ func (c *Client) Check(ctx context.Context, token string, q *pb.CheckRequest) (*
 }
 
 func (c *Client) BatchCheck(ctx context.Context, token string, qs []*pb.CheckRequest) ([]*pb.CheckResponse, error) {
+	if c == nil {
+		return nil, ErrUnavailable
+	}
 	if len(qs) == 0 || len(qs) > MaxBatchItems {
 		return nil, ErrInvalid
 	}
@@ -227,8 +317,18 @@ func (c *Client) BatchCheck(ctx context.Context, token string, qs []*pb.CheckReq
 	case c.rpc != nil:
 		out, err = c.rpc.BatchCheck(metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+token)), in)
 	case c.http != nil:
-		out = new(pb.BatchCheckResponse)
-		err = c.post(ctx, "batch-check", token, in, out)
+		reqDTO := httpBatchCheckRequest{Checks: make([]httpCheckRequest, len(qs))}
+		for i, q := range qs {
+			reqDTO.Checks[i] = toHTTPCheckRequest(q)
+		}
+		var raw httpBatchCheckResponse
+		err = c.postJSON(ctx, "batch-check", token, reqDTO, &raw)
+		if err == nil {
+			out = &pb.BatchCheckResponse{Results: make([]*pb.CheckResponse, len(raw.Results))}
+			for i, item := range raw.Results {
+				out.Results[i] = fromHTTPCheckResponse(item)
+			}
+		}
 	default:
 		return nil, ErrUnavailable
 	}

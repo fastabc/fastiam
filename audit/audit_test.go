@@ -74,7 +74,7 @@ func TestAuditRecorder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	page, err := rec.Page(ctx, domainaudit.Filter{RealmID: domainid.SystemRealmID})
+	page, err := rec.Page(ctx, storage.AuditEventFilter{RealmID: domainid.SystemRealmID})
 	if err != nil || page.Total != 3 {
 		t.Fatalf("expected 3 audit events, got total=%d err=%v", page.Total, err)
 	}
@@ -87,11 +87,11 @@ func TestAuditRecorder(t *testing.T) {
 
 	// Login events via unified Recorder.
 	now = t0
-	if err := rec.AppendLoginEvent(metaCtx, domainaudit.LoginInput{
+	if err := rec.AppendLoginEvent(metaCtx, domainaudit.LoginEventInput{
 		RealmID:    domainid.SystemRealmID,
 		AccountID:  "acc_admin",
 		SessionID:  "sess_1",
-		Identifier: "admin@fastdash.local",
+		Identifier: "admin@example.test",
 		Method:     "password",
 		Result:     domainaudit.LoginOutcomeSuccess,
 	}); err != nil {
@@ -99,9 +99,9 @@ func TestAuditRecorder(t *testing.T) {
 	}
 
 	now = t0.Add(40 * 24 * time.Hour)
-	if err := rec.AppendLoginEvent(metaCtx, domainaudit.LoginInput{
+	if err := rec.AppendLoginEvent(metaCtx, domainaudit.LoginEventInput{
 		RealmID:       domainid.SystemRealmID,
-		Identifier:    "admin@fastdash.local",
+		Identifier:    "admin@example.test",
 		Method:        "password",
 		Result:        domainaudit.LoginOutcomeFailure,
 		FailureReason: "invalid_password",
@@ -148,10 +148,10 @@ func TestAuditRecorder(t *testing.T) {
 	if err := nilRec.Record(ctx, domainaudit.Input{}); err != nil {
 		t.Fatal(err)
 	}
-	if p, err := nilRec.Page(ctx, domainaudit.Filter{}); err != nil || p.Total != 0 {
+	if p, err := nilRec.Page(ctx, storage.AuditEventFilter{}); err != nil || p.Total != 0 {
 		t.Fatal(err)
 	}
-	if err := nilRec.AppendLoginEvent(ctx, domainaudit.LoginInput{}); err != nil {
+	if err := nilRec.AppendLoginEvent(ctx, domainaudit.LoginEventInput{}); err != nil {
 		t.Fatal(err)
 	}
 	if p, err := nilRec.PageLoginEvents(ctx, storage.LoginEventFilter{}); err != nil || p.Total != 0 {

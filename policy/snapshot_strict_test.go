@@ -37,7 +37,7 @@ func newFixedPolicyTx(ver int64, allows bool) *fixedPolicyTx {
 			realms: []domainid.Realm{{ID: realm, RootScopeID: root, Enabled: true, System: true, Boundary: []string{"*"}}},
 			scopes: []authz.ScopeNode{{ID: root, Path: "/" + root}},
 			roles: []authz.PolicyRole{
-				{ID: "reader", ScopeID: root, SystemRealmOnly: true, Rules: map[string]string{strictPermission: authz.EffectAllow}},
+				{ID: "reader", ScopeID: root, SystemRealmOnly: true, Rules: map[string]authz.Effect{strictPermission: authz.EffectAllow}},
 			},
 		},
 	}

@@ -23,7 +23,7 @@ const (
 
 // Group 1: Realms
 type realmModel struct {
-	ID                string `gorm:"primaryKey;size:128"`
+	ID                string `gorm:"primaryKey;size:64"`
 	Name              string `gorm:"size:255;not null"`
 	Description       string `gorm:"type:text;not null"`
 	System            bool   `gorm:"not null;default:false"`
@@ -41,8 +41,8 @@ type realmModel struct {
 // Group 2: Clients & Short-Lived Auth Tokens
 type clientModel struct {
 	ClientCredentialsJSON  *string   `gorm:"type:text"`
+	RealmID                string    `gorm:"primaryKey;size:64"`
 	ID                     string    `gorm:"primaryKey;size:128"`
-	RealmID                string    `gorm:"size:128;not null"`
 	Name                   string    `gorm:"size:255;not null"`
 	Description            string    `gorm:"type:text;not null"`
 	Kind                   string    `gorm:"size:32;not null"`
@@ -63,7 +63,7 @@ type clientModel struct {
 type authTokenModel struct {
 	TokenHash   string    `gorm:"primaryKey;size:128"`
 	Kind        string    `gorm:"primaryKey;size:32"`
-	RealmID     string    `gorm:"size:128;not null"`
+	RealmID     string    `gorm:"size:64;not null"`
 	AccountID   string    `gorm:"size:128;not null"`
 	ClientID    string    `gorm:"size:128;not null;default:''"`
 	PayloadJSON string    `gorm:"type:text;not null"`
@@ -89,7 +89,7 @@ type oauthAccessTokenPayload struct {
 
 // Group 3: Identity Providers
 type identityProviderModel struct {
-	RealmID            string    `gorm:"primaryKey;size:128"`
+	RealmID            string    `gorm:"primaryKey;size:64"`
 	ID                 string    `gorm:"primaryKey;size:128"`
 	Name               string    `gorm:"size:255;not null"`
 	Kind               string    `gorm:"size:32;not null"`
@@ -105,7 +105,7 @@ type identityProviderModel struct {
 // Group 4: Accounts
 type accountModel struct {
 	ID                  string  `gorm:"primaryKey;size:128"`
-	RealmID             string  `gorm:"size:128;not null"`
+	RealmID             string  `gorm:"size:64;not null"`
 	Kind                string  `gorm:"size:32;not null"`
 	Username            *string `gorm:"size:128"`
 	Email               string  `gorm:"size:255;not null"`
@@ -127,7 +127,7 @@ type accountModel struct {
 // Group 5: Polymorphic Credentials
 type credentialModel struct {
 	ID              string  `gorm:"primaryKey;size:128"`
-	RealmID         string  `gorm:"size:128;not null"`
+	RealmID         string  `gorm:"size:64;not null"`
 	AccountID       string  `gorm:"size:128;not null"`
 	Type            string  `gorm:"size:32;not null"`
 	Name            string  `gorm:"size:255;not null;default:''"`
@@ -145,7 +145,7 @@ type credentialModel struct {
 // Group 6: External Identities (SHA-256 PK enforces case-sensitive uniqueness on all collations)
 type externalIdentityModel struct {
 	ID            string    `gorm:"primaryKey;size:64"`
-	RealmID       string    `gorm:"size:128;not null"`
+	RealmID       string    `gorm:"size:64;not null"`
 	ProviderID    string    `gorm:"size:128;not null"`
 	Issuer        string    `gorm:"size:255;not null"`
 	Subject       string    `gorm:"size:255;not null"`
@@ -158,11 +158,11 @@ type externalIdentityModel struct {
 // Group 7: Sessions
 type sessionModel struct {
 	ID         string `gorm:"primaryKey;size:128"`
-	RealmID    string `gorm:"size:128;not null"`
+	RealmID    string `gorm:"size:64;not null"`
 	AccountID  string `gorm:"size:128;not null"`
 	ClientID   string `gorm:"size:128;not null;default:''"`
-	BindingKey string `gorm:"size:160;not null;default:'platform'"`
-	TokenHash  string `gorm:"size:255;not null"`
+	BindingKey string `gorm:"size:160;not null;default:''"`
+	TokenHash  string `gorm:"size:128;not null"`
 	IP         string `gorm:"size:128;not null;default:''"`
 	UserAgent  string `gorm:"size:512;not null;default:''"`
 	LastSeenAt *time.Time
@@ -174,7 +174,7 @@ type sessionModel struct {
 // Group 8: Invitations
 type invitationModel struct {
 	ID         string                    `gorm:"primaryKey;size:128"`
-	RealmID    string                    `gorm:"size:128;not null"`
+	RealmID    string                    `gorm:"size:64;not null"`
 	ScopeID    string                    `gorm:"size:128;not null"`
 	Email      string                    `gorm:"size:255;not null;default:''"`
 	AccountID  string                    `gorm:"size:128;not null;default:''"`
@@ -211,7 +211,7 @@ type scopeNodeModel struct {
 // Group 10: Groups & Memberships
 type groupModel struct {
 	ID          string    `gorm:"primaryKey;size:128"`
-	RealmID     string    `gorm:"size:128;not null"`
+	RealmID     string    `gorm:"size:64;not null"`
 	ScopeID     string    `gorm:"size:128;not null"`
 	ParentID    string    `gorm:"size:128;not null;default:''"`
 	Name        string    `gorm:"size:255;not null"`
@@ -229,7 +229,7 @@ type groupMemberModel struct {
 // Group 11: Policy Roles, Bindings, and Resource Grants
 type policyRoleModel struct {
 	ID                    string    `gorm:"primaryKey;size:128"`
-	RealmID               string    `gorm:"size:128;not null;default:''"`
+	RealmID               string    `gorm:"size:64;not null;default:''"`
 	ScopeID               string    `gorm:"size:128;not null"`
 	SystemRealmOnly       bool      `gorm:"not null;default:false"`
 	AllowedScopeKindsJSON string    `gorm:"type:text;not null"`
@@ -246,7 +246,7 @@ type policyRoleModel struct {
 type policyBindingModel struct {
 	ID          string `gorm:"primaryKey;size:128"`
 	ScopeID     string `gorm:"size:128;not null"`
-	RealmID     string `gorm:"size:128;not null"`
+	RealmID     string `gorm:"size:64;not null"`
 	SubjectType string `gorm:"size:32;not null"`
 	SubjectID   string `gorm:"size:128;not null"`
 	RoleID      string `gorm:"size:128;not null"`
@@ -260,12 +260,12 @@ type policyBindingModel struct {
 type resourceGrantModel struct {
 	ID             string  `gorm:"primaryKey;size:128"`
 	ScopeID        string  `gorm:"size:128;not null"`
-	RealmID        string  `gorm:"size:128;not null"`
-	ResourceType   string  `gorm:"size:128;not null"`
-	ResourceID     string  `gorm:"size:255;not null"`
+	RealmID        string  `gorm:"size:64;not null"`
+	ResourceType   string  `gorm:"size:64;not null"`
+	ResourceID     string  `gorm:"size:191;not null"`
 	SubjectType    string  `gorm:"size:32;not null"`
 	SubjectID      string  `gorm:"size:128;not null"`
-	Action         string  `gorm:"size:255;not null"`
+	Action         string  `gorm:"size:128;not null"`
 	Effect         string  `gorm:"size:16;not null"`
 	ConstraintJSON *string `gorm:"type:text"`
 	StartsAt       *time.Time
@@ -278,7 +278,7 @@ type resourceGrantModel struct {
 type auditEventModel struct {
 	ID           string              `gorm:"primaryKey;size:128"`
 	OccurredAt   time.Time           `gorm:"not null"`
-	RealmID      string              `gorm:"size:128;not null"`
+	RealmID      string              `gorm:"size:64;not null"`
 	ActorID      string              `gorm:"size:128;not null"`
 	ActorName    string              `gorm:"size:255;not null"`
 	IP           string              `gorm:"size:128;not null;default:''"`
@@ -295,7 +295,7 @@ type auditEventModel struct {
 
 type loginEventModel struct {
 	ID            string                   `gorm:"primaryKey;size:128"`
-	RealmID       string                   `gorm:"size:128;not null"`
+	RealmID       string                   `gorm:"size:64;not null"`
 	AccountID     string                   `gorm:"size:128;not null;default:''"`
 	SessionID     string                   `gorm:"size:128;not null;default:''"`
 	Identifier    string                   `gorm:"size:255;not null;default:''"`
@@ -304,7 +304,7 @@ type loginEventModel struct {
 	Method        string                   `gorm:"size:32;not null"`
 	Result        domainaudit.LoginOutcome `gorm:"size:32;not null"`
 	FailureReason string                   `gorm:"size:128;not null;default:''"`
-	UserAgent     string                   `gorm:"type:text;not null"`
+	UserAgent     string                   `gorm:"size:512;not null;default:''"`
 }
 
 type sysKVModel struct {
@@ -430,7 +430,7 @@ func toCredential(m credentialModel) (domainid.Credential, error) {
 		ID:         m.ID,
 		RealmID:    m.RealmID,
 		AccountID:  m.AccountID,
-		Type:       m.Type,
+		Type:       domainid.CredentialType(m.Type),
 		Name:       m.Name,
 		Prefix:     m.Prefix,
 		SecretHash: m.SecretHash,
@@ -447,16 +447,12 @@ func toCredential(m credentialModel) (domainid.Credential, error) {
 }
 
 func toSession(m sessionModel) domainid.Session {
-	bk := m.BindingKey
-	if bk == "" {
-		bk = "platform"
-	}
 	return domainid.Session{
 		ID:         m.ID,
 		RealmID:    m.RealmID,
 		AccountID:  m.AccountID,
 		ClientID:   m.ClientID,
-		BindingKey: bk,
+		BindingKey: m.BindingKey,
 		TokenHash:  m.TokenHash,
 		IP:         m.IP,
 		UserAgent:  m.UserAgent,
@@ -500,7 +496,7 @@ func toPolicyRole(m policyRoleModel) (authz.PolicyRole, error) {
 		Description:     m.Description,
 		BuiltIn:         m.BuiltIn,
 		InheritsFrom:    m.InheritsFrom,
-		Rules:           map[string]string{},
+		Rules:           map[string]authz.Effect{},
 		ConditionJSON:   m.ConditionJSON,
 		CreatedAt:       m.CreatedAt,
 		UpdatedAt:       m.UpdatedAt,
@@ -519,7 +515,7 @@ func toPolicyBinding(m policyBindingModel) authz.PolicyBinding {
 		ID:          m.ID,
 		ScopeID:     m.ScopeID,
 		RealmID:     m.RealmID,
-		SubjectType: m.SubjectType,
+		SubjectType: authz.SubjectType(m.SubjectType),
 		SubjectID:   m.SubjectID,
 		RoleID:      m.RoleID,
 		Inheritable: m.Inheritable,
@@ -537,10 +533,10 @@ func toResourceGrant(m resourceGrantModel) (authz.ResourceGrant, error) {
 		RealmID:      m.RealmID,
 		ResourceType: m.ResourceType,
 		ResourceID:   m.ResourceID,
-		SubjectType:  m.SubjectType,
+		SubjectType:  authz.SubjectType(m.SubjectType),
 		SubjectID:    m.SubjectID,
 		Action:       m.Action,
-		Effect:       m.Effect,
+		Effect:       authz.Effect(m.Effect),
 		StartsAt:     m.StartsAt,
 		ExpiresAt:    m.ExpiresAt,
 		Reason:       m.Reason,

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -30,25 +31,28 @@ type Config struct {
 	ScopeFromContext func(context.Context) string
 }
 
+type sinkHub struct {
+	mu    sync.RWMutex
+	sinks []domainaudit.Sink
+}
+
 // Recorder persists operational audit events and login events,
 // directly implementing domain/audit.Writer.
 type Recorder struct {
 	store            storage.AuditStore
-	loginStore       storage.AuditStore
 	dirStore         storage.DirectoryStore
 	scopeFromContext func(context.Context) string
 	now              func() time.Time
-	sinkMu           sync.RWMutex
-	sinks            []domainaudit.Sink
+	hub              *sinkHub
 }
 
 // NewRecorder creates a Recorder backed by st. If st also implements storage.DirectoryStore,
 // actor display-name resolution is automatically enabled.
 func NewRecorder(st storage.AuditStore, cfgs ...Config) *Recorder {
 	r := &Recorder{
-		store:      st,
-		loginStore: st,
-		now:        time.Now,
+		store: st,
+		now:   time.Now,
+		hub:   &sinkHub{},
 	}
 	if len(cfgs) > 0 && cfgs[0].ScopeFromContext != nil {
 		r.scopeFromContext = cfgs[0].ScopeFromContext
@@ -60,20 +64,22 @@ func NewRecorder(st storage.AuditStore, cfgs ...Config) *Recorder {
 }
 
 // WithNow overrides the clock used for event timestamps (primarily for testing).
+// The returned Recorder shares the same sink hub so sinks registered before or
+// after WithNow are delivered consistently.
 func (r *Recorder) WithNow(fn func() time.Time) *Recorder {
 	if r == nil || fn == nil {
 		return r
 	}
-	r.sinkMu.RLock()
-	sinks := slices.Clone(r.sinks)
-	r.sinkMu.RUnlock()
+	hub := r.hub
+	if hub == nil {
+		hub = &sinkHub{}
+	}
 	return &Recorder{
 		store:            r.store,
-		loginStore:       r.loginStore,
 		dirStore:         r.dirStore,
 		scopeFromContext: r.scopeFromContext,
 		now:              fn,
-		sinks:            sinks,
+		hub:              hub,
 	}
 }
 
@@ -82,21 +88,24 @@ func (r *Recorder) AddSink(sink domainaudit.Sink) {
 	if r == nil || sink == nil {
 		return
 	}
-	r.sinkMu.Lock()
-	r.sinks = append(r.sinks, sink)
-	r.sinkMu.Unlock()
+	if r.hub == nil {
+		r.hub = &sinkHub{}
+	}
+	r.hub.mu.Lock()
+	r.hub.sinks = append(r.hub.sinks, sink)
+	r.hub.mu.Unlock()
 }
 
 // NotifySinks delivers a committed AuditEvent to all registered AuditSinks.
 // Each sink runs inside a panic-isolated wrapper so a misbehaving sink never crashes
 // the caller or prevents subsequent sinks from receiving the event.
 func (r *Recorder) NotifySinks(ctx context.Context, ev domainaudit.Event) {
-	if r == nil {
+	if r == nil || r.hub == nil {
 		return
 	}
-	r.sinkMu.RLock()
-	sinks := slices.Clone(r.sinks)
-	r.sinkMu.RUnlock()
+	r.hub.mu.RLock()
+	sinks := slices.Clone(r.hub.sinks)
+	r.hub.mu.RUnlock()
 	for i, sink := range sinks {
 		if sink == nil {
 			continue
@@ -173,7 +182,7 @@ func (r *Recorder) RecordFromContext(ctx context.Context, in domainaudit.Input) 
 	if target == "" {
 		target = strings.TrimSpace(in.ResourceID)
 	}
-	meta := reqmetaFrom(ctx)
+	meta := domain.RequestMetaFrom(ctx)
 	ip := in.IP
 	if strings.TrimSpace(ip) == "" {
 		ip = meta.IP
@@ -188,6 +197,7 @@ func (r *Recorder) RecordFromContext(ctx context.Context, in domainaudit.Input) 
 		ActorName:    actorName,
 		IP:           ip,
 		RequestID:    reqID,
+		Source:       in.Source,
 		ScopeID:      scopeID,
 		ResourceType: in.ResourceType,
 		ResourceID:   in.ResourceID,
@@ -196,8 +206,9 @@ func (r *Recorder) RecordFromContext(ctx context.Context, in domainaudit.Input) 
 		Result:       in.Result,
 		Before:       in.Before,
 		BeforeJSON:   in.BeforeJSON,
-		After:        mergeAuditAfter(in.After, in.Detail, in.Source),
+		After:        in.After,
 		AfterJSON:    in.AfterJSON,
+		Detail:       in.Detail,
 		OccurredAt:   in.OccurredAt,
 	})
 }
@@ -273,7 +284,7 @@ func (r *Recorder) RecordOnTxEvent(ctx context.Context, tx storage.AuditStore, i
 	if tx == nil {
 		return domainaudit.Event{}, nil
 	}
-	ev, err := buildAuditEvent(ctx, r.clock(), in)
+	ev, err := r.buildAuditEvent(ctx, r.clock(), in)
 	if err != nil {
 		return domainaudit.Event{}, err
 	}
@@ -284,7 +295,7 @@ func (r *Recorder) RecordOnTxEvent(ctx context.Context, tx storage.AuditStore, i
 }
 
 // Page returns paginated operational audit events matching filter.
-func (r *Recorder) Page(ctx context.Context, filter domainaudit.Filter) (domain.Page[domainaudit.Event], error) {
+func (r *Recorder) Page(ctx context.Context, filter storage.AuditEventFilter) (domain.Page[domainaudit.Event], error) {
 	if r == nil || r.store == nil {
 		p := domain.NewPage[domainaudit.Event](nil)
 		p.Limit, p.Offset = filter.Limit, filter.Offset
@@ -301,16 +312,16 @@ func (r *Recorder) Prune(ctx context.Context, before time.Time) (int64, error) {
 	return r.store.PruneAudits(ctx, before.UTC())
 }
 
-// AppendLoginEvent records a login event on the Recorder's configured login store.
-func (r *Recorder) AppendLoginEvent(ctx context.Context, in domainaudit.LoginInput) error {
-	if r == nil || r.loginStore == nil {
+// AppendLoginEvent records a login event on the Recorder's configured store.
+func (r *Recorder) AppendLoginEvent(ctx context.Context, in domainaudit.LoginEventInput) error {
+	if r == nil || r.store == nil {
 		return nil
 	}
-	return r.AppendLoginEventOnTx(ctx, r.loginStore, in)
+	return r.AppendLoginEventOnTx(ctx, r.store, in)
 }
 
 // AppendLoginEventOnTx records a login event inside the caller's transaction store.
-func (r *Recorder) AppendLoginEventOnTx(ctx context.Context, tx storage.AuditStore, in domainaudit.LoginInput) error {
+func (r *Recorder) AppendLoginEventOnTx(ctx context.Context, tx storage.AuditStore, in domainaudit.LoginEventInput) error {
 	if tx == nil {
 		return nil
 	}
@@ -323,36 +334,36 @@ func (r *Recorder) AppendLoginEventOnTx(ctx context.Context, tx storage.AuditSto
 
 // PageLoginEvents returns paginated login events matching filter.
 func (r *Recorder) PageLoginEvents(ctx context.Context, filter storage.LoginEventFilter) (domain.Page[domainaudit.LoginEvent], error) {
-	if r == nil || r.loginStore == nil {
+	if r == nil || r.store == nil {
 		p := domain.NewPage[domainaudit.LoginEvent](nil)
 		p.Limit, p.Offset = filter.Limit, filter.Offset
 		return p, nil
 	}
-	return r.loginStore.PageLoginEvents(ctx, filter)
+	return r.store.PageLoginEvents(ctx, filter)
 }
 
 // PruneLoginEvents deletes login events strictly older than before.
 func (r *Recorder) PruneLoginEvents(ctx context.Context, before time.Time) (int64, error) {
-	if r == nil || r.loginStore == nil {
+	if r == nil || r.store == nil {
 		return 0, nil
 	}
-	return r.loginStore.PruneLoginEvents(ctx, before.UTC())
+	return r.store.PruneLoginEvents(ctx, before.UTC())
 }
 
 // PruneRetention enforces both operational audit and login event retention durations.
 func (r *Recorder) PruneRetention(ctx context.Context, opRetention, loginRetention time.Duration) (auditsPruned, loginsPruned int64, err error) {
-	if r == nil {
+	if r == nil || r.store == nil {
 		return 0, 0, nil
 	}
 	now := r.clock().UTC()
-	if opRetention > 0 && r.store != nil {
+	if opRetention > 0 {
 		auditsPruned, err = r.store.PruneAudits(ctx, now.Add(-opRetention))
 		if err != nil {
 			return auditsPruned, 0, err
 		}
 	}
-	if loginRetention > 0 && r.loginStore != nil {
-		loginsPruned, err = r.loginStore.PruneLoginEvents(ctx, now.Add(-loginRetention))
+	if loginRetention > 0 {
+		loginsPruned, err = r.store.PruneLoginEvents(ctx, now.Add(-loginRetention))
 		if err != nil {
 			return auditsPruned, loginsPruned, err
 		}
@@ -367,9 +378,9 @@ func (r *Recorder) clock() time.Time {
 	return time.Now().UTC()
 }
 
-func buildAuditEvent(ctx context.Context, now time.Time, e domainaudit.Input) (domainaudit.Event, error) {
-	meta := reqmetaFrom(ctx)
-	ip := normalizeIP(e.IP)
+func (r *Recorder) buildAuditEvent(ctx context.Context, now time.Time, e domainaudit.Input) (domainaudit.Event, error) {
+	meta := domain.RequestMetaFrom(ctx)
+	ip := domain.NormalizeIP(e.IP)
 	if ip == "" {
 		ip = meta.IP
 	}
@@ -380,6 +391,8 @@ func buildAuditEvent(ctx context.Context, now time.Time, e domainaudit.Input) (d
 	result := domainaudit.Outcome(strings.TrimSpace(string(e.Result)))
 	if result == "" {
 		result = domainaudit.OutcomeSuccess
+	} else if !domainaudit.ValidOutcome(result) {
+		return domainaudit.Event{}, fmt.Errorf("%w: invalid audit outcome %q", domain.ErrInvalid, e.Result)
 	}
 	ts := e.OccurredAt.UTC()
 	if ts.IsZero() {
@@ -394,12 +407,19 @@ func buildAuditEvent(ctx context.Context, now time.Time, e domainaudit.Input) (d
 		beforeStr = string(b)
 	}
 	afterStr := e.AfterJSON
-	if afterStr == "" && e.After != nil {
-		b, err := json.Marshal(e.After)
-		if err != nil {
-			return domainaudit.Event{}, errors.New("audit: failed to marshal after payload")
+	if afterStr == "" {
+		afterPayload := mergeAuditAfter(e.After, e.Detail, e.Source)
+		if afterPayload != nil {
+			b, err := json.Marshal(afterPayload)
+			if err != nil {
+				return domainaudit.Event{}, errors.New("audit: failed to marshal after payload")
+			}
+			afterStr = string(b)
 		}
-		afterStr = string(b)
+	}
+	scopeID := strings.TrimSpace(e.ScopeID)
+	if scopeID == "" && r != nil && r.scopeFromContext != nil {
+		scopeID = strings.TrimSpace(r.scopeFromContext(ctx))
 	}
 	id, err := cryptox.RandomID("aud")
 	if err != nil {
@@ -413,7 +433,7 @@ func buildAuditEvent(ctx context.Context, now time.Time, e domainaudit.Input) (d
 		ActorName:    strings.TrimSpace(e.ActorName),
 		IP:           ip,
 		RequestID:    reqID,
-		ScopeID:      strings.TrimSpace(e.ScopeID),
+		ScopeID:      scopeID,
 		ResourceType: strings.TrimSpace(e.ResourceType),
 		ResourceID:   strings.TrimSpace(e.ResourceID),
 		Action:       strings.TrimSpace(e.Action),
@@ -424,9 +444,9 @@ func buildAuditEvent(ctx context.Context, now time.Time, e domainaudit.Input) (d
 	}, nil
 }
 
-func buildLoginEvent(ctx context.Context, now time.Time, e domainaudit.LoginInput) (domainaudit.LoginEvent, error) {
-	meta := reqmetaFrom(ctx)
-	ip := normalizeIP(e.IP)
+func buildLoginEvent(ctx context.Context, now time.Time, e domainaudit.LoginEventInput) (domainaudit.LoginEvent, error) {
+	meta := domain.RequestMetaFrom(ctx)
+	ip := domain.NormalizeIP(e.IP)
 	if ip == "" {
 		ip = meta.IP
 	}
@@ -437,6 +457,8 @@ func buildLoginEvent(ctx context.Context, now time.Time, e domainaudit.LoginInpu
 	result := domainaudit.LoginOutcome(strings.TrimSpace(string(e.Result)))
 	if result == "" {
 		result = domainaudit.LoginOutcomeSuccess
+	} else if !domainaudit.ValidLoginOutcome(result) {
+		return domainaudit.LoginEvent{}, fmt.Errorf("%w: invalid login outcome %q", domain.ErrInvalid, e.Result)
 	}
 	ts := e.OccurredAt.UTC()
 	if ts.IsZero() {
@@ -459,14 +481,6 @@ func buildLoginEvent(ctx context.Context, now time.Time, e domainaudit.LoginInpu
 		FailureReason: strings.TrimSpace(e.FailureReason),
 		UserAgent:     CleanUserAgent(ua),
 	}, nil
-}
-
-func reqmetaFrom(ctx context.Context) domain.RequestMeta {
-	return domain.RequestMetaFrom(ctx)
-}
-
-func normalizeIP(ip string) string {
-	return domain.NormalizeIP(ip)
 }
 
 func stripControlChars(raw string) string {

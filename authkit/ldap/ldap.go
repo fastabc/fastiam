@@ -17,6 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fastabc/fastkit/errx"
+	"github.com/fastabc/fastkit/iox"
+	"github.com/fastabc/fastkit/netx/ssrf"
 )
 
 const (
@@ -28,7 +32,9 @@ const (
 	maxFilterLength      = 4096
 	maxFilterDepth       = 32
 	maxGroupSearchResult = 256
-	maxBERPacketBytes    = 16 << 20
+	maxBERPacketBytes    = 1 << 20 // 1 MiB per packet
+	maxSearchPackets     = 1024
+	maxSearchTotalBytes  = 2 << 20 // 2 MiB cumulative search payload
 )
 
 var (
@@ -64,6 +70,7 @@ type Config struct {
 	GroupBaseDN        string      `json:"group_base_dn,omitempty"`
 	GroupFilter        string      `json:"group_filter,omitempty"`
 	TLSConfig          *tls.Config `json:"-"`
+	AllowLoopback      bool        `json:"-"` // test/local-only opt-in; never serialized from untrusted JSON
 }
 
 // DefaultConfig returns sensible baseline LDAPv3 / Active Directory settings.
@@ -388,16 +395,17 @@ func buildTLSConfig(cfg Config) *tls.Config {
 
 func dial(ctx context.Context, cfg Config) (*clientConn, error) {
 	addr := net.JoinHostPort(strings.TrimSpace(cfg.Host), strconv.Itoa(cfg.Port))
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
-	var raw net.Conn
-	var err error
-	if cfg.UseTLS {
-		raw, err = (&tls.Dialer{NetDialer: dialer, Config: buildTLSConfig(cfg)}).DialContext(ctx, "tcp", addr)
-	} else {
-		raw, err = dialer.DialContext(ctx, "tcp", addr)
-	}
+	safeDialer := ssrf.NewDialer(ssrf.Policy{
+		AllowPrivateIPs: true,
+		AllowLoopback:   cfg.AllowLoopback,
+		DialTimeout:     8 * time.Second,
+	})
+	raw, err := safeDialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("ldap: dial %s: %w", addr, err)
+		if errors.Is(err, ssrf.ErrBlockedDestination) {
+			return nil, errx.SafeError("ldap: destination blocked by SSRF policy", err)
+		}
+		return nil, errx.SafeError("ldap: failed to connect to directory server", err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
@@ -406,6 +414,14 @@ func dial(ctx context.Context, cfg Config) (*clientConn, error) {
 	if err := raw.SetDeadline(deadline); err != nil {
 		_ = raw.Close()
 		return nil, err
+	}
+	if cfg.UseTLS {
+		tlsConn := tls.Client(raw, buildTLSConfig(cfg))
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = raw.Close()
+			return nil, errx.SafeError("ldap: TLS handshake failed", err)
+		}
+		raw = tlsConn
 	}
 	c := &clientConn{raw: raw, r: bufio.NewReader(raw)}
 	if !cfg.UseTLS && cfg.StartTLS {
@@ -438,11 +454,14 @@ func (c *clientConn) startTLS(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("ldap: unexpected startTLS response tag 0x%x", opTag)
 	}
 	if code, msg := parseLDAPResult(body); code != 0 {
-		return fmt.Errorf("ldap: startTLS failed (%d): %s", code, msg)
+		return errx.SafeError("ldap: startTLS failed", fmt.Errorf("ldap: startTLS failed (%d): %s", code, msg))
+	}
+	if c.r.Buffered() != 0 {
+		return errors.New("ldap: unexpected plaintext bytes buffered before StartTLS upgrade")
 	}
 	tlsConn := tls.Client(c.raw, buildTLSConfig(cfg))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return fmt.Errorf("ldap: startTLS handshake: %w", err)
+		return errx.SafeError("ldap: startTLS handshake failed", err)
 	}
 	c.raw = tlsConn
 	c.r = bufio.NewReader(tlsConn)
@@ -532,10 +551,20 @@ func (c *clientConn) search(baseDN, filterStr string, attrs []string, maxEntries
 		return nil, err
 	}
 	var out []searchEntry
+	packets := 0
+	totalBytes := 0
 	for {
+		packets++
+		if packets > maxSearchPackets {
+			return nil, errors.New("ldap: search response exceeded packet limit")
+		}
 		opTag, body, err := c.readMessage()
 		if err != nil {
 			return nil, err
+		}
+		totalBytes += len(body)
+		if totalBytes > maxSearchTotalBytes {
+			return nil, errors.New("ldap: search response exceeded byte limit")
 		}
 		switch opTag {
 		case 0x64: // SearchResultEntry
@@ -861,9 +890,15 @@ func readBERPacket(r io.Reader) (byte, []byte, error) {
 	if length < 0 || length > maxBERPacketBytes {
 		return 0, nil, errors.New("ldap: packet too large")
 	}
-	payload := make([]byte, length)
-	if _, err := io.ReadFull(r, payload); err != nil {
+	if length == 0 {
+		return tag, []byte{}, nil
+	}
+	payload, err := iox.ReadAllMax(io.LimitReader(r, int64(length)), int64(length))
+	if err != nil {
 		return 0, nil, err
+	}
+	if len(payload) != length {
+		return 0, nil, io.ErrUnexpectedEOF
 	}
 	return tag, payload, nil
 }

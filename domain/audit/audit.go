@@ -45,8 +45,8 @@ type Input struct {
 	OccurredAt   time.Time      `json:"occurred_at,omitempty"`
 }
 
-// LoginInput describes an authentication event to persist (without any secret material).
-type LoginInput struct {
+// LoginEventInput describes an authentication event to persist (without any secret material).
+type LoginEventInput struct {
 	RealmID       string
 	AccountID     string
 	SessionID     string
@@ -112,21 +112,4 @@ type LoginEvent struct {
 	Result        LoginOutcome `json:"result"`
 	FailureReason string       `json:"failure_reason,omitempty"`
 	UserAgent     string       `json:"user_agent,omitempty"`
-}
-
-// Filter narrows paginated audit trail queries.
-type Filter struct {
-	RealmID      string
-	ScopeID      string
-	ScopeIDs     []string
-	ResourceType string
-	ResourceID   string
-	ActorID      string
-	Action       string
-	Result       Outcome
-	Search       string
-	Since        *time.Time
-	Until        *time.Time
-	Limit        int
-	Offset       int
 }

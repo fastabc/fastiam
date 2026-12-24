@@ -39,6 +39,7 @@ func (s *Store) cloneTx(db *gorm.DB, writeTx bool, fence *policyFence) *Store {
 		db:          db,
 		dialect:     s.dialect,
 		adapter:     s.adapter,
+		schema:      s.schema,
 		prefix:      s.prefix,
 		transaction: true,
 		writeTx:     writeTx,
@@ -46,7 +47,84 @@ func (s *Store) cloneTx(db *gorm.DB, writeTx bool, fence *policyFence) *Store {
 	}
 }
 
+// sqliteImmediateTx wraps a pinned *sql.Conn running BEGIN IMMEDIATE so multi-connection
+// SQLite WAL pools wait cleanly on busy_timeout instead of failing with SQLITE_BUSY_SNAPSHOT.
+// Holding conn as a named field (not embedded) hides (*sql.Conn).BeginTx from GORM while
+// exposing gorm.ConnPool + gorm.TxCommitter so GORM treats it as an active transaction.
+type sqliteImmediateTx struct {
+	conn *sql.Conn
+	ctx  context.Context
+}
+
+func (t *sqliteImmediateTx) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	return t.conn.PrepareContext(ctx, query)
+}
+
+func (t *sqliteImmediateTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.conn.ExecContext(ctx, query, args...)
+}
+
+func (t *sqliteImmediateTx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return t.conn.QueryContext(ctx, query, args...)
+}
+
+func (t *sqliteImmediateTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.conn.QueryRowContext(ctx, query, args...)
+}
+
+func (t *sqliteImmediateTx) Commit() error {
+	_, err := t.conn.ExecContext(t.ctx, "COMMIT")
+	return err
+}
+
+func (t *sqliteImmediateTx) Rollback() error {
+	_, err := t.conn.ExecContext(context.WithoutCancel(t.ctx), "ROLLBACK")
+	return err
+}
+
+func (s *Store) withSQLiteImmediateTx(ctx context.Context, fn func(store.Store) error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		return err
+	}
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return s.mapErr(err)
+	}
+	txPool := &sqliteImmediateTx{conn: conn, ctx: ctx}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = txPool.Rollback()
+		}
+	}()
+	txDB := s.db.Session(&gorm.Session{NewDB: true, Initialized: true, Context: ctx})
+	txDB.ConnPool = txPool
+	txDB.Statement.ConnPool = txPool
+	if err := fn(s.cloneTx(txDB, true, s.fence)); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := txPool.Commit(); err != nil {
+		return s.mapErr(err)
+	}
+	committed = true
+	return nil
+}
+
 func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
+	if s.transaction && !s.writeTx {
+		return errSnapshotWrite
+	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		if err := fn(s.cloneTx(db, true, s.fence)); err != nil {
 			return err
@@ -101,13 +179,27 @@ func (s *Store) BumpPolicyVersion(ctx context.Context) (int64, error) {
 // WithPolicyTx acquires the single writer fence by incrementing meta:policy_version first
 // and runs fn inside the same transaction.
 func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (int64, error) {
+	if s.transaction && !s.writeTx {
+		return 0, errSnapshotWrite
+	}
 	var rev int64
-	err := s.WithTx(ctx, func(st store.Store) error {
+	body := func(st store.Store) error {
 		tx := st.(*Store)
+		var observed int64
+		if tx.dialect == TiDB && !s.transaction {
+			var err error
+			observed, err = tx.PolicyVersion(ctx)
+			if err != nil {
+				return err
+			}
+		}
 		var err error
 		rev, err = tx.advancePolicyVersion(ctx)
 		if err != nil {
 			return err
+		}
+		if tx.dialect == TiDB && !s.transaction && observed != rev-1 {
+			return errors.New("gormstore: stale policy tx snapshot")
 		}
 		if !s.transaction {
 			tx.fence = &policyFence{base: rev - 1}
@@ -115,7 +207,13 @@ func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (i
 			tx.markPolicyDirty()
 		}
 		return fn(st)
-	})
+	}
+	var err error
+	if s.dialect == SQLite && !s.transaction {
+		err = s.withSQLiteImmediateTx(ctx, body)
+	} else {
+		err = s.WithTx(ctx, body)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -140,20 +238,18 @@ func (s *Store) advancePolicyVersion(ctx context.Context) (int64, error) {
 
 // WithPolicyFence protects read-authorize-write commands that do not normally change policy.
 func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error) (int64, error) {
+	if s.transaction && !s.writeTx {
+		return 0, errSnapshotWrite
+	}
 	if s.transaction {
 		return s.WithPolicyTx(ctx, fn)
 	}
 	var rev int64
-	err := s.WithTx(ctx, func(st store.Store) error {
+	body := func(st store.Store) error {
 		tx := st.(*Store)
 		var row sysKVModel
 		q := tx.db.WithContext(ctx).Model(&sysKVModel{}).Where(&sysKVModel{Key: sysKeyPolicyVersion})
-		if tx.dialect == SQLite {
-			// Acquire SQLite RESERVED writer lock without modifying int_val or updated_at.
-			if err := q.Session(&gorm.Session{}).UpdateColumn("int_val", gorm.Expr("?", clause.Column{Name: "int_val"})).Error; err != nil {
-				return err
-			}
-		} else {
+		if tx.dialect != SQLite {
 			q = tx.withRowUpdateLock(q)
 		}
 		if err := q.Select("int_val").Take(&row).Error; err != nil {
@@ -178,7 +274,14 @@ func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error)
 		var err error
 		rev, err = tx.advancePolicyVersion(ctx)
 		return err
-	})
+	}
+	var err error
+	if s.dialect == SQLite {
+		// BEGIN IMMEDIATE acquires SQLite's RESERVED write lock up front, avoiding SQLITE_BUSY_SNAPSHOT.
+		err = s.withSQLiteImmediateTx(ctx, body)
+	} else {
+		err = s.WithTx(ctx, body)
+	}
 	if err != nil {
 		return 0, err
 	}

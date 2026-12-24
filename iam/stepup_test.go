@@ -37,7 +37,7 @@ func TestStepUpTokenBindingAndSingleUse(t *testing.T) {
 	if err := st.CreateSession(ctx, domainid.Session{ID: "sess_1", RealmID: domainid.SystemRealmID, AccountID: acc.ID, TokenHash: "tok_h_1", ExpiresAt: time.Now().UTC().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	p := domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: acc.ID, SessionID: "sess_1"}
+	p := domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: acc.ID, SessionID: "sess_1", Kind: domainid.AccountKindHuman, CredentialKind: domainid.AuthenticatedSession}
 
 	if _, err := svc.IssueStepUpToken(ctx, identity.StepUpInput{Principal: domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: acc.ID}, Action: "acme:certs.export_key", TargetID: "c1", Password: "StrongPass-2026!"}); !errors.Is(err, identity.ErrForbidden) {
 		t.Fatalf("non-interactive session issued step-up: %v", err)
@@ -96,7 +96,7 @@ func TestStepUpTOTPMFAEnforcement(t *testing.T) {
 	if err := st.CreateSession(ctx, domainid.Session{ID: "sess_totp_1", RealmID: domainid.SystemRealmID, AccountID: acc.ID, TokenHash: "tok_h_totp_1", ExpiresAt: f.now.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	p := domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: acc.ID, SessionID: "sess_totp_1"}
+	p := domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: acc.ID, SessionID: "sess_totp_1", Kind: domainid.AccountKindHuman, CredentialKind: domainid.AuthenticatedSession}
 
 	// 1. Before TOTP enrollment, method="totp" must fail with ErrTOTPEnrollmentRequired.
 	if _, err := svc.IssueStepUpToken(ctx, identity.StepUpInput{

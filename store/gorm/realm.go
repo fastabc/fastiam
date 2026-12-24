@@ -102,11 +102,12 @@ func (s *Store) ListRealms(ctx context.Context) ([]domainid.Realm, error) {
 func (s *Store) UpdateRealm(ctx context.Context, r domainid.Realm) error {
 	s.markPolicyDirty()
 	r.UpdatedAt = time.Now().UTC()
-	return s.checkAffected(s.db.WithContext(ctx).Model(&realmModel{}).Where("id = ? AND retired_at IS NULL", r.ID).Updates(map[string]any{
+	res := s.db.WithContext(ctx).Model(&realmModel{}).Where("id = ? AND retired_at IS NULL", r.ID).Updates(map[string]any{
 		"name": r.Name, "description": r.Description, "system": r.System, "enabled": r.Enabled, "root_scope_id": r.RootScopeID,
 		"boundary_json": mustMarshal(r.Boundary, "[]"), "auth_policy_json": mustMarshal(r.AuthPolicy, "{}"),
 		"session_policy_json": mustMarshal(r.SessionPolicy, "{}"), "metadata_json": mustMarshal(r.Metadata, "{}"), "updated_at": r.UpdatedAt,
-	}))
+	})
+	return s.checkAffectedOrExists(ctx, res, &realmModel{}, "id = ? AND retired_at IS NULL", r.ID)
 }
 
 func (s *Store) DeleteRealm(ctx context.Context, id string) error {
@@ -207,7 +208,7 @@ func (s *Store) UpdateClient(ctx context.Context, c domainid.Client) error {
 		value := mustMarshal(c.ClientCredentials, "null")
 		ccJSON = &value
 	}
-	return s.checkAffected(s.db.WithContext(ctx).Model(&clientModel{}).Where("realm_id = ? AND id = ?", c.RealmID, c.ID).Updates(map[string]any{
+	res := s.db.WithContext(ctx).Model(&clientModel{}).Where("realm_id = ? AND id = ?", c.RealmID, c.ID).Updates(map[string]any{
 		"name": c.Name, "description": c.Description, "kind": string(c.Kind),
 		"enabled": c.Enabled, "public": c.Public, "require_pkce": c.RequirePKCE, "secret_hash": c.SecretHash,
 		"redirect_uris_json": mustMarshal(c.RedirectURIs, "[]"), "allowed_scopes_json": mustMarshal(c.AllowedScopes, "[]"),
@@ -216,7 +217,8 @@ func (s *Store) UpdateClient(ctx context.Context, c domainid.Client) error {
 		"client_credentials_json":  ccJSON,
 		"metadata_json":            mustMarshal(c.Metadata, "{}"),
 		"revision":                 gorm.Expr("revision + 1"), "updated_at": time.Now().UTC(),
-	}))
+	})
+	return s.checkAffectedOrExists(ctx, res, &clientModel{}, "realm_id = ? AND id = ?", c.RealmID, c.ID)
 }
 
 func (s *Store) DeleteClient(ctx context.Context, realmID, id string) error {
@@ -306,7 +308,8 @@ func (s *Store) GetOAuthAccessToken(ctx context.Context, tokenHash string) (doma
 
 func (s *Store) RevokeOAuthAccessToken(ctx context.Context, tokenHash string) error {
 	now := time.Now().UTC()
-	return s.checkAffected(s.db.WithContext(ctx).Model(&authTokenModel{}).Where("token_hash = ? AND kind = ?", tokenHash, authTokenKindOAuthToken).Update("revoked_at", &now))
+	res := s.db.WithContext(ctx).Model(&authTokenModel{}).Where("token_hash = ? AND kind = ?", tokenHash, authTokenKindOAuthToken).Update("revoked_at", &now)
+	return s.checkAffectedOrExists(ctx, res, &authTokenModel{}, "token_hash = ? AND kind = ?", tokenHash, authTokenKindOAuthToken)
 }
 
 // --- IdPStore ---

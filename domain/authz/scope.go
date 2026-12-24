@@ -15,6 +15,9 @@ const RootScopeID = "root"
 // ScopeKind identifies a schema-defined node kind. Hosts can define custom kinds.
 type ScopeKind string
 
+// ScopeKindPlatform is the default root node kind used by built-in schemas.
+const ScopeKindPlatform ScopeKind = "platform"
+
 // Valid reports whether a kind is non-empty and canonical.
 func (k ScopeKind) Valid() bool { return k != "" && strings.TrimSpace(string(k)) == string(k) }
 

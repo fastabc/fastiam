@@ -18,7 +18,7 @@ func (s *Store) AppendAudit(ctx context.Context, ev domainaudit.Event) error {
 	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
 }
 
-func (s *Store) PageAudits(ctx context.Context, filter domainaudit.Filter) (domain.Page[domainaudit.Event], error) {
+func (s *Store) PageAudits(ctx context.Context, filter store.AuditEventFilter) (domain.Page[domainaudit.Event], error) {
 	if filter.ScopeIDs != nil && len(filter.ScopeIDs) == 0 {
 		return makePage[domainaudit.Event](nil, 0, filter.Limit, filter.Offset), nil
 	}
@@ -30,7 +30,7 @@ func (s *Store) PageAudits(ctx context.Context, filter domainaudit.Filter) (doma
 		q = q.Where("scope_id = ?", filter.ScopeID)
 	}
 	if len(filter.ScopeIDs) > 0 {
-		q = q.Where("scope_id IN ?", filter.ScopeIDs)
+		q = whereChunkedIn(q, "scope_id", filter.ScopeIDs)
 	}
 	if filter.ResourceType != "" {
 		q = q.Where("resource_type = ?", filter.ResourceType)

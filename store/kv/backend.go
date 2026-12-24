@@ -4,7 +4,6 @@ package kv
 
 import (
 	"context"
-	"encoding/binary"
 	"slices"
 	"sort"
 	"strings"
@@ -12,6 +11,8 @@ import (
 
 	"github.com/fastabc/fastiam/domain"
 )
+
+const maxMemoryHistory = 1024
 
 // Entry represents a versioned KV record with monotonic CAS version (0 means absent).
 type Entry struct {
@@ -34,27 +35,29 @@ type WatchEvent struct {
 	Entry Entry
 }
 
-// Backend provides versioned storage and change notifications for kv.Store.
+// Backend provides versioned key-value storage, key-set CAS commits, and Watch notifications for kv.Store.
 type Backend interface {
 	Get(ctx context.Context, key string) (Entry, error)
-	// List returns a consistent snapshot of the complete prefix.
+	// List returns a consistent snapshot of keys under prefix.
 	List(ctx context.Context, prefix string) ([]Entry, error)
-	// CommitCAS atomically checks the entire prefix against the full keys and
-	// versions returned by List, including additions and removals, then applies
-	// changes (full key to value, nil deletes). A mismatch returns domain.ErrConflict.
+	// CommitCAS atomically verifies ONLY the keys present in expected (version 0
+	// asserts absence) and applies changes (full key -> value; nil deletes).
+	// Unrelated keys and nested namespaces outside expected must never cause spurious conflicts.
+	// Every key in expected and changes must start with prefix.
 	// On any error, no change or watch event may be published.
 	CommitCAS(ctx context.Context, prefix string, expected map[string]int64, changes map[string][]byte) error
-	PutCAS(ctx context.Context, key string, value []byte, expectedVersion int64) (newVersion int64, err error)
-	DeleteCAS(ctx context.Context, key string, expectedVersion int64) error
-	// Watch closes the stream if it cannot keep up. Resubscribe after a fresh
-	// read to catch up instead of assuming every historical event is available.
+	// Watch streams mutations matching prefix strictly after afterVersion.
+	// It closes the stream if afterVersion fell behind compacted history or the
+	// subscriber cannot keep up; callers then resync via List and resubscribe.
 	Watch(ctx context.Context, prefix string, afterVersion int64) (<-chan WatchEvent, error)
-	NextRevision(ctx context.Context, counterKey string) (int64, error)
+	// Close releases backend resources and closes any open Watch streams.
+	Close() error
 }
 
 // MemoryBackend is a concurrency-safe reference Backend with real Watch fan-out.
 type MemoryBackend struct {
 	mu      sync.RWMutex
+	closed  bool
 	version int64
 	data    map[string]Entry
 	subs    map[*watchSub]struct{}
@@ -66,12 +69,28 @@ type watchSub struct {
 	ch     chan WatchEvent
 }
 
+var _ Backend = (*MemoryBackend)(nil)
+
 // NewMemoryBackend creates an empty in-memory KV backend.
 func NewMemoryBackend() *MemoryBackend {
 	return &MemoryBackend{
 		data: make(map[string]Entry),
 		subs: make(map[*watchSub]struct{}),
 	}
+}
+
+func (b *MemoryBackend) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	for sub := range b.subs {
+		delete(b.subs, sub)
+		close(sub.ch)
+	}
+	return nil
 }
 
 func (b *MemoryBackend) Get(ctx context.Context, key string) (Entry, error) {
@@ -106,45 +125,12 @@ func (b *MemoryBackend) List(ctx context.Context, prefix string) ([]Entry, error
 	return out, nil
 }
 
-func (b *MemoryBackend) PutCAS(ctx context.Context, key string, value []byte, expectedVersion int64) (int64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.data[key].Version != expectedVersion {
-		return 0, domain.ErrConflict
-	}
-	b.putLocked(key, value)
-	return b.version, nil
-}
-
 func (b *MemoryBackend) putLocked(key string, value []byte) {
 	b.version++
 	entry := Entry{Key: key, Value: slices.Clone(value), Version: b.version}
 	b.data[key] = entry
 	ev := WatchEvent{Kind: EventPut, Entry: entry}
 	b.appendHistoryAndBroadcastLocked(ev)
-}
-
-func (b *MemoryBackend) DeleteCAS(ctx context.Context, key string, expectedVersion int64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	cur, ok := b.data[key]
-	if !ok {
-		if expectedVersion == 0 {
-			return nil
-		}
-		return domain.ErrNotFound
-	}
-	if cur.Version != expectedVersion {
-		return domain.ErrConflict
-	}
-	b.deleteLocked(key)
-	return nil
 }
 
 func (b *MemoryBackend) deleteLocked(key string) {
@@ -157,17 +143,13 @@ func (b *MemoryBackend) deleteLocked(key string) {
 func (b *MemoryBackend) CommitCAS(ctx context.Context, prefix string, expected map[string]int64, changes map[string][]byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	count := 0
-	for key, entry := range b.data {
-		if strings.HasPrefix(key, prefix) {
-			if expected[key] != entry.Version {
-				return domain.ErrConflict
-			}
-			count++
+	for key, wantVer := range expected {
+		if !strings.HasPrefix(key, prefix) {
+			return domain.ErrInvalid
 		}
-	}
-	if count != len(expected) {
-		return domain.ErrConflict
+		if b.data[key].Version != wantVer {
+			return domain.ErrConflict
+		}
 	}
 	for key := range changes {
 		if !strings.HasPrefix(key, prefix) {
@@ -177,7 +159,14 @@ func (b *MemoryBackend) CommitCAS(ctx context.Context, prefix string, expected m
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for key, value := range changes {
+	// Deterministic application order keeps Watch history reproducible.
+	keys := make([]string, 0, len(changes))
+	for k := range changes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := changes[key]
 		if value != nil {
 			b.putLocked(key, value)
 		} else if _, ok := b.data[key]; ok {
@@ -187,27 +176,25 @@ func (b *MemoryBackend) CommitCAS(ctx context.Context, prefix string, expected m
 	return nil
 }
 
-func (b *MemoryBackend) NextRevision(ctx context.Context, counterKey string) (int64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	b.mu.Lock()
-	var n int64 = 1
-	if cur, ok := b.data[counterKey]; ok && len(cur.Value) == 8 {
-		n = int64(binary.BigEndian.Uint64(cur.Value)) + 1
-	}
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], uint64(n))
-	b.putLocked(counterKey, buf[:])
-	b.mu.Unlock()
-	return n, nil
-}
-
 func (b *MemoryBackend) Watch(ctx context.Context, prefix string, afterVersion int64) (<-chan WatchEvent, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		ch := make(chan WatchEvent)
+		close(ch)
+		return ch, nil
+	}
+	// If history was compacted past afterVersion, close immediately so the caller
+	// knows to resync via List rather than silently skipping compacted mutations.
+	if afterVersion > 0 && len(b.history) > 0 && afterVersion < b.history[0].Entry.Version-1 {
+		b.mu.Unlock()
+		ch := make(chan WatchEvent)
+		close(ch)
+		return ch, nil
+	}
 	sub := &watchSub{prefix: prefix, ch: make(chan WatchEvent, max(64, len(b.history)))}
 	for _, ev := range b.history {
 		if ev.Entry.Version > afterVersion && strings.HasPrefix(ev.Entry.Key, prefix) {
@@ -233,8 +220,11 @@ func (b *MemoryBackend) Watch(ctx context.Context, prefix string, afterVersion i
 
 func (b *MemoryBackend) appendHistoryAndBroadcastLocked(ev WatchEvent) {
 	b.history = append(b.history, ev)
-	if len(b.history) > 1024 {
-		b.history = b.history[len(b.history)-1024:]
+	if len(b.history) > maxMemoryHistory {
+		drop := len(b.history) - maxMemoryHistory
+		copy(b.history, b.history[drop:])
+		clear(b.history[maxMemoryHistory:])
+		b.history = b.history[:maxMemoryHistory]
 	}
 	for sub := range b.subs {
 		if !strings.HasPrefix(ev.Entry.Key, sub.prefix) {

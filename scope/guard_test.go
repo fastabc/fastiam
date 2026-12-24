@@ -57,8 +57,8 @@ func TestAnchorGuardBlocksMoveSoftDeleteAndPurgeInsideTx(t *testing.T) {
 
 	guard := &stubAnchorGuard{
 		moveErr:   authz.ErrScopeMoveBlocked,
-		deleteErr: authz.ErrScopeAnchoredByTenant,
-		purgeErr:  authz.ErrScopeAnchoredByTenant,
+		deleteErr: authz.ErrScopeAnchored,
+		purgeErr:  authz.ErrScopeAnchored,
 	}
 	svc.AddAnchorGuard(guard)
 
@@ -72,8 +72,8 @@ func TestAnchorGuardBlocksMoveSoftDeleteAndPurgeInsideTx(t *testing.T) {
 	}
 
 	// Soft-delete blocked -> tenant_a stays active.
-	if err := svc.SoftDelete(ctx, "tenant_a"); !errors.Is(err, authz.ErrScopeAnchoredByTenant) {
-		t.Fatalf("expected ErrScopeAnchoredByTenant on SoftDelete, got %v", err)
+	if err := svc.SoftDelete(ctx, "tenant_a"); !errors.Is(err, authz.ErrScopeAnchored) {
+		t.Fatalf("expected ErrScopeAnchored on SoftDelete, got %v", err)
 	}
 	if !slices.Contains(guard.lastIDs, "tenant_a") || !slices.Contains(guard.lastIDs, "site_a") {
 		t.Fatalf("BeforeSoftDelete did not receive full subtree IDs: %v", guard.lastIDs)
@@ -87,8 +87,8 @@ func TestAnchorGuardBlocksMoveSoftDeleteAndPurgeInsideTx(t *testing.T) {
 	if err := svc.SoftDelete(ctx, "tenant_a"); err != nil {
 		t.Fatalf("SoftDelete after clearing deleteErr: %v", err)
 	}
-	if err := svc.Purge(ctx, "tenant_a"); !errors.Is(err, authz.ErrScopeAnchoredByTenant) {
-		t.Fatalf("expected ErrScopeAnchoredByTenant on Purge, got %v", err)
+	if err := svc.Purge(ctx, "tenant_a"); !errors.Is(err, authz.ErrScopeAnchored) {
+		t.Fatalf("expected ErrScopeAnchored on Purge, got %v", err)
 	}
 	deleted, err := st.ListScopeNodes(ctx, storage.ScopeFilter{DeletedOnly: true})
 	if err != nil || len(deleted) != 2 {

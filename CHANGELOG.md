@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to `fastiam` are documented in this file.
+
+## v0.2.0
+
+### Breaking Changes & Migration Guide (`v0.1.x -> v0.2.0`)
+
+1. **PDP Wire Module Decoupling (`api/gen/authzv1` & `pdp/grpcpdp`)**
+   - Protobuf and gRPC wire definitions moved to standalone module `github.com/fastabc/fastiam/api/gen/authzv1`.
+   - `github.com/fastabc/fastiam/pdp/grpc` was renamed to `github.com/fastabc/fastiam/pdp/grpcpdp` and no longer imports `sdk/pdpclient`.
+   - Removed FastDash migration shims: `pdp.LegacyDecisionIDHeader`, `pdp.WithLegacyDecisionHeader`, and `WithLegacyFastDashService`. Only canonical `X-FastIAM-Decision-ID` and `fastiam.authz.v1.AuthorizationService` remain.
+2. **Domain Purity & Host-Agnostic Contracts**
+   - `domain/...` no longer imports `net/http`. `RequestMetaForRequest` moved to `httpapi/middleware.RequestMetaForRequest`.
+   - Removed host-specific topology fields (`TenantID`, `SiteID`, `SiteModule`, `RouteRevision`) from `domain/identity.ClientCredentialsGrant` and `OAuthResource`; replaced with generic `Audience` and `Attributes map[string]string`.
+   - Removed built-in host permission namespaces (`tenant:`, `site:`, `pool:`) from `domain/identifiers.go` and `policy/permission.go`. Hosts should register their own business permissions via `policy.Registry`.
+   - Moved audit pagination filter to `store/filters.go`; renamed `domain/audit.LoginInput` to `LoginEventInput` and `store.ErrScopeAnchoredByTenant` to `store.ErrScopeAnchored`.
+   - `domain/identity.AuthResult.Token` is now tagged `json:"-"` so domain objects never accidentally serialize plaintext bearer tokens; `httpapi/identity` emits `token` via its explicit transport DTO.
+   - Strong-typed enums across domain structs and store filters (`SubjectType`, `Effect`, `CredentialType`, `ScopeKind`, `ClientKind`, `IdPKind`, `AdminState`).
+3. **Token Policy SSOT & Secret Types**
+   - Removed `authkit/password/token_ring.go` (`DomainTokenPolicy` and `fastkit/cryptox` aliases). Use `iam.TokenPolicy` (`iam/token_policy.go`) as the single source of truth.
+   - Standardized all default token and cookie prefixes to `iam_*` (removing legacy `fd_*` prefixes). Coordinate session/token rotation windows when upgrading existing deployments.
+   - `iam.AuthConfig` signing and encryption keys now accept `[]byte` (aligned with `fastiam.SingleRealmConfig` / `MultiRealmConfig`).
+   - Removed unused `TablePrefix` field from `fastiam.MultiRealmConfig`; configure table naming on the store constructor (`gormstore.Options{Tables: store.TableOptions{...}}`).
+4. **Storage Port & Backend Contracts**
+   - Short-lived auth token operations (OAuth authorization codes, OAuth access tokens, password resets, account token revocation, and expiry pruning) are consolidated into `store.AuthTokenStore`.
+   - `store/gorm` no longer depends on any concrete SQL driver (`glebarez/sqlite` moved to `store/gorm/internal/sqlitetest`). Hosts supply their own GORM dialector.
+   - `store.TableOptions` adds `Schema` (PostgreSQL), `NoPrefix`, and automatic trailing `_` normalization for `Prefix` via `Resolve()`. SQLite/MySQL/MariaDB/TiDB reject non-empty `Schema` with `domain.ErrInvalid`. Migration tracking table unified to `_<prefix>migrations` with automatic adoption of legacy `_<prefix>iam_migrations`.
+   - `store/kv.Backend` trimmed to 5 methods (`Get`, `List`, `CommitCAS`, `Watch`, `Close`); `CommitCAS` checks only keys present in `expected` (key-set CAS). Use `kv.Open` / `kv.ValidatePrefix` for validated namespaces.
+5. **OAuth2 & Catalog Modularization**
+   - Bilingual provider catalog moved to `github.com/fastabc/fastiam/authkit/oauth2/catalog` (`PresetCatalog`, `AllProviderDescriptors`, `LookupPresetDescriptor`).
+   - `NewProvider` and `ValidateEndpointURL` now use functional options (`WithProviderAllowPrivateIPs`, `WithProviderAllowLoopback`, etc.); outbound OAuth calls deny loopback addresses by default (`AllowLoopback: false`).
+   - `authkit/ipfilter`: removed redundant `AllowedAddr` alias (use `Allow`).
+   - `store/errors.go`: removed `ErrScopeAnchoredByRealm` alias (use `ErrScopeAnchoredRealm`).
+
+### Security Fixes
+
+- **Platform reserved boundary wildcard bypass (`F-SEC-01`)**: `domain.IsPlatformReservedWith` now blocks wildcard patterns (`"module:*"`) covering custom `extraResourcePrefixes`.
+- **Multi-realm empty `realmID` isolation (`F-SEC-02`)**: All `store/gorm` realm-scoped queries unconditionally filter by `realm_id = ?` and fail closed on empty `realmID`.
+- **CSRF hardening (`F-SEC-03`)**: `httpapi/middleware.CSRF` / `NewCSRF` enforces protocol scheme matching (blocking HTTP→HTTPS downgrade), rejects duplicate `Origin`/`Sec-Fetch-Site` headers, supports `AllowedOrigins` with `same-site`/`cross-site` requests, and fails closed on invalid allowlists.
+- **OAuth SSRF & endpoint change protection (`F-SEC-04`)**: Outbound OAuth requests default to `AllowLoopback: false`; `iam.IdPService` requires re-entering secrets when `Issuer`, `PKCE`, or auxiliary URLs change.
+- **OIDC & PayPal identity verification (`F-SEC-05`)**: Fixed PayPal `EmailVerified` cross-entry carryover, added strict `azp`/`crit`/`typ` checks to `VerifyIDToken`, verified `id_token`/`nonce` for generic OIDC providers with JWKS, and sanitized `AvatarURL`.
+- **LDAP SSRF, StartTLS & BER DoS (`F-SEC-06`)**: Wired `fastkit/netx/ssrf.NewDialer`, rejected buffered plaintext before StartTLS upgrade, capped BER packets at 1 MiB with progressive reads, and bounded search packet/byte totals.
+- **Session, Step-Up & rehash hardening (`F-SEC-07`)**: Unified `verifyActiveHumanSession` with `IdleTimeoutSeconds` and `BindingKey` checks; added rate limiting to Step-Up, `SelfRegister`, and `ChangePassword`; moved password rehash inside `LockAccountForLogin`; added dummy hash timing guard on missing accounts.
+- **TOTP & PBKDF2 bounds (`F-SEC-08`)**: Enforced 128-bit minimum TOTP secret length (`MinSecretBytes = 16`); enforced `MaxPasswordBytes` and raised PBKDF2 default iterations while retaining backward-compatible verification.
+- **Policy & account state fail-closed (`F-SEC-09`)**: Unknown `Account.AdminState` fails closed (`disabled`); `actorCoversWildcard` checks inherited parent `roleScope` and machine `ExactScope`; hardened Role/Binding/Grant write validators.
+- **HTTP identity handler hardening (`F-SEC-10`)**: Redacted unknown/internal errors to `503 ERR_SERVICE_UNAVAILABLE`, emitted `Retry-After` on `429` and `413` on oversized bodies, bounded `POST /auth/oauth/links/{provider}/callback` form parsing to 64 KiB, and fixed `POST /auth/logout` session revocation for `X-API-Key` and cookie sessions.
+- **Snapshot & cascade integrity (`F-SEC-11`, `F-SEC-12`)**: Blocked writes/locks inside `WithSnapshot` (`store.ErrReadOnlySnapshot`), added TiDB stale-snapshot fence to `WithPolicyTx`, fixed `RevokePendingAccountInvitations` empty-arg/cross-account matching, and brought `store/memory` & `store/kv` to full cascade/recycle-bin/12-collection parity with `store/gorm`.
+
+### Reliability, Architecture & Tooling
+
+- Added GitHub Actions CI (`.github/workflows/ci.yml`), `scripts/check-release-manifests.sh`, and `scripts/test-release-dryrun.sh`.
+- Wired `coord.RevisionBroadcaster` into `policy.Engine.StartRevisionSync` and `fastiam.Runtime` with clean shutdown in `Runtime.Close()`.
+- Refactored `authkit/oauth2` into pluggable `Driver` SPI + singleflight TTL JWKS/OIDC Discovery caches + fixes for Naver/QQ string `expires_in`, Azure AD B2C issuer, VK/QQ error handling, Shopify `2025-10`, and eBay `ebay.Endpoint`.
+- Upgraded `store/memory` to lock-free atomic CoW snapshots and `store/kv` to Watch-synced CoW mirrors with O(1) indexed hot paths.
+- Hardened `store/gorm` across SQLite (`BEGIN IMMEDIATE`), MySQL (`NeedsMySQLRowsAffectedRecheck`, idempotent indexes), PostgreSQL (SQLSTATE error mapping, schema isolation), and TiDB (sentinel locks, stale-snapshot fence).
+- Upgraded `coord/redis` to `UniversalClient` + Pub/Sub shared hub + config-change bucket reset matching `coord/memory`, backed by new `coord/coordtest` and expanded `store/storetest` conformance suites.
+- Updated `api/openapi/v1/{identity,pdp,admin}.json` to `0.2.0` and synchronized `fastui/plugins/plugin-iam` contracts.

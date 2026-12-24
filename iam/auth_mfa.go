@@ -2,29 +2,24 @@ package iam
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/authkit/totp"
 
 	dompkg "github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
-	"github.com/fastabc/fastkit/cryptox"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 const (
 	totpReplayWindow      = 90 * time.Second
 	totpRecoveryCodeCount = 8
-	totpRecoveryCodeLen   = 8
-	// 32-character unambiguous uppercase alphabet (omits 0, 1, I, O) for zero-bias 5-bit indexing.
-	totpRecoveryAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 )
 
 // TOTPSetupResult contains the unpersisted Base32 secret, grouped manual-entry secret,
@@ -51,7 +46,7 @@ func totpAAD(realmID, accountID string) string {
 }
 
 func totpRecoveryDomain(realmID, accountID string) string {
-	return password.Domain("realm", realmID, "account", accountID, "totp_recovery")
+	return cryptox.Domain("realm", realmID, "account", accountID, "totp_recovery")
 }
 
 func totpStepReplayKey(realmID, accountID string, step int64) string {
@@ -104,7 +99,7 @@ func (s *AuthService) SetupTOTP(ctx context.Context, realmID, accountID string) 
 
 // EnableTOTP verifies code against secret first, then encrypts secret via SecretBox with
 // AAD (realm_id, account_id, "totp"), persists 8 domain-separated hashed one-time recovery codes
-// in fd_credentials, activates the account's TOTP credential, and returns the plaintext
+// in the credential store, activates the account's TOTP credential, and returns the plaintext
 // recovery codes once.
 func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret, code string) (TOTPEnableResult, error) {
 	rm, err := s.realms.Get(ctx, realmID)
@@ -117,7 +112,7 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 	if rm.AuthPolicy.MFAMode == domainid.MFAModeOff {
 		return TOTPEnableResult{}, ErrMFADisabled
 	}
-	cleanSecret := strings.TrimRight(strings.ReplaceAll(strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(secret)), " ", ""), "-", ""), "=")
+	cleanSecret := totp.NormalizeSecret(secret)
 	now := s.now().UTC()
 	if !totp.Verify(cleanSecret, code, now) {
 		return TOTPEnableResult{}, ErrInvalidTOTP
@@ -128,7 +123,7 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 		return TOTPEnableResult{}, err
 	}
 
-	recoveryCodes, err := generateTOTPRecoveryCodes(totpRecoveryCodeCount)
+	recoveryCodes, err := totp.GenerateRecoveryCodes(totpRecoveryCodeCount)
 	if err != nil {
 		return TOTPEnableResult{}, err
 	}
@@ -165,7 +160,7 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 		if availErr := accountAvailable(acc, now); availErr != nil {
 			return availErr
 		}
-		for _, credType := range []string{domainid.CredentialTypeTOTP, domainid.CredentialTypeTOTPRecovery} {
+		for _, credType := range []domainid.CredentialType{domainid.CredentialTypeTOTP, domainid.CredentialTypeTOTPRecovery} {
 			existing, err := tx.ListCredentials(ctx, rm.ID, acc.ID, credType)
 			if err != nil {
 				return err
@@ -204,7 +199,7 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "credential",
 			ResourceID:   credID,
-			Action:       "auth.totp.enable",
+			Action:       domainaudit.ActionTOTPEnable,
 			Target:       acc.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:         now,
@@ -276,7 +271,7 @@ func (s *AuthService) DisableTOTP(ctx context.Context, realmID, accountID, code 
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "credential",
 			ResourceID:   active.ID,
-			Action:       "auth.totp.disable",
+			Action:       domainaudit.ActionTOTPDisable,
 			Target:       acc.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:         now,
@@ -312,7 +307,7 @@ func (s *AuthService) AdminResetAccountMFAOnTx(ctx context.Context, tx storage.S
 	if err != nil {
 		return err
 	}
-	for _, credType := range []string{domainid.CredentialTypeTOTP, domainid.CredentialTypeTOTPRecovery} {
+	for _, credType := range []domainid.CredentialType{domainid.CredentialTypeTOTP, domainid.CredentialTypeTOTPRecovery} {
 		creds, err := tx.ListCredentials(ctx, rm.ID, acc.ID, credType)
 		if err != nil {
 			return err
@@ -340,7 +335,7 @@ func (s *AuthService) AdminResetAccountMFAOnTx(ctx context.Context, tx storage.S
 		ScopeID:      rm.RootScopeID,
 		ResourceType: "account",
 		ResourceID:   acc.ID,
-		Action:       "auth.totp.admin_reset",
+		Action:       domainaudit.ActionTOTPAdminReset,
 		Target:       acc.ID,
 		Result:       domainaudit.OutcomeSuccess,
 		OccurredAt:         s.now().UTC(),
@@ -415,9 +410,10 @@ func (s *AuthService) verifyTOTPCredentialWithReplay(ctx context.Context, realmI
 	return true, nil
 }
 
-// verifyAccountMFAOnLogin enforces TOTP (with single-use step replay protection) or one-time
-// recovery code redemption when the account has an active TOTP credential.
-// Returns the active TOTP SecretHash (for TOCTOU verification inside issueSessionTx).
+// verifyAccountMFAOnLogin enforces TOTP (with single-use step replay protection) or validates
+// a one-time recovery code when the account has an active TOTP credential.
+// Returns the active TOTP SecretHash (for TOCTOU verification inside issueSessionTxWithRehash)
+// and an optional recoveryCredID to be atomically consumed inside the session issuance tx.
 func (s *AuthService) verifyAccountMFAOnLogin(
 	ctx context.Context,
 	rm domainid.Realm,
@@ -426,44 +422,67 @@ func (s *AuthService) verifyAccountMFAOnLogin(
 	totpCode string,
 	identifier, ip, ua, method string,
 	now time.Time,
-) (string, error) {
+) (string, string, error) {
 	active, ok, err := s.activeTOTPCredential(ctx, s.store, rm.ID, acc.ID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !ok {
-		return "", nil
+		return "", "", nil
 	}
 	if rm.AuthPolicy.MFAMode == domainid.MFAModeOff {
-		return active.SecretHash, nil
+		return active.SecretHash, "", nil
 	}
 	code := strings.TrimSpace(totpCode)
 	if code == "" {
-		return "", ErrTOTPRequired
+		return "", "", ErrTOTPRequired
 	}
 	valid, err := s.verifyTOTPCredentialWithReplay(ctx, rm.ID, acc.ID, active.SecretHash, code, now)
 	if errors.Is(err, ErrTOTPReplayed) {
 		_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, identifier, ip, ua, method, "replayed_totp")
-		return "", ErrTOTPReplayed
+		return "", "", ErrTOTPReplayed
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if valid {
-		return active.SecretHash, nil
+		return active.SecretHash, "", nil
 	}
-	redeemed, err := s.redeemRecoveryCode(ctx, rm, acc, code, now)
+	matchedID, err := s.matchRecoveryCode(ctx, s.store, rm, acc, code)
+	if err != nil {
+		return "", "", err
+	}
+	if matchedID != "" {
+		return active.SecretHash, matchedID, nil
+	}
+	return "", "", s.recordPasswordFailureAndLockout(ctx, rm, acc, expectedPWHash, identifier, ip, ua, method, "invalid_totp", ErrInvalidTOTP, now)
+}
+
+func (s *AuthService) matchRecoveryCode(ctx context.Context, st storage.CredentialStore, rm domainid.Realm, acc domainid.Account, rawCode string) (string, error) {
+	canonical, ok := canonicalRecoveryCode(rawCode)
+	if !ok {
+		return "", nil
+	}
+	domain := totpRecoveryDomain(rm.ID, acc.ID)
+	payload := []byte(canonical)
+	creds, err := st.ListCredentials(ctx, rm.ID, acc.ID, domainid.CredentialTypeTOTPRecovery)
 	if err != nil {
 		return "", err
 	}
-	if redeemed {
-		return active.SecretHash, nil
+	var matchedID string
+	for _, c := range creds {
+		if c.RevokedAt != nil || c.SecretHash == "" {
+			continue
+		}
+		if s.tokens.VerifySignature(domain, payload, c.SecretHash) && matchedID == "" {
+			matchedID = c.ID
+		}
 	}
-	return "", s.recordPasswordFailureAndLockout(ctx, rm, acc, expectedPWHash, identifier, ip, ua, method, "invalid_totp", ErrInvalidTOTP, now)
+	return matchedID, nil
 }
 
 func (s *AuthService) redeemRecoveryCode(ctx context.Context, rm domainid.Realm, acc domainid.Account, rawCode string, now time.Time) (bool, error) {
-	canonical, ok := normalizeRecoveryCode(rawCode)
+	canonical, ok := canonicalRecoveryCode(rawCode)
 	if !ok {
 		return false, nil
 	}
@@ -509,10 +528,10 @@ func (s *AuthService) redeemRecoveryCode(ctx context.Context, rm domainid.Realm,
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "credential",
 			ResourceID:   matchedID,
-			Action:       "auth.totp.recovery_redeem",
+			Action:       domainaudit.ActionTOTPRecoveryRedeem,
 			Target:       current.ID,
 			Result:       domainaudit.OutcomeSuccess,
-			OccurredAt:         now,
+			OccurredAt:   now,
 		})
 	})
 	if err != nil {
@@ -536,38 +555,9 @@ func (s *AuthService) totpHashUnchanged(ctx context.Context, tx storage.Store, r
 	return activeHash == expectedTOTPHash
 }
 
-func generateTOTPRecoveryCodes(count int) ([]string, error) {
-	codes := make([]string, 0, count)
-	seen := make(map[string]struct{}, count)
-	var raw [totpRecoveryCodeLen]byte
-	var buf [totpRecoveryCodeLen + 1]byte
-	buf[4] = '-'
-
-	for len(codes) < count {
-		if _, err := rand.Read(raw[:]); err != nil {
-			return nil, err
-		}
-		for i := range 4 {
-			buf[i] = totpRecoveryAlphabet[raw[i]&0x1f]
-		}
-		for i := range 4 {
-			buf[5+i] = totpRecoveryAlphabet[raw[4+i]&0x1f]
-		}
-		code := string(buf[:])
-		if _, dup := seen[code]; dup {
-			continue
-		}
-		seen[code] = struct{}{}
-		codes = append(codes, code)
-	}
-	return codes, nil
-}
-
-func normalizeRecoveryCode(raw string) (string, bool) {
-	clean := strings.ToUpper(strings.TrimSpace(raw))
-	clean = strings.ReplaceAll(clean, "-", "")
-	clean = strings.ReplaceAll(clean, " ", "")
-	if len(clean) != totpRecoveryCodeLen {
+func canonicalRecoveryCode(raw string) (string, bool) {
+	clean := totp.NormalizeRecoveryCode(raw)
+	if len(clean) != 8 {
 		return "", false
 	}
 	for i := range len(clean) {

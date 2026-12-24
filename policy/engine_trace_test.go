@@ -74,9 +74,9 @@ func TestPolicyEngineGoldenTraceScenarios(t *testing.T) {
 			}
 		}
 		for _, role := range []authz.PolicyRole{
-			{ID: "base_reader", RealmID: "biz", ScopeID: "org_a", Name: "Base Reader", Rules: map[string]string{"orders:items.read": authz.EffectAllow}},
-			{ID: "child_bad_cond", RealmID: "biz", ScopeID: "org_a", Name: "Child Bad Cond", InheritsFrom: "base_reader", ConditionJSON: `{invalid`, Rules: map[string]string{"orders:items.write": authz.EffectAllow}},
-			{ID: "role_b", RealmID: "biz_b", ScopeID: "org_b", Name: "Role B", Rules: map[string]string{"orders:items.*": authz.EffectAllow}},
+			{ID: "base_reader", RealmID: "biz", ScopeID: "org_a", Name: "Base Reader", Rules: map[string]authz.Effect{"orders:items.read": authz.EffectAllow}},
+			{ID: "child_bad_cond", RealmID: "biz", ScopeID: "org_a", Name: "Child Bad Cond", InheritsFrom: "base_reader", ConditionJSON: `{invalid`, Rules: map[string]authz.Effect{"orders:items.write": authz.EffectAllow}},
+			{ID: "role_b", RealmID: "biz_b", ScopeID: "org_b", Name: "Role B", Rules: map[string]authz.Effect{"orders:items.*": authz.EffectAllow}},
 		} {
 			if err := tx.UpsertRole(ctx, role); err != nil {
 				return err

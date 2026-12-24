@@ -8,13 +8,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/fastabc/fastiam/audit"
 	"github.com/fastabc/fastiam/authkit/ldap"
 	"github.com/fastabc/fastiam/authkit/oauth2"
+	oauth2catalog "github.com/fastabc/fastiam/authkit/oauth2/catalog"
 	"github.com/fastabc/fastiam/domain"
+	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
-	"github.com/fastabc/fastkit/cryptox"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 // OAuthIdPConfig holds the full (secret-bearing) configuration encrypted in IdentityProvider.ConfigCipher.
@@ -63,10 +67,27 @@ type LDAPIdPInput struct {
 
 // IdPService manages per-realm OAuth2/OIDC and LDAPv3 Identity Providers with SecretBox AAD encryption.
 type IdPService struct {
-	store           storage.Store
-	realms          *RealmRegistry
-	secretBox       *cryptox.SecretBox
-	allowPrivateIPs bool
+	store             storage.Store
+	realms            *RealmRegistry
+	secretBox         *cryptox.SecretBox
+	audit             *audit.Recorder
+	now               func() time.Time
+	allowPrivateIPs   bool
+	allowLoopback     bool
+	allowLoopbackLDAP bool
+}
+
+// SetAudit attaches an operational audit recorder for IdP upsert and delete operations.
+func (s *IdPService) SetAudit(aud *audit.Recorder) { s.audit = aud }
+
+// SetClock overrides the clock used for audit timestamps.
+func (s *IdPService) SetClock(fn func() time.Time) { s.now = fn }
+
+func (s *IdPService) clock() time.Time {
+	if s != nil && s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // NewIdPService creates an IdPService.
@@ -80,6 +101,16 @@ func NewIdPService(store storage.Store, realms *RealmRegistry, box *cryptox.Secr
 		secretBox:       box,
 		allowPrivateIPs: allowPrivateIPs,
 	}, nil
+}
+
+// SetAllowLoopback enables loopback OAuth provider endpoints (for local dev/testing only).
+func (s *IdPService) SetAllowLoopback(allow bool) {
+	s.allowLoopback = allow
+}
+
+// SetAllowLoopbackLDAP enables loopback LDAP test connections (for local dev/testing only).
+func (s *IdPService) SetAllowLoopbackLDAP(allow bool) {
+	s.allowLoopbackLDAP = allow
 }
 
 func idpConfigAAD(realmID, idpID string) string {
@@ -136,17 +167,25 @@ func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Sto
 					prev.Domain != cfg.Domain ||
 					prev.Policy != cfg.Policy ||
 					prev.Host != cfg.Host ||
+					prev.Issuer != cfg.Issuer ||
 					prev.AuthURL != cfg.AuthURL ||
 					prev.TokenURL != cfg.TokenURL ||
 					prev.UserInfoURL != cfg.UserInfoURL ||
-					prev.JWKSURL != cfg.JWKSURL
+					prev.JWKSURL != cfg.JWKSURL ||
+					prev.GitHubEmailsURL != cfg.GitHubEmailsURL ||
+					prev.BitbucketEmailsURL != cfg.BitbucketEmailsURL ||
+					prev.QQOpenIDURL != cfg.QQOpenIDURL ||
+					!equalBoolPtr(prev.PKCE, cfg.PKCE)
 				if cfg.ClientSecret == "" && prev.ClientSecret != "" {
 					if endpointsChanged {
 						return domainid.IdentityProvider{}, fmt.Errorf("%w: changing provider endpoints or client_id requires an explicit client_secret", ErrInvalidIdP)
 					}
 					cfg.ClientSecret = prev.ClientSecret
 				}
-				if cfg.APIKey == "" && prev.APIKey != "" && !endpointsChanged {
+				if cfg.APIKey == "" && prev.APIKey != "" {
+					if endpointsChanged {
+						return domainid.IdentityProvider{}, fmt.Errorf("%w: changing provider endpoints or client_id requires an explicit api_key", ErrInvalidIdP)
+					}
 					cfg.APIKey = prev.APIKey
 				}
 			}
@@ -154,7 +193,7 @@ func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Sto
 	}
 
 	if cfg.RedirectURL != "" {
-		if err := oauth2.ValidateEndpointURLWithOptions(cfg.RedirectURL, s.allowPrivateIPs); err != nil {
+		if err := oauth2.ValidateRedirectURL(cfg.RedirectURL, oauth2.WithURLAllowPrivateIPs(s.allowPrivateIPs)); err != nil {
 			return domainid.IdentityProvider{}, fmt.Errorf("%w: invalid redirect_url: %v", ErrInvalidIdP, err)
 		}
 	}
@@ -162,7 +201,7 @@ func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Sto
 	// Validate using authkit/oauth2 whenever enabled or when client_id is set.
 	var resolved *oauth2.Provider
 	if in.Enabled || cfg.ClientID != "" {
-		resolved, err = oauth2.NewProviderWithOptions(oauth2.ProviderConfig{
+		resolved, err = oauth2.NewProvider(oauth2.ProviderConfig{
 			ID:                 id,
 			Kind:               string(kind),
 			DisplayName:        strings.TrimSpace(in.Name),
@@ -183,7 +222,7 @@ func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Sto
 			QQOpenIDURL:        cfg.QQOpenIDURL,
 			Scopes:             cfg.Scopes,
 			PKCE:               cfg.PKCE,
-		}, s.allowPrivateIPs)
+		}, oauth2.WithProviderAllowPrivateIPs(s.allowPrivateIPs), oauth2.WithProviderAllowLoopback(s.allowLoopback))
 		if err != nil {
 			return domainid.IdentityProvider{}, fmt.Errorf("%w: %v", ErrInvalidIdP, err)
 		}
@@ -273,11 +312,34 @@ func (s *IdPService) UpsertOAuthProviderOnTx(ctx context.Context, tx storage.Sto
 // UpsertOAuthProvider validates, encrypts with AAD (realm_id, idp_id, "idp_config"), and persists an OAuth2/OIDC IdP.
 func (s *IdPService) UpsertOAuthProvider(ctx context.Context, realmID string, in OAuthIdPInput) (domainid.IdentityProvider, error) {
 	var saved domainid.IdentityProvider
-	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err := runAuditedTx(ctx, s.store, s.audit, func(tx storage.Store) error {
 		var err error
 		saved, err = s.UpsertOAuthProviderOnTx(ctx, tx, realmID, in)
-		return err
-	})
+		if err != nil {
+			return err
+		}
+		if s.audit != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			scopeID := ""
+			if rm, err := tx.GetRealm(ctx, saved.RealmID); err == nil {
+				scopeID = rm.RootScopeID
+			}
+			return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      saved.RealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      scopeID,
+				ResourceType: "idp",
+				ResourceID:   saved.ID,
+				Action:       domainaudit.ActionIdPUpsert,
+				Target:       saved.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				Detail:       map[string]any{"kind": saved.Kind, "enabled": saved.Enabled},
+				OccurredAt:   s.clock(),
+			})
+		}
+		return nil
+	}, true)
 	if err != nil {
 		return domainid.IdentityProvider{}, err
 	}
@@ -376,11 +438,34 @@ func (s *IdPService) UpsertLDAPProviderOnTx(ctx context.Context, tx storage.Stor
 // UpsertLDAPProvider validates, encrypts with AAD (realm_id, idp_id, "idp_config"), and persists an LDAPv3 IdP.
 func (s *IdPService) UpsertLDAPProvider(ctx context.Context, realmID string, in LDAPIdPInput) (domainid.IdentityProvider, error) {
 	var saved domainid.IdentityProvider
-	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err := runAuditedTx(ctx, s.store, s.audit, func(tx storage.Store) error {
 		var err error
 		saved, err = s.UpsertLDAPProviderOnTx(ctx, tx, realmID, in)
-		return err
-	})
+		if err != nil {
+			return err
+		}
+		if s.audit != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			scopeID := ""
+			if rm, err := tx.GetRealm(ctx, saved.RealmID); err == nil {
+				scopeID = rm.RootScopeID
+			}
+			return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      saved.RealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      scopeID,
+				ResourceType: "idp",
+				ResourceID:   saved.ID,
+				Action:       domainaudit.ActionIdPUpsert,
+				Target:       saved.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				Detail:       map[string]any{"kind": saved.Kind, "enabled": saved.Enabled},
+				OccurredAt:   s.clock(),
+			})
+		}
+		return nil
+	}, true)
 	if err != nil {
 		return domainid.IdentityProvider{}, err
 	}
@@ -451,10 +536,33 @@ func (s *IdPService) DeleteOnTx(ctx context.Context, tx storage.Store, realmID, 
 
 // Delete removes an IdentityProvider inside WithPolicyTx.
 func (s *IdPService) Delete(ctx context.Context, realmID, id string) error {
-	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
-		_, err := s.DeleteOnTx(ctx, tx, realmID, id)
-		return err
-	})
+	_, err := runAuditedTx(ctx, s.store, s.audit, func(tx storage.Store) error {
+		deleted, err := s.DeleteOnTx(ctx, tx, realmID, id)
+		if err != nil {
+			return err
+		}
+		if s.audit != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			scopeID := ""
+			if rm, err := tx.GetRealm(ctx, deleted.RealmID); err == nil {
+				scopeID = rm.RootScopeID
+			}
+			return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      deleted.RealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      scopeID,
+				ResourceType: "idp",
+				ResourceID:   deleted.ID,
+				Action:       domainaudit.ActionIdPDelete,
+				Target:       deleted.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				Detail:       map[string]any{"kind": deleted.Kind},
+				OccurredAt:   s.clock(),
+			})
+		}
+		return nil
+	}, true)
 	return err
 }
 
@@ -504,22 +612,54 @@ func (s *IdPService) TestLDAPConnection(ctx context.Context, realmID, idpID stri
 	if err != nil {
 		return err
 	}
+	cfg.AllowLoopback = s.allowLoopbackLDAP
 	return ldap.TestConnection(ctx, cfg)
 }
 
 // TestLDAPConfig verifies connectivity and service bind for an unsaved LDAP Config.
 func (s *IdPService) TestLDAPConfig(ctx context.Context, cfg ldap.Config) error {
+	if s.allowLoopbackLDAP {
+		cfg.AllowLoopback = true
+	}
 	return ldap.TestConnection(ctx, cfg)
 }
 
 // OAuthProviderCatalog returns all supported OAuth2/OIDC provider descriptors ordered by popularity,
-// including setup instructions and configuration parameter keys for host admin UIs.
-func (s *IdPService) OAuthProviderCatalog() []oauth2.PresetDescriptor {
-	return oauth2.AllProviderDescriptors()
+// enriched with IAM-layer policy fields (redirect_url, allowed_domains) for host admin UIs.
+func (s *IdPService) OAuthProviderCatalog() []oauth2catalog.PresetDescriptor {
+	all := oauth2catalog.AllProviderDescriptors()
+	for i := range all {
+		kind := all[i].Kind
+		all[i].Fields = append(all[i].Fields,
+			oauth2catalog.ConfigFieldDescriptor{
+				Key:           "redirect_url",
+				EnvKey:        oauth2catalog.EnvVarKey(kind, "redirect_url"),
+				Label:         "Redirect URL",
+				LabelZH:       "回调地址 (Redirect URL)",
+				Type:          "url",
+				Advanced:      true,
+				Placeholder:   "https://your-host.example.com/auth/oauth/" + kind + "/callback",
+				Description:   "Optional explicit callback URL registered at the provider; leave blank to derive from host base URL.",
+				DescriptionZH: "可选：在第三方平台登记的精确回调地址；留空时由宿主基础地址自动拼接。",
+			},
+			oauth2catalog.ConfigFieldDescriptor{
+				Key:           "allowed_domains",
+				EnvKey:        oauth2catalog.EnvVarKey(kind, "allowed_domains"),
+				Label:         "Allowed Email Domains",
+				LabelZH:       "允许的邮箱域名白名单",
+				Type:          "string_list",
+				Advanced:      true,
+				Placeholder:   "example.com, corp.example.com",
+				Description:   "Optional comma-separated email domain allowlist (requires verified email).",
+				DescriptionZH: "可选：限制仅允许指定已验证邮箱域名的用户登录或绑定。",
+			},
+		)
+	}
+	return all
 }
 
 func (s *IdPService) buildOAuthProvider(idp domainid.IdentityProvider, cfg OAuthIdPConfig) (*oauth2.Provider, error) {
-	return oauth2.NewProviderWithOptions(oauth2.ProviderConfig{
+	return oauth2.NewProvider(oauth2.ProviderConfig{
 		ID:                 idp.ID,
 		Kind:               string(idp.Kind),
 		DisplayName:        idp.Name,
@@ -540,7 +680,17 @@ func (s *IdPService) buildOAuthProvider(idp domainid.IdentityProvider, cfg OAuth
 		QQOpenIDURL:        cfg.QQOpenIDURL,
 		Scopes:             cfg.Scopes,
 		PKCE:               cfg.PKCE,
-	}, s.allowPrivateIPs)
+	}, oauth2.WithProviderAllowPrivateIPs(s.allowPrivateIPs), oauth2.WithProviderAllowLoopback(s.allowLoopback))
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 func isOAuthIdPKind(kind domainid.IdPKind) bool {

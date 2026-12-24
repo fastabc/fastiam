@@ -24,7 +24,7 @@ func TestIdentityHandlerLoginMeSessionTokenFlow(t *testing.T) {
 	st := memory.New()
 	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{
 		SigningKeyID:  "k1",
-		SigningSecret: "0123456789abcdef0123456789abcdef",
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
 		Hasher:        password.PBKDF2Hasher{Iterations: 1000},
 	})
 	if err != nil {
@@ -50,7 +50,11 @@ func TestIdentityHandlerLoginMeSessionTokenFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	var out identity.AuthResult
+	var out struct {
+		Token   string           `json:"token"`
+		Session identity.Session `json:"session"`
+		Account identity.Account `json:"account"`
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +86,7 @@ func TestSelfServiceRequiresSessionAndOwnership(t *testing.T) {
 	ctx := t.Context()
 	st := kv.NewStore(kv.NewMemoryBackend())
 	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{
-		SigningKeyID: "k1", SigningSecret: "0123456789abcdef0123456789abcdef",
+		SigningKeyID: "k1", SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
 		Hasher: password.PBKDF2Hasher{Iterations: 1000},
 	})
 	if err != nil {
@@ -191,11 +195,12 @@ func TestIdentityHandlerOAuthLinkingAndRejectionPaths(t *testing.T) {
 
 	st := memory.New()
 	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{
-		SigningKeyID:    "k1",
-		SigningSecret:   "0123456789abcdef0123456789abcdef",
-		EncryptionKeyID: "ek1",
-		EncryptionKey:   strings.Repeat("01", 32),
-		Hasher:          password.PBKDF2Hasher{Iterations: 1000},
+		SigningKeyID:       "k1",
+		SigningSecret:      []byte("0123456789abcdef0123456789abcdef"),
+		EncryptionKeyID:    "ek1",
+		EncryptionKey:      bytes.Repeat([]byte{0x01}, 32),
+		Hasher:             password.PBKDF2Hasher{Iterations: 1000},
+		AllowLoopbackOAuth: true,
 	})
 	if err != nil {
 		t.Fatal(err)

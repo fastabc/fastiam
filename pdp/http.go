@@ -1,9 +1,7 @@
 package pdp
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -17,8 +15,6 @@ import (
 const (
 	// DecisionIDHeader is the canonical decision correlation header emitted by PDP forward auth.
 	DecisionIDHeader = "X-FastIAM-Decision-ID"
-	// LegacyDecisionIDHeader is optionally emitted alongside DecisionIDHeader during migrations.
-	LegacyDecisionIDHeader = "X-FastDash-Decision-ID"
 )
 
 type routeKey struct{ uri, method, path string }
@@ -76,9 +72,6 @@ func (s *DecisionService) Handler(routes ...decision.ForwardRoute) (http.Handler
 				return
 			}
 			w.Header().Set(DecisionIDHeader, out.DecisionID)
-			if s.legacyDecisionHeader {
-				w.Header().Set(LegacyDecisionIDHeader, out.DecisionID)
-			}
 			if out.Decision != decision.Allow {
 				w.WriteHeader(http.StatusForbidden)
 				return
@@ -98,19 +91,21 @@ func (s *DecisionService) Handler(routes ...decision.ForwardRoute) (http.Handler
 			w.WriteHeader(http.StatusUnsupportedMediaType)
 			return
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, decision.MaxMessageBytes))
-		decoder.DisallowUnknownFields()
 		var batch struct {
 			Checks []decision.CheckInput `json:"checks"`
 		}
 		single := r.URL.Path == "/api/v1/pdp/check"
 		if single {
 			batch.Checks = make([]decision.CheckInput, 1)
-			err = decoder.Decode(&batch.Checks[0])
+			err = httpx.DecodeJSON(w, r, decision.MaxMessageBytes, &batch.Checks[0])
 		} else {
-			err = decoder.Decode(&batch)
+			err = httpx.DecodeJSON(w, r, decision.MaxMessageBytes, &batch)
 		}
-		if err != nil || decoder.Decode(new(any)) != io.EOF {
+		if err != nil {
+			if errors.Is(err, httpx.ErrBodyTooLarge) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

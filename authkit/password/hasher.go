@@ -13,10 +13,12 @@ import (
 )
 
 const (
-	// DefaultPBKDF2Iterations is the default PBKDF2-HMAC-SHA256 work factor.
-	DefaultPBKDF2Iterations = 120_000
-	// MinPBKDF2Iterations bounds the lowest allowed PBKDF2 work factor.
+	// DefaultPBKDF2Iterations is the default PBKDF2-HMAC-SHA256 work factor (OWASP 2023+).
+	DefaultPBKDF2Iterations = 600_000
+	// MinPBKDF2Iterations bounds the lowest allowed PBKDF2 work factor for new hashes and verification.
 	MinPBKDF2Iterations = 1_000
+	// RecommendedMinPBKDF2Iterations is the recommended minimum PBKDF2-HMAC-SHA256 work factor for production hashing.
+	RecommendedMinPBKDF2Iterations = 100_000
 	// MaxPBKDF2Iterations caps PBKDF2 iterations to prevent CPU DoS on verification.
 	MaxPBKDF2Iterations = 2_000_000
 
@@ -40,7 +42,7 @@ type PBKDF2Hasher struct {
 	Iterations int
 }
 
-// DefaultHasher returns a PBKDF2Hasher configured with DefaultPBKDF2Iterations (120,000).
+// DefaultHasher returns a PBKDF2Hasher configured with DefaultPBKDF2Iterations (600,000).
 func DefaultHasher() Hasher {
 	return PBKDF2Hasher{Iterations: DefaultPBKDF2Iterations}
 }
@@ -62,11 +64,15 @@ func (h PBKDF2Hasher) effectiveIterations() (int, error) {
 // Hash derives a salted PBKDF2-HMAC-SHA256 hash encoded as:
 // pbkdf2_sha256$<iterations>$<rawStdBase64(salt)>$<rawStdBase64(dk)>.
 func (h PBKDF2Hasher) Hash(password string) (string, error) {
+	if password == "" || len(password) > MaxPasswordBytes {
+		return "", fmt.Errorf("%w: length must be 1..%d bytes", ErrInvalidPassword, MaxPasswordBytes)
+	}
 	iters, err := h.effectiveIterations()
 	if err != nil {
 		return "", err
 	}
 	salt := make([]byte, pbkdf2SaltSize)
+	defer clear(salt)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
@@ -74,6 +80,7 @@ func (h PBKDF2Hasher) Hash(password string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(dk)
 	return fmt.Sprintf("%s$%d$%s$%s",
 		pbkdf2Scheme,
 		iters,
@@ -84,14 +91,20 @@ func (h PBKDF2Hasher) Hash(password string) (string, error) {
 
 // Verify checks password against an encoded PBKDF2-HMAC-SHA256 hash in constant time.
 func (h PBKDF2Hasher) Verify(password, encoded string) bool {
+	if password == "" || len(password) > MaxPasswordBytes {
+		return false
+	}
 	iters, salt, want, ok := parsePBKDF2Hash(encoded)
 	if !ok {
 		return false
 	}
+	defer clear(salt)
+	defer clear(want)
 	got, err := pbkdf2.Key(sha256.New, password, salt, iters, len(want))
 	if err != nil {
 		return false
 	}
+	defer clear(got)
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

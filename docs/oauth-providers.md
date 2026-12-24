@@ -2,13 +2,13 @@
 
 FastIAM 在 `authkit/oauth2` 中内置了 **52 个主流第三方 OAuth 2.0 / OIDC 预设**（覆盖 [`github.com/golang/oauth2`](https://github.com/golang/oauth2) 全部在役交互式登录提供方并保留内置微信扫码登录），另支持通用 `oidc` 与 `custom` 自定义提供方。根模块依然保持**零第三方依赖**（仅 Go 标准库与 `fastkit`），全部外呼均受 `fastkit/netx/ssrf` 防护。
 
-> **管理页面**：同级仓 `fastui/plugins/plugin-iam` 的 **外部身份源 (IdP)** 页面内置了同步的提供方目录（按使用广泛程度排序）、接入配置步骤、可一键复制的回调地址、参数 KEY / 环境变量 KEY 清单及配置抽屉。后端可通过 `IdPService.OAuthProviderCatalog()` 或 `oauth2.AllProviderDescriptors()` 向宿主 BFF 暴露同一份元数据。
+> **管理页面**：同级仓 `fastui/plugins/plugin-iam` 的 **外部身份源 (IdP)** 页面内置了同步的提供方目录（按使用广泛程度排序）、接入配置步骤、可一键复制的回调地址、参数 KEY / 环境变量 KEY 清单及配置抽屉。后端可通过 `IdPService.OAuthProviderCatalog()` 或 `authkit/oauth2/catalog`（`catalog.AllProviderDescriptors()` / `catalog.PresetCatalog()`）向宿主 BFF 暴露同一份元数据。
 
 ---
 
 ## 一、支持的第三方 OAuth 提供方清单（按使用广泛程度排序）
 
-`oauth2.BuiltinPresets()`、`oauth2.PresetCatalog()` 与 `IdPService.ListEnabledOAuth()` 均严格按下列普及度顺序排列（`Order = 10, 20, ..., 520`）：
+`oauth2.BuiltinPresets()`、`catalog.PresetCatalog()` 与 `IdPService.ListEnabledOAuth()` 均严格按下列普及度顺序排列（`Order = 10, 20, ..., 520`）：
 
 | 排序 | Kind (`kind`) | 提供方 | `golang/oauth2` 参考 | 协议 | 默认 PKCE | Token 鉴权 | 必填参数 KEY | 默认 Scopes | 开发者控制台 |
 |---:|---|---|---|---|---|---|---|---|---|
@@ -40,7 +40,7 @@ FastIAM 在 `authkit/oauth2` 中内置了 **52 个主流第三方 OAuth 2.0 / OI
 | 26 | `instagram` | Instagram | `endpoints.Instagram` | OAuth2 | Off | `post` | `client_id`, `client_secret` | `instagram_business_basic` | https://developers.facebook.com/apps/ |
 | 27 | `pinterest` | Pinterest | `endpoints.Pinterest` | OAuth2 | Off | `basic` | `client_id`, `client_secret` | `user_accounts:read` | https://developers.pinterest.com/apps/ |
 | 28 | `shopify` | Shopify | `endpoints.Shopify` | OAuth2 | Off | `post` | `client_id`, `client_secret`, `host` | `read_orders` | https://partners.shopify.com/ |
-| 29 | `ebay` | eBay | `endpoints.Endpoint` | OAuth2 | Off | `basic` | `client_id`, `client_secret` | `https://api.ebay.com/oauth/api_scope/commerce.identity.readonly` | https://developer.ebay.com/my/keys |
+| 29 | `ebay` | eBay | `ebay.Endpoint` | OAuth2 | Off | `basic` | `client_id`, `client_secret` | `https://api.ebay.com/oauth/api_scope/commerce.identity.readonly` | https://developer.ebay.com/my/keys |
 | 30 | `vk` | VK (VKontakte) | `endpoints.Vk` | OAuth2 | Off | `post` | `client_id`, `client_secret` | `email` | https://dev.vk.com/admin/apps-list |
 | 31 | `yandex` | Yandex | `endpoints.Yandex` | OAuth2 | S256 | `post` | `client_id`, `client_secret` | `login:email login:info login:avatar` | https://oauth.yandex.com/ |
 | 32 | `battlenet` | Battle.net | `endpoints.Battlenet` | OIDC | Off | `basic` | `client_id`, `client_secret` | `openid` | https://develop.battle.net/access/clients |
@@ -102,12 +102,18 @@ FastIAM 在 `authkit/oauth2` 中内置了 **52 个主流第三方 OAuth 2.0 / OI
 | `token_url` | `FASTIAM_OAUTH_<KIND>_TOKEN_URL` | `url` | 否 | 高级覆盖 / `oidc` / `custom` | Token 交换端点 |
 | `user_info_url` | `FASTIAM_OAUTH_<KIND>_USER_INFO_URL` | `url` | 否 | 高级覆盖 / `oidc` / `custom` | 用户资料接口端点 |
 | `jwks_url` | `FASTIAM_OAUTH_<KIND>_JWKS_URL` | `url` | 否 | `apple`, `azure_ad_b2c`, `oidc` | ID Token 验签 JWKS 地址 |
+| `github_emails_url` | `FASTIAM_OAUTH_GITHUB_GITHUB_EMAILS_URL` | `url` | 否 | `github`（可选覆盖） | GitHub 已验证主邮箱辅助端点（默认 `https://api.github.com/user/emails`） |
+| `bitbucket_emails_url` | `FASTIAM_OAUTH_BITBUCKET_BITBUCKET_EMAILS_URL` | `url` | 否 | `bitbucket`（可选覆盖） | Bitbucket 已确认主邮箱辅助端点（默认 `https://api.bitbucket.org/2.0/user/emails`） |
+| `qq_openid_url` | `FASTIAM_OAUTH_QQ_QQ_OPENID_URL` | `url` | 否 | `qq`（可选覆盖） | QQ OpenID 交换辅助端点（默认 `https://graph.qq.com/oauth2.0/me`） |
 
-> **安全保护**：修改 `client_id`、`tenant`、`domain`、`policy`、`host` 或任意端点 URL 时，FastIAM 强制要求显式重新提交 `client_secret`，禁止静默复用旧密钥指向新端点。
+> **安全保护**：服务端外呼默认禁用回环地址（`AllowLoopback: false`，本地联调需显式开启 `WithAllowLoopback(true)`）；JWKS 与 OIDC Discovery 内置基于 `fastkit/syncx.Singleflight` 的 TTL 缓存与 10 秒未知 `kid` 冷却防刷。修改 `client_id`、`tenant`、`domain`、`policy`、`host`、`issuer`、`pkce` 或任意端点（含辅助端点）时，FastIAM 强制要求显式重新提交 `client_secret` / `api_key`，禁止静默复用旧密钥指向新端点。
 
 ---
 
 ## 三、特殊提供方协议与接入注意事项
+
+- **自定义扩展驱动（`WithDriver`）**：宿主可通过 `oauth2.WithDriver(kind, driver)` 注册自定义协议族 `Driver`，扩展特定厂商的授权参数、令牌交换或资料提取逻辑，无需修改内核源码。
+- **Shopify (`shopify`)**：优先从 online 模式令牌响应提取 `associated_user`，否则回退读取 `/admin/api/2025-10/shop.json`。
 
 - **Apple (`apple`)**：授权请求自动附带 `response_mode=form_post`，回调需同时允许 `POST`；`client_secret` 需由 `.p8` 私钥签发 ES256 JWT，用户信息通过 Apple JWKS RS256 校验 `id_token` 提取。
 - **X (`x`)**：强制启用 PKCE S256；当提供 `client_secret` 时自动使用 HTTP Basic Auth 请求 `/2/oauth2/token`，留空时作为 PKCE 公开客户端在表单中发送 `client_id`。
@@ -117,7 +123,7 @@ FastIAM 在 `authkit/oauth2` 中内置了 **52 个主流第三方 OAuth 2.0 / OI
 - **Dropbox (`dropbox`)**：用户信息接口自动使用 `POST` + `Content-Type: application/json` + 请求体 `null` 调用 `/2/users/get_current_account`。
 - **Heroku (`heroku`)**：自动携带 `Accept: application/vnd.heroku+json; version=3`。
 - **Yandex (`yandex`)**：自动携带 `Authorization: OAuth <access_token>`。
-- **PayPal (`paypal`)**：默认指向生产环境；对接 Sandbox 时覆盖端点为 `https://www.sandbox.paypal.com/webapps/auth/protocol/openidconnect/v1/authorize`、`https://api.sandbox.paypal.com/v1/identity/openidconnect/tokenservice` 与 `https://api-m.sandbox.paypal.com/v1/identity/openidconnect/userinfo?schema=paypalv1.1`。
+- **PayPal (`paypal`)**：默认指向生产环境；对接 Sandbox 时覆盖端点为 `https://www.sandbox.paypal.com/webapps/auth/protocol/openidconnect/v1/authorize`、`https://api.sandbox.paypal.com/v1/identity/openidconnect/tokenservice` 与 `https://api.sandbox.paypal.com/v1/identity/openidconnect/userinfo?schema=paypalv1.1`。
 - **Withings (`withings`)**：Token 交换自动附带 `action=requesttoken` 并从响应体中提取 `userid`。
 - **CERN (`cern`)**：默认指向 CERN 现行 Keycloak OIDC 端点（`https://auth.cern.ch/auth/realms/cern/protocol/openid-connect/*`），替代已下线的旧版 `oauth.web.cern.ch`。
 

@@ -7,10 +7,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/store"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -163,7 +165,6 @@ func (SQLiteAdapter) IsDuplicateKeyError(err error) bool {
 // PostgresAdapter implements DialectAdapter for PostgreSQL.
 type PostgresAdapter struct {
 	BaseAdapter
-	Name Dialect
 }
 
 func (a PostgresAdapter) Dialect() Dialect {
@@ -180,7 +181,6 @@ func (PostgresAdapter) IsDuplicateKeyError(err error) bool {
 // MySQLAdapter implements DialectAdapter for MySQL, MariaDB, and TiDB.
 type MySQLAdapter struct {
 	BaseAdapter
-	Name Dialect
 }
 
 func (a MySQLAdapter) Dialect() Dialect {
@@ -204,28 +204,28 @@ func (MySQLAdapter) QuoteIdent(ident string) string {
 func ResolveAdapter(dialect Dialect, db *gorm.DB) DialectAdapter {
 	switch NormalizeDialect(string(dialect)) {
 	case SQLite:
-		return SQLiteAdapter{}
+		return SQLiteAdapter{BaseAdapter: BaseAdapter{Name: SQLite}}
 	case Postgres:
-		return PostgresAdapter{}
+		return PostgresAdapter{BaseAdapter: BaseAdapter{Name: Postgres}}
 	case MySQL:
-		return MySQLAdapter{Name: MySQL}
+		return MySQLAdapter{BaseAdapter: BaseAdapter{Name: MySQL}}
 	case MariaDB:
-		return MySQLAdapter{Name: MariaDB}
+		return MySQLAdapter{BaseAdapter: BaseAdapter{Name: MariaDB}}
 	case TiDB:
-		return MySQLAdapter{Name: TiDB}
+		return MySQLAdapter{BaseAdapter: BaseAdapter{Name: TiDB}}
 	}
 	if db != nil && db.Dialector != nil {
 		switch NormalizeDialect(db.Dialector.Name()) {
 		case SQLite:
-			return SQLiteAdapter{}
+			return SQLiteAdapter{BaseAdapter: BaseAdapter{Name: SQLite}}
 		case Postgres:
-			return PostgresAdapter{}
+			return PostgresAdapter{BaseAdapter: BaseAdapter{Name: Postgres}}
 		case MySQL:
-			return MySQLAdapter{Name: MySQL}
+			return MySQLAdapter{BaseAdapter: BaseAdapter{Name: MySQL}}
 		case MariaDB:
-			return MySQLAdapter{Name: MariaDB}
+			return MySQLAdapter{BaseAdapter: BaseAdapter{Name: MariaDB}}
 		case TiDB:
-			return MySQLAdapter{Name: TiDB}
+			return MySQLAdapter{BaseAdapter: BaseAdapter{Name: TiDB}}
 		}
 	}
 	return BaseAdapter{Name: NormalizeDialect(string(dialect))}
@@ -253,21 +253,48 @@ var modelTableSuffixes = map[string]string{
 	"sysKVModel":            "sys_kv",
 }
 
-// prefixNamer maps the 18 IAM model structs to <prefix><suffix> without global state.
-type prefixNamer struct {
-	schema.NamingStrategy
-	prefix string
+// ValidateTableOptionsForDialect validates opts and ensures Schema is only used on supported dialects.
+func ValidateTableOptionsForDialect(d Dialect, opts store.TableOptions) (store.NormalizedTableOptions, error) {
+	resolved, err := opts.Resolve()
+	if err != nil {
+		return store.NormalizedTableOptions{}, err
+	}
+	normD := NormalizeDialect(string(d))
+	if resolved.Schema != "" && normD != Postgres {
+		return store.NormalizedTableOptions{}, fmt.Errorf("%w: sql schema %q is not supported on dialect %q", domain.ErrInvalid, resolved.Schema, normD)
+	}
+	return resolved, nil
 }
 
-func newPrefixNamer(prefix string) prefixNamer {
+// QualifyTable returns the dialect-safe table reference for suffix under resolved options.
+func QualifyTable(d Dialect, resolved store.NormalizedTableOptions, suffix string) string {
+	base := resolved.Prefix + suffix
+	if resolved.Schema != "" {
+		return QuoteIdent(d, resolved.Schema) + "." + QuoteIdent(d, base)
+	}
+	return base
+}
+
+// prefixNamer maps the 18 IAM model structs to [schema.]<prefix><suffix> without global state.
+type prefixNamer struct {
+	schema.NamingStrategy
+	sqlSchema string
+	prefix    string
+}
+
+func newPrefixNamer(resolved store.NormalizedTableOptions) prefixNamer {
 	return prefixNamer{
-		NamingStrategy: schema.NamingStrategy{TablePrefix: prefix},
-		prefix:         prefix,
+		NamingStrategy: schema.NamingStrategy{TablePrefix: resolved.Prefix},
+		sqlSchema:      resolved.Schema,
+		prefix:         resolved.Prefix,
 	}
 }
 
 func (p prefixNamer) TableName(name string) string {
 	if suffix, ok := modelTableSuffixes[name]; ok {
+		if p.sqlSchema != "" {
+			return p.sqlSchema + "." + p.prefix + suffix
+		}
 		return p.prefix + suffix
 	}
 	return p.NamingStrategy.TableName(name)
@@ -275,13 +302,17 @@ func (p prefixNamer) TableName(name string) string {
 
 // TableNames returns all 18 canonical IAM table names for opts in sorted order.
 func TableNames(opts store.TableOptions) ([]string, error) {
-	prefix, err := opts.Normalize()
+	resolved, err := opts.Resolve()
 	if err != nil {
 		return nil, err
 	}
 	out := make([]string, 0, len(modelTableSuffixes))
 	for _, suffix := range modelTableSuffixes {
-		out = append(out, prefix+suffix)
+		if resolved.Schema != "" {
+			out = append(out, resolved.Schema+"."+resolved.Prefix+suffix)
+		} else {
+			out = append(out, resolved.Prefix+suffix)
+		}
 	}
 	sort.Strings(out)
 	return out, nil

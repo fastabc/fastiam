@@ -3,10 +3,13 @@ package policy
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/netip"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fastabc/fastkit/ruleset"
 )
 
 const (
@@ -27,7 +30,7 @@ type Condition struct {
 	ValueRef string      `json:"value_ref,omitempty"` // explicit dotted attribute reference e.g. "subject.tier"
 	Values   []string    `json:"values,omitempty"`    // list operand for in / not_in / cidr / time_between
 
-	compiledPrefixes []netip.Prefix
+	compiledIPSet *ruleset.IPSet
 }
 
 // EvalContext supplies attribute namespaces for ABAC condition evaluation.
@@ -196,6 +199,9 @@ func (c *Condition) validateLeaf(hasValue, hasValueRef bool) error {
 		return fmt.Errorf("invalid value_ref path %q", c.ValueRef)
 	}
 	if op == "time_between" {
+		if c.Field != "" && !isValidAttrPath(c.Field) {
+			return fmt.Errorf("invalid condition field path %q", c.Field)
+		}
 		if hasValue || hasValueRef || len(c.Values) != 2 {
 			return fmt.Errorf("time_between requires two HH:MM bounds")
 		}
@@ -219,9 +225,17 @@ func (c *Condition) validateLeaf(hasValue, hasValueRef bool) error {
 		if !hasScalar || c.Values != nil {
 			return fmt.Errorf("%s requires a scalar value or value_ref", op)
 		}
+		if hasValue && strings.HasPrefix(c.Value, "$") && !isValidAttrPath(strings.TrimPrefix(c.Value, "$")) {
+			return fmt.Errorf("invalid variable reference %q", c.Value)
+		}
 	case "in", "not_in":
 		if hasScalar || len(c.Values) == 0 {
 			return fmt.Errorf("%s requires a list of values", op)
+		}
+		for _, v := range c.Values {
+			if strings.HasPrefix(v, "$") && !isValidAttrPath(strings.TrimPrefix(v, "$")) {
+				return fmt.Errorf("invalid variable reference %q", v)
+			}
 		}
 	case "cidr":
 		if hasScalar == (c.Values != nil) {
@@ -243,12 +257,12 @@ func (c *Condition) validateLeaf(hasValue, hasValueRef bool) error {
 		compiled := make([]netip.Prefix, 0, len(networks))
 		for _, network := range networks {
 			prefix, err := netip.ParsePrefix(network)
-			if err != nil {
+			if err != nil || prefix.Addr().Zone() != "" {
 				return fmt.Errorf("invalid CIDR %q", network)
 			}
 			compiled = append(compiled, prefix)
 		}
-		c.compiledPrefixes = compiled
+		c.compiledIPSet = ruleset.CompileIPSet(compiled)
 	default:
 		return fmt.Errorf("unknown condition operator %q", c.Op)
 	}
@@ -288,7 +302,7 @@ func (c *Condition) Evaluate(ctx EvalContext) (bool, string) {
 		return true, "NOT matched"
 	}
 	if c.Field == "" && c.Op == "" {
-		return true, "empty condition"
+		return false, "empty condition"
 	}
 
 	op := strings.ToLower(strings.TrimSpace(c.Op))
@@ -299,6 +313,8 @@ func (c *Condition) Evaluate(ctx EvalContext) (bool, string) {
 		now := ctx.Now
 		if now.IsZero() {
 			now = time.Now().UTC()
+		} else {
+			now = now.UTC()
 		}
 		cur := now.Format("15:04")
 		start, end := c.Values[0], c.Values[1]
@@ -366,27 +382,27 @@ func (c *Condition) Evaluate(ctx EvalContext) (bool, string) {
 			return false, fmt.Sprintf("%s missing for cidr", c.Field)
 		}
 		addr, err1 := netip.ParseAddr(lhs)
-		if err1 != nil {
+		if err1 != nil || addr.Zone() != "" {
 			return false, fmt.Sprintf("%s (%q) is not a valid IP", c.Field, lhs)
 		}
-		addr = addr.Unmap()
-		if len(c.compiledPrefixes) > 0 {
-			for _, prefix := range c.compiledPrefixes {
-				if prefix.Contains(addr) {
-					return true, fmt.Sprintf("%s (%s) matched CIDR %s", c.Field, lhs, prefix)
-				}
+		if c.compiledIPSet != nil {
+			if c.compiledIPSet.Contains(addr) {
+				return true, fmt.Sprintf("%s (%s) matched CIDR set", c.Field, lhs)
 			}
-			return false, fmt.Sprintf("%s (%s) outside CIDR %v", c.Field, lhs, c.compiledPrefixes)
+			return false, fmt.Sprintf("%s (%s) outside CIDR set", c.Field, lhs)
 		}
 		candidates := c.Values
 		if len(candidates) == 0 && rhsOK && rhs != "" {
 			candidates = []string{rhs}
 		}
+		var prefixes []netip.Prefix
 		for _, p := range candidates {
-			prefix, err2 := netip.ParsePrefix(p)
-			if err2 == nil && prefix.Contains(addr) {
-				return true, fmt.Sprintf("%s (%s) matched CIDR %s", c.Field, lhs, p)
+			if prefix, err2 := netip.ParsePrefix(p); err2 == nil && prefix.Addr().Zone() == "" {
+				prefixes = append(prefixes, prefix)
 			}
+		}
+		if len(prefixes) > 0 && ruleset.CompileIPSet(prefixes).Contains(addr) {
+			return true, fmt.Sprintf("%s (%s) matched CIDR %v", c.Field, lhs, candidates)
 		}
 		return false, fmt.Sprintf("%s (%s) outside CIDR %v", c.Field, lhs, candidates)
 	case "gte", "lte":
@@ -395,7 +411,7 @@ func (c *Condition) Evaluate(ctx EvalContext) (bool, string) {
 		}
 		lf, err1 := strconv.ParseFloat(lhs, 64)
 		rf, err2 := strconv.ParseFloat(rhs, 64)
-		if err1 != nil || err2 != nil {
+		if err1 != nil || err2 != nil || math.IsNaN(lf) || math.IsInf(lf, 0) || math.IsNaN(rf) || math.IsInf(rf, 0) {
 			return false, fmt.Sprintf("numeric parse failed for %s (%q) %s %q", c.Field, lhs, op, rhs)
 		}
 		var ok bool

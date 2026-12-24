@@ -3,6 +3,7 @@ package gormstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -105,8 +106,8 @@ func (s *Store) ListScopeNodes(ctx context.Context, filter store.ScopeFilter) ([
 	if filter.Kind != "" {
 		q = q.Where("kind = ?", filter.Kind)
 	}
-	if filter.RootPath != "" {
-		q = q.Where("(path = ? OR path LIKE ? ESCAPE '!')", filter.RootPath, escapeLikePrefix(filter.RootPath)+"/%")
+	if rootPath := strings.TrimRight(filter.RootPath, "/"); rootPath != "" {
+		q = q.Where("(path = ? OR path LIKE ? ESCAPE '!')", rootPath, escapeLike(rootPath)+"/%")
 	}
 	var models []scopeNodeModel
 	if err := q.Order("depth ASC, path ASC").Find(&models).Error; err != nil {
@@ -126,10 +127,11 @@ func (s *Store) ListScopeNodes(ctx context.Context, filter store.ScopeFilter) ([
 func (s *Store) UpdateScopeNode(ctx context.Context, n authz.ScopeNode) error {
 	s.markPolicyDirty()
 	n.UpdatedAt = time.Now().UTC()
-	return s.checkAffected(s.db.WithContext(ctx).Model(&scopeNodeModel{}).Where("id = ? AND deleted_at_epoch = 0", n.ID).Updates(map[string]any{
+	res := s.db.WithContext(ctx).Model(&scopeNodeModel{}).Where("id = ? AND deleted_at_epoch = 0", n.ID).Updates(map[string]any{
 		"kind": n.Kind, "slug": n.Slug, "name": n.Name, "boundary_json": mustMarshal(n.Boundary, "[]"),
 		"owner_id": n.OwnerID, "attributes_json": mustMarshal(n.Attributes, "{}"), "updated_at": n.UpdatedAt,
-	}))
+	})
+	return s.checkAffectedOrExists(ctx, res, &scopeNodeModel{}, "id = ? AND deleted_at_epoch = 0", n.ID)
 }
 
 func (s *Store) MoveScopeSubtree(ctx context.Context, nodeID, newParentID string) error {
@@ -140,19 +142,19 @@ func (s *Store) MoveScopeSubtree(ctx context.Context, nodeID, newParentID string
 			return s.mapErr(err)
 		}
 		if node.ParentID == "" {
-			return domain.ErrConflict
+			return fmt.Errorf("%w: %w", domain.ErrConflict, authz.ErrRootImmutable)
 		}
 		var newParent scopeNodeModel
 		if err := db.Take(&newParent, "id = ? AND deleted_at_epoch = 0", newParentID).Error; err != nil {
 			return s.mapErr(err)
 		}
 		if newParent.ID == node.ID || strings.HasPrefix(newParent.Path, node.Path+"/") {
-			return domain.ErrConflict
+			return fmt.Errorf("%w: %w", domain.ErrConflict, authz.ErrScopeCycle)
 		}
 		oldPath, newPath, depthDelta, now := node.Path, newParent.Path+"/"+node.ID, (newParent.Depth+1)-node.Depth, time.Now().UTC()
 
 		var subtree []scopeNodeModel
-		if err := db.Where("deleted_at_epoch = 0 AND (path = ? OR path LIKE ? ESCAPE '!')", oldPath, escapeLikePrefix(oldPath)+"/%").Find(&subtree).Error; err != nil {
+		if err := db.Where("deleted_at_epoch = 0 AND (path = ? OR path LIKE ? ESCAPE '!')", oldPath, escapeLike(oldPath)+"/%").Find(&subtree).Error; err != nil {
 			return err
 		}
 		for _, cur := range subtree {
@@ -193,11 +195,11 @@ func (s *Store) SoftDeleteScopeNode(ctx context.Context, id string) error {
 			return s.mapErr(err)
 		}
 		if node.ParentID == "" {
-			return domain.ErrConflict
+			return fmt.Errorf("%w: %w", domain.ErrConflict, authz.ErrRootImmutable)
 		}
 		var subtreeIDs []string
 		if err := db.Model(&scopeNodeModel{}).
-			Where("deleted_at_epoch = 0 AND (path = ? OR path LIKE ? ESCAPE '!')", node.Path, escapeLikePrefix(node.Path)+"/%").
+			Where("deleted_at_epoch = 0 AND (path = ? OR path LIKE ? ESCAPE '!')", node.Path, escapeLike(node.Path)+"/%").
 			Pluck("id", &subtreeIDs).Error; err != nil {
 			return err
 		}
@@ -206,7 +208,7 @@ func (s *Store) SoftDeleteScopeNode(ctx context.Context, id string) error {
 		}
 		now := time.Now().UTC()
 		return db.Model(&scopeNodeModel{}).
-			Where("deleted_at_epoch = 0 AND (path = ? OR path LIKE ? ESCAPE '!')", node.Path, escapeLikePrefix(node.Path)+"/%").
+			Where("deleted_at_epoch = 0 AND (path = ? OR path LIKE ? ESCAPE '!')", node.Path, escapeLike(node.Path)+"/%").
 			Updates(map[string]any{"deleted_at": &now, "deleted_at_epoch": nextDeletedEpoch(now), "updated_at": now}).Error
 	})
 }
@@ -229,7 +231,7 @@ func (s *Store) RestoreScopeNode(ctx context.Context, id string) error {
 		}
 		now := time.Now().UTC()
 		res := db.Model(&scopeNodeModel{}).
-			Where("deleted_at_epoch = ? AND (path = ? OR path LIKE ? ESCAPE '!')", node.DeletedAtEpoch, node.Path, escapeLikePrefix(node.Path)+"/%").
+			Where("deleted_at_epoch = ? AND (path = ? OR path LIKE ? ESCAPE '!')", node.DeletedAtEpoch, node.Path, escapeLike(node.Path)+"/%").
 			Updates(map[string]any{"deleted_at": nil, "deleted_at_epoch": 0, "updated_at": now})
 		return s.mapErr(res.Error)
 	})
@@ -242,12 +244,15 @@ func (s *Store) PurgeScopeNode(ctx context.Context, id string) error {
 		if err := db.Take(&node, "id = ?", id).Error; err != nil {
 			return s.mapErr(err)
 		}
-		if node.ParentID == "" || node.DeletedAtEpoch == 0 {
+		if node.ParentID == "" {
+			return fmt.Errorf("%w: %w", domain.ErrConflict, authz.ErrRootImmutable)
+		}
+		if node.DeletedAtEpoch == 0 {
 			return domain.ErrConflict
 		}
 		var subtreeIDs []string
 		if err := db.Model(&scopeNodeModel{}).
-			Where("path = ? OR path LIKE ? ESCAPE '!'", node.Path, escapeLikePrefix(node.Path)+"/%").
+			Where("path = ? OR path LIKE ? ESCAPE '!'", node.Path, escapeLike(node.Path)+"/%").
 			Pluck("id", &subtreeIDs).Error; err != nil {
 			return err
 		}

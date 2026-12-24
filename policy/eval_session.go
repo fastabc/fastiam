@@ -12,7 +12,7 @@ import (
 
 // EvalSession executes multiple policy checks for one principal inside a single
 // compiled snapshot and one cached account availability read, without coupling
-// pkg/policy to HTTP/UI discovery DTOs.
+// policy to HTTP/UI discovery DTOs.
 type EvalSession struct {
 	ctx       context.Context
 	tx        storage.Store
@@ -185,7 +185,7 @@ func candidateScopesOnSnapshot(snap *policySnapshot, principal domainid.Principa
 // in O(subject bindings + matched subtrees) using the compiled policySnapshot inverted index.
 func (e *Engine) CandidateScopes(ctx context.Context, principal domainid.Principal, now time.Time) (allScopes bool, scopeIDs map[string]struct{}, rev int64, err error) {
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = e.nowTime()
 	}
 	err = e.store.WithSnapshot(ctx, func(tx storage.Store) error {
 		snap, loadErr := e.loadSnapshot(ctx, tx, true)
@@ -213,7 +213,7 @@ func (e *Engine) CandidateScopes(ctx context.Context, principal domainid.Princip
 // passing a reusable EvalSession to fn, and returns the evaluated policy revision.
 func (e *Engine) WithEvalSession(ctx context.Context, principal domainid.Principal, now time.Time, fn func(*EvalSession) error) (int64, error) {
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = e.nowTime()
 	}
 	var rev int64
 	err := e.store.WithSnapshot(ctx, func(tx storage.Store) error {

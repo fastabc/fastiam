@@ -32,7 +32,7 @@ func checkPolicyRevocation(t *testing.T, st store.Store) {
 	seedAccount(t, st)
 	group := domainid.Group{ID: "readers", RealmID: "app", Name: "Readers", ScopeID: authz.RootScopeID, MemberIDs: []string{"alice"}}
 	must(t, st.CreateGroup(ctx, group))
-	must(t, st.UpsertRole(ctx, authz.PolicyRole{ID: "read", RealmID: "app", Name: "Read", ScopeID: authz.RootScopeID, Rules: map[string]string{"app:doc.read": authz.EffectAllow}}))
+	must(t, st.UpsertRole(ctx, authz.PolicyRole{ID: "read", RealmID: "app", Name: "Read", ScopeID: authz.RootScopeID, Rules: map[string]authz.Effect{"app:doc.read": authz.EffectAllow}}))
 	must(t, st.CreateBinding(ctx, authz.PolicyBinding{ID: "b", RealmID: "app", ScopeID: authz.RootScopeID, RoleID: "read", SubjectType: authz.SubjectTypeGroup, SubjectID: group.ID}))
 	engine := policy.NewEngine(st, nil)
 	req := authz.PolicyRequest{Principal: domainid.Principal{RealmID: "app", AccountID: "alice"}, Permission: "app:doc.read"}

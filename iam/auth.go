@@ -11,6 +11,7 @@ import (
 	"github.com/fastabc/fastiam/authkit/oauth2"
 	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/coord"
+	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
@@ -19,13 +20,6 @@ import (
 )
 
 const (
-	defaultSessionPrefixBase = "iam_sess_"
-	defaultPATPrefixBase     = "iam_pat_"
-	defaultSvcPrefixBase     = "iam_svc_"
-	defaultResetPrefixBase   = "iam_rst_"
-	defaultMachinePrefixBase = "iam_m2m_"
-	defaultClientSecretBase  = "iam_csec_"
-
 	defaultLoginRateLimit  = 20
 	defaultLoginRateWindow = 5 * time.Minute
 )
@@ -44,8 +38,9 @@ type AuthService struct {
 	idps                 *IdPService
 	audit                *audit.Recorder
 	hasher               password.Hasher
-	tokens               *password.TokenRing
-	tokenPolicy          password.DomainTokenPolicy
+	dummyPasswordHash    string
+	tokens               *cryptox.TokenRing
+	tokenPolicy          TokenPolicy
 	secretBox            *cryptox.SecretBox
 	ephemeral            coord.EphemeralStore
 	limiter              coord.Limiter
@@ -54,6 +49,8 @@ type AuthService struct {
 	loginRateLimit       int
 	loginRateWindow      time.Duration
 	allowPrivateOAuthIPs bool
+	allowLoopbackOAuth   bool
+	allowLoopbackLDAP    bool
 	clientGrants         ClientGrantResolver
 	sessionBinding       SessionBindingResolver
 	realmPriority        RealmPriorityResolver
@@ -74,7 +71,7 @@ func NewAuthService(store storage.Store, realms *RealmRegistry, cfg AuthConfig) 
 	}
 	tp := cfg.TokenPolicy
 	tp.Ring = tokens
-	tp = tp.Normalize()
+	tp = tp.Normalized()
 
 	box, err := NewSecretBox(cfg)
 	if err != nil {
@@ -90,6 +87,8 @@ func NewAuthService(store storage.Store, realms *RealmRegistry, cfg AuthConfig) 
 	if err != nil {
 		return nil, err
 	}
+	idps.SetAllowLoopback(cfg.AllowLoopbackOAuth)
+	idps.SetAllowLoopbackLDAP(cfg.AllowLoopbackLDAP)
 
 	ephemeral := cfg.Ephemeral
 	limiter := cfg.Limiter
@@ -111,14 +110,22 @@ func NewAuthService(store storage.Store, realms *RealmRegistry, cfg AuthConfig) 
 	if hasher == nil {
 		hasher = password.DefaultHasher()
 	}
+	dummyHash, _ := hasher.Hash("fastiam-dummy-timing-guard-2026!")
 	oauthCl := cfg.OAuthClient
 	if oauthCl == nil {
-		oauthCl = oauth2.NewClient(oauth2.WithAllowPrivateIPs(cfg.AllowPrivateOAuthIPs))
+		oauthCl = oauth2.NewClient(
+			oauth2.WithAllowPrivateIPs(cfg.AllowPrivateOAuthIPs),
+			oauth2.WithAllowLoopback(cfg.AllowLoopbackOAuth),
+		)
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	clients.SetAudit(aud)
+	clients.SetClock(nowFn)
+	idps.SetAudit(aud)
+	idps.SetClock(nowFn)
 	issuer := strings.TrimSpace(cfg.TOTPIssuer)
 	if issuer == "" {
 		issuer = "FastIAM"
@@ -143,6 +150,7 @@ func NewAuthService(store storage.Store, realms *RealmRegistry, cfg AuthConfig) 
 		idps:                 idps,
 		audit:                aud,
 		hasher:               hasher,
+		dummyPasswordHash:    dummyHash,
 		tokens:               tokens,
 		tokenPolicy:          tp,
 		secretBox:            box,
@@ -156,6 +164,8 @@ func NewAuthService(store storage.Store, realms *RealmRegistry, cfg AuthConfig) 
 		sessionBinding:       binding,
 		realmPriority:        cfg.RealmPriority,
 		allowPrivateOAuthIPs: cfg.AllowPrivateOAuthIPs,
+		allowLoopbackOAuth:   cfg.AllowLoopbackOAuth,
+		allowLoopbackLDAP:    cfg.AllowLoopbackLDAP,
 		now:                  nowFn,
 	}, nil
 }
@@ -165,8 +175,8 @@ func (s *AuthService) Clients() *ClientService               { return s.clients 
 func (s *AuthService) IdPs() *IdPService                     { return s.idps }
 func (s *AuthService) Audit() *audit.Recorder                { return s.audit }
 func (s *AuthService) SecretBox() *cryptox.SecretBox         { return s.secretBox }
-func (s *AuthService) TokenRing() *password.TokenRing        { return s.tokens }
-func (s *AuthService) TokenPolicy() password.DomainTokenPolicy { return s.tokenPolicy }
+func (s *AuthService) TokenRing() *cryptox.TokenRing         { return s.tokens }
+func (s *AuthService) TokenPolicy() TokenPolicy              { return s.tokenPolicy }
 func (s *AuthService) Hasher() password.Hasher               { return s.hasher }
 func (s *AuthService) Ephemeral() coord.EphemeralStore       { return s.ephemeral }
 func (s *AuthService) Limiter() coord.Limiter                { return s.limiter }
@@ -179,8 +189,8 @@ func (s *AuthService) ListSessions(ctx context.Context, realmID, accountID strin
 }
 
 // ListCredentials returns credentials of credType for an account within realmID.
-func (s *AuthService) ListCredentials(ctx context.Context, realmID, accountID, credType string) ([]domainid.Credential, error) {
-	return s.store.ListCredentials(ctx, strings.TrimSpace(realmID), strings.TrimSpace(accountID), strings.TrimSpace(credType))
+func (s *AuthService) ListCredentials(ctx context.Context, realmID, accountID string, credType domainid.CredentialType) ([]domainid.Credential, error) {
+	return s.store.ListCredentials(ctx, strings.TrimSpace(realmID), strings.TrimSpace(accountID), domainid.CredentialType(strings.TrimSpace(string(credType))))
 }
 
 func (s *AuthService) SetOAuthClient(cl *oauth2.Client) {
@@ -191,38 +201,33 @@ func (s *AuthService) SetOAuthClient(cl *oauth2.Client) {
 
 func (s *AuthService) sessionPrefixBase() string { return s.tokenPolicy.SessionTokenPrefix }
 func (s *AuthService) patPrefixBase() string     { return s.tokenPolicy.PATTokenPrefix }
-func (s *AuthService) svcPrefixBase() string     { return defaultSvcPrefixBase }
+func (s *AuthService) svcPrefixBase() string     { return s.tokenPolicy.ServiceKeyTokenPrefix }
 func (s *AuthService) resetPrefixBase() string   { return s.tokenPolicy.ResetTokenPrefix }
 func (s *AuthService) machinePrefixBase() string { return s.tokenPolicy.MachineTokenPrefix }
 
 func (s *AuthService) sessionTokenPrefix(realmID string) string {
-	return s.sessionPrefixBase() + realmID + "."
+	return s.tokenPolicy.SessionPrefix(realmID)
 }
-func (s *AuthService) patTokenPrefix(realmID string) string { return s.patPrefixBase() + realmID + "." }
-func (s *AuthService) svcTokenPrefix(realmID string) string { return s.svcPrefixBase() + realmID + "." }
+func (s *AuthService) patTokenPrefix(realmID string) string { return s.tokenPolicy.PATPrefix(realmID) }
+func (s *AuthService) svcTokenPrefix(realmID string) string {
+	return s.tokenPolicy.ServiceKeyPrefix(realmID)
+}
 func (s *AuthService) resetTokenPrefix(realmID string) string {
-	return s.resetPrefixBase() + realmID + "."
+	return s.tokenPolicy.ResetPrefix(realmID)
 }
 
-func sessionTokenDomain(realmID string) string { return password.Domain("realm", realmID, "session") }
-func patTokenDomain(realmID string) string     { return password.Domain("realm", realmID, "pat") }
-func svcTokenDomain(realmID string) string {
-	return password.Domain("realm", realmID, "service_key")
-}
-func resetTokenDomain(realmID string) string {
-	return password.Domain("realm", realmID, "password_reset")
-}
+func sessionTokenDomain(realmID string) string { return (TokenPolicy{}).SessionDomain(realmID) }
+func patTokenDomain(realmID string) string     { return (TokenPolicy{}).PATDomain(realmID) }
+func svcTokenDomain(realmID string) string     { return (TokenPolicy{}).ServiceKeyDomain(realmID) }
+func resetTokenDomain(realmID string) string   { return (TokenPolicy{}).ResetDomain(realmID) }
 
 func (s *AuthService) getRealmOnStore(ctx context.Context, st storage.Store, realmID string) (domainid.Realm, error) {
 	if st == s.store {
 		return s.realms.Get(ctx, realmID)
 	}
 	rm, err := st.GetRealm(ctx, realmID)
-	if err != nil && err.Error() == "domain: not found" {
+	if errors.Is(err, domain.ErrNotFound) {
 		return domainid.Realm{}, ErrRealmNotFound
-	}
-	if errors.Is(err, storage.ErrRealmNotEmpty) {
-		return domainid.Realm{}, err
 	}
 	if err != nil {
 		return domainid.Realm{}, err
@@ -269,7 +274,7 @@ func failureReasonForAvailability(err error) string {
 }
 
 func (s *AuthService) recordSimpleLoginFailure(ctx context.Context, realmID, accountID, identifier, ip, ua, method, reason string) error {
-	return s.audit.AppendLoginEvent(ctx, domainaudit.LoginInput{
+	return s.audit.AppendLoginEvent(ctx, domainaudit.LoginEventInput{
 		RealmID:       realmID,
 		AccountID:     accountID,
 		Identifier:    identifier,

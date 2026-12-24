@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -37,7 +38,7 @@ func main() {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	st := memory.New()
-	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{SigningSecret: strings.Repeat("s", 48), EncryptionKeyID: "ek1", EncryptionKey: strings.Repeat("01", 32), Hasher: password.PBKDF2Hasher{Iterations: 1000}, Now: func() time.Time { return now }})
+	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{SigningSecret: bytes.Repeat([]byte("s"), 48), EncryptionKeyID: "ek1", EncryptionKey: bytes.Repeat([]byte{0x01}, 32), Hasher: password.PBKDF2Hasher{Iterations: 1000}, Now: func() time.Time { return now }})
 	must(err)
 	auth.SetOAuthClient(oauth2.NewClient(oauth2.WithHTTPClient(&http.Client{
 		Transport: fixtureRoundTripper(func(r *http.Request) (*http.Response, error) {

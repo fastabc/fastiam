@@ -11,20 +11,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fastabc/fastiam/audit"
 	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/domain"
+	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/syncx"
 )
 
 var realmIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
-type realmSnapshotFlight struct {
-	done chan struct{}
+type realmSnapshotResult struct {
 	ver  int64
-	snap map[string]domainid.Realm
-	err  error
+	byID map[string]domainid.Realm
 }
 
 // RealmUpdateGuard validates cross-domain invariants (e.g. Tenant.ScopeID inside Realm.RootScopeID)
@@ -36,13 +37,16 @@ type RealmUpdateGuard func(ctx context.Context, tx storage.Store, before, after 
 type RealmRegistry struct {
 	store storage.Store
 
-	mu           sync.RWMutex
-	version      int64
-	loaded       bool
-	byID         map[string]domainid.Realm
-	inflight     *realmSnapshotFlight
-	onRetire     func(ctx context.Context, realmID string) error
-	updateGuards []RealmUpdateGuard
+	mu                sync.RWMutex
+	version           int64
+	loaded            bool
+	byID              map[string]domainid.Realm
+	flight            syncx.Singleflight[int64, realmSnapshotResult]
+	onRetire          func(ctx context.Context, realmID string) error
+	updateGuards      []RealmUpdateGuard
+	boundaryValidator func([]string) error
+	now               func() time.Time
+	audit             *audit.Recorder
 }
 
 // AddUpdateGuard registers a transaction-scoped guard executed before a business Realm update commits.
@@ -62,12 +66,52 @@ func (r *RealmRegistry) SetOnRetire(fn func(ctx context.Context, realmID string)
 	r.mu.Unlock()
 }
 
+// SetBoundaryValidator registers an optional extra validator (such as policy.Engine.ValidateBusinessBoundary)
+// so application-registered platform-reserved prefixes are enforced at Realm write time.
+func (r *RealmRegistry) SetBoundaryValidator(fn func([]string) error) {
+	r.mu.Lock()
+	r.boundaryValidator = fn
+	r.mu.Unlock()
+}
+
+// SetClock overrides the clock used for guards and audit timestamps.
+func (r *RealmRegistry) SetClock(fn func() time.Time) {
+	r.mu.Lock()
+	r.now = fn
+	r.mu.Unlock()
+}
+
+// SetAudit attaches an operational audit recorder for CreateRealm, UpdateRealm, and DeleteRealm.
+func (r *RealmRegistry) SetAudit(aud *audit.Recorder) {
+	r.mu.Lock()
+	r.audit = aud
+	r.mu.Unlock()
+}
+
+func (r *RealmRegistry) clock() time.Time {
+	r.mu.RLock()
+	fn := r.now
+	r.mu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (r *RealmRegistry) auditRecorder() *audit.Recorder {
+	r.mu.RLock()
+	aud := r.audit
+	r.mu.RUnlock()
+	return aud
+}
+
 // NewRealmRegistry constructs a RealmRegistry backed by store.
 func NewRealmRegistry(store storage.Store) *RealmRegistry {
-	return &RealmRegistry{
-		store:        store,
-		updateGuards: []RealmUpdateGuard{guardRealmRootChange},
+	reg := &RealmRegistry{
+		store: store,
 	}
+	reg.updateGuards = []RealmUpdateGuard{reg.guardRealmRootChange}
+	return reg
 }
 
 // Invalidate clears the local process cache immediately.
@@ -144,66 +188,55 @@ func (r *RealmRegistry) loadSnapshot(ctx context.Context) (map[string]domainid.R
 	}
 	r.mu.RUnlock()
 
-	for {
-		r.mu.Lock()
+	res, _, err := r.flight.Do(ctx, ver, func(callCtx context.Context) (realmSnapshotResult, error) {
+		r.mu.RLock()
 		if r.loaded && r.version >= ver && r.byID != nil {
-			snap := r.byID
-			r.mu.Unlock()
-			return snap, nil
+			cached := realmSnapshotResult{ver: r.version, byID: r.byID}
+			r.mu.RUnlock()
+			return cached, nil
 		}
-		if f := r.inflight; f != nil {
-			r.mu.Unlock()
-			select {
-			case <-f.done:
-				if f.err == nil && f.snap != nil && f.ver >= ver {
-					return f.snap, nil
-				}
-				if f.err != nil && !errors.Is(f.err, context.Canceled) && !errors.Is(f.err, context.DeadlineExceeded) {
-					return nil, f.err
-				}
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		f := &realmSnapshotFlight{done: make(chan struct{}), ver: ver}
-		r.inflight = f
-		r.mu.Unlock()
+		r.mu.RUnlock()
 
-		var out map[string]domainid.Realm
-		func() {
-			defer func() {
-				r.mu.Lock()
-				if f.err == nil && f.snap != nil {
-					if !r.loaded || ver >= r.version {
-						r.version = ver
-						r.byID = f.snap
-						r.loaded = true
-					}
-					out = r.byID
-				}
-				r.inflight = nil
-				close(f.done)
-				r.mu.Unlock()
-			}()
-			buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			all, listErr := r.store.ListRealms(buildCtx)
-			if listErr != nil {
-				f.err = listErr
-				return
+		buildCtx, cancel := context.WithTimeout(callCtx, 5*time.Second)
+		defer cancel()
+
+		var (
+			snapVer int64
+			next    map[string]domainid.Realm
+		)
+		if err := r.store.WithSnapshot(buildCtx, func(tx storage.Store) error {
+			var snapErr error
+			snapVer, snapErr = tx.PolicyVersion(buildCtx)
+			if snapErr != nil {
+				return snapErr
 			}
-			next := make(map[string]domainid.Realm, len(all))
+			all, listErr := tx.ListRealms(buildCtx)
+			if listErr != nil {
+				return listErr
+			}
+			next = make(map[string]domainid.Realm, len(all))
 			for _, rm := range all {
 				next[rm.ID] = rm.Clone()
 			}
-			f.snap = next
-		}()
-		if f.err != nil {
-			return nil, f.err
+			return nil
+		}); err != nil {
+			return realmSnapshotResult{}, err
 		}
+
+		r.mu.Lock()
+		if !r.loaded || snapVer >= r.version {
+			r.version = snapVer
+			r.byID = next
+			r.loaded = true
+		}
+		out := realmSnapshotResult{ver: r.version, byID: r.byID}
+		r.mu.Unlock()
 		return out, nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	return res.byID, nil
 }
 
 // NormalizeCookiePath computes the canonical CookiePath for a server basePath:
@@ -280,7 +313,7 @@ func (r *RealmRegistry) SeedRealmIfAbsent(ctx context.Context, spec domainid.Rea
 		return domainid.Realm{}, false, err
 	}
 
-	candidate, err := buildBusinessRealm(spec)
+	candidate, err := r.buildBusinessRealm(spec)
 	if err != nil {
 		return domainid.Realm{}, false, err
 	}
@@ -295,6 +328,9 @@ func (r *RealmRegistry) SeedRealmIfAbsent(ctx context.Context, spec domainid.Rea
 			created = false
 			return nil
 		} else if !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
+		if err := verifyActiveRootScopeOnTx(ctx, tx, candidate.RootScopeID); err != nil {
 			return err
 		}
 		if err := tx.CreateRealm(ctx, candidate); err != nil {
@@ -335,8 +371,11 @@ func (r *RealmRegistry) SeedRealmIfAbsent(ctx context.Context, spec domainid.Rea
 // CreateRealmOnTx validates and persists a new business Realm on an existing transaction.
 // Callers must call Invalidate() after the enclosing transaction commits.
 func (r *RealmRegistry) CreateRealmOnTx(ctx context.Context, tx storage.Store, spec domainid.RealmSpec) (domainid.Realm, error) {
-	candidate, err := buildBusinessRealm(spec)
+	candidate, err := r.buildBusinessRealm(spec)
 	if err != nil {
+		return domainid.Realm{}, err
+	}
+	if err := verifyActiveRootScopeOnTx(ctx, tx, candidate.RootScopeID); err != nil {
 		return domainid.Realm{}, err
 	}
 	if err := tx.CreateRealm(ctx, candidate); err != nil {
@@ -352,11 +391,31 @@ func (r *RealmRegistry) CreateRealmOnTx(ctx context.Context, tx storage.Store, s
 // CreateRealm validates and persists a new business Realm, advancing PolicyVersion.
 func (r *RealmRegistry) CreateRealm(ctx context.Context, spec domainid.RealmSpec) (domainid.Realm, error) {
 	var created domainid.Realm
-	_, err := r.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	aud := r.auditRecorder()
+	_, err := runAuditedTx(ctx, r.store, aud, func(tx storage.Store) error {
 		var err error
 		created, err = r.CreateRealmOnTx(ctx, tx, spec)
-		return err
-	})
+		if err != nil {
+			return err
+		}
+		if aud != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			return aud.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      domainid.SystemRealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      created.RootScopeID,
+				ResourceType: "realm",
+				ResourceID:   created.ID,
+				Action:       domainaudit.ActionRealmCreate,
+				Target:       created.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				After:        created,
+				OccurredAt:   r.clock(),
+			})
+		}
+		return nil
+	}, true)
 	if err != nil {
 		return domainid.Realm{}, err
 	}
@@ -408,7 +467,7 @@ func (r *RealmRegistry) UpdateRealmOnTx(ctx context.Context, tx storage.Store, u
 		if rootScope == "" {
 			return domainid.Realm{}, domainid.Realm{}, fmt.Errorf("%w: root_scope_id is required", ErrInvalidRealm)
 		}
-		boundary, err := ValidateBusinessBoundary(updated.Boundary)
+		boundary, err := r.validateBusinessBoundary(updated.Boundary)
 		if err != nil {
 			return domainid.Realm{}, domainid.Realm{}, err
 		}
@@ -438,11 +497,35 @@ func (r *RealmRegistry) UpdateRealmOnTx(ctx context.Context, tx storage.Store, u
 // UpdateRealm updates an existing Realm inside WithPolicyTx so caches across all replicas invalidate immediately.
 func (r *RealmRegistry) UpdateRealm(ctx context.Context, updated domainid.Realm) (domainid.Realm, error) {
 	var saved domainid.Realm
-	_, err := r.store.WithPolicyTx(ctx, func(tx storage.Store) error {
-		var err error
-		_, saved, err = r.UpdateRealmOnTx(ctx, tx, updated)
-		return err
-	})
+	aud := r.auditRecorder()
+	_, err := runAuditedTx(ctx, r.store, aud, func(tx storage.Store) error {
+		var (
+			before domainid.Realm
+			err    error
+		)
+		before, saved, err = r.UpdateRealmOnTx(ctx, tx, updated)
+		if err != nil {
+			return err
+		}
+		if aud != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			return aud.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      domainid.SystemRealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      saved.RootScopeID,
+				ResourceType: "realm",
+				ResourceID:   saved.ID,
+				Action:       domainaudit.ActionRealmUpdate,
+				Target:       saved.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				Before:       before,
+				After:        saved,
+				OccurredAt:   r.clock(),
+			})
+		}
+		return nil
+	}, true)
 	if err != nil {
 		return domainid.Realm{}, err
 	}
@@ -479,11 +562,31 @@ func (r *RealmRegistry) DeleteRealmOnTx(ctx context.Context, tx storage.Store, i
 // DeleteRealm retires an empty business Realm inside WithPolicyTx. Non-empty Realms must be disabled instead.
 func (r *RealmRegistry) DeleteRealm(ctx context.Context, id string) error {
 	var deleted domainid.Realm
-	_, err := r.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	aud := r.auditRecorder()
+	_, err := runAuditedTx(ctx, r.store, aud, func(tx storage.Store) error {
 		var txErr error
 		deleted, txErr = r.DeleteRealmOnTx(ctx, tx, id)
-		return txErr
-	})
+		if txErr != nil {
+			return txErr
+		}
+		if aud != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			return aud.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      domainid.SystemRealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      deleted.RootScopeID,
+				ResourceType: "realm",
+				ResourceID:   deleted.ID,
+				Action:       domainaudit.ActionRealmDelete,
+				Target:       deleted.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				Before:       deleted,
+				OccurredAt:   r.clock(),
+			})
+		}
+		return nil
+	}, true)
 	if err != nil {
 		return err
 	}
@@ -507,7 +610,31 @@ func ValidateBusinessBoundary(boundary []string) ([]string, error) {
 	return out, nil
 }
 
-func buildBusinessRealm(spec domainid.RealmSpec) (domainid.Realm, error) {
+func (r *RealmRegistry) validateBusinessBoundary(boundary []string) ([]string, error) {
+	out, err := ValidateBusinessBoundary(boundary)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.RLock()
+	extra := r.boundaryValidator
+	r.mu.RUnlock()
+	if extra != nil {
+		if err := extra(out); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidBoundary, err)
+		}
+	}
+	return out, nil
+}
+
+func verifyActiveRootScopeOnTx(ctx context.Context, tx storage.Store, rootScopeID string) error {
+	node, err := tx.GetScopeNode(ctx, rootScopeID)
+	if errors.Is(err, domain.ErrNotFound) || (err == nil && node.DeletedAt != nil) {
+		return fmt.Errorf("%w: %w: root_scope_id %q does not exist", ErrInvalidRealm, domain.ErrNotFound, rootScopeID)
+	}
+	return err
+}
+
+func (r *RealmRegistry) buildBusinessRealm(spec domainid.RealmSpec) (domainid.Realm, error) {
 	id := strings.ToLower(strings.TrimSpace(spec.ID))
 	if !realmIDPattern.MatchString(id) || id == domainid.SystemRealmID {
 		return domainid.Realm{}, fmt.Errorf("%w: invalid realm id %q", ErrInvalidRealm, spec.ID)
@@ -516,7 +643,7 @@ func buildBusinessRealm(spec domainid.RealmSpec) (domainid.Realm, error) {
 	if rootScope == "" {
 		return domainid.Realm{}, fmt.Errorf("%w: root_scope_id is required", ErrInvalidRealm)
 	}
-	boundary, err := ValidateBusinessBoundary(spec.Boundary)
+	boundary, err := r.validateBusinessBoundary(spec.Boundary)
 	if err != nil {
 		return domainid.Realm{}, err
 	}
@@ -606,7 +733,7 @@ func normalizeSessionPolicy(realmID string, in, fallback domainid.SessionPolicy)
 		if fallback.CookieName != "" {
 			out.CookieName = fallback.CookieName
 		} else {
-			out.CookieName = "_fd_" + realmID + "_session"
+			out.CookieName = "_iam_" + realmID + "_session"
 		}
 	}
 	out.CookiePath = strings.TrimSpace(out.CookiePath)

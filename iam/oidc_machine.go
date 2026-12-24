@@ -5,15 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 const (
@@ -49,7 +50,7 @@ func machineRealmEnabled(r domainid.Realm) bool {
 	return r.ID != "" && r.ID != domainid.SystemRealmID && !r.System && r.Enabled && r.AuthPolicy.ClientCredentialsEnabled
 }
 
-func validateClientCredentialsBinding(ctx context.Context, st storage.Store, realm domainid.Realm, c domainid.Client, resolver ClientGrantResolver) error {
+func validateClientCredentialsBinding(ctx context.Context, st storage.Store, realm domainid.Realm, c domainid.Client, resolver ClientGrantResolver, now time.Time) error {
 	if !machineRealmEnabled(realm) {
 		return fmt.Errorf("%w: client_credentials is disabled for this realm", ErrInvalidClient)
 	}
@@ -77,14 +78,17 @@ func validateClientCredentialsBinding(ctx context.Context, st storage.Store, rea
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return err
 	}
-	if account.Kind != domainid.AccountKindService || accountAvailable(account, time.Now().UTC()) != nil {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if account.Kind != domainid.AccountKindService || accountAvailable(account, now.UTC()) != nil {
 		return fmt.Errorf("%w: client_credentials requires an active same-realm service account", ErrInvalidClient)
 	}
 	return nil
 }
 
 func machineSecretKey(realmID string) string {
-	return password.Domain("oidc", "client_credentials", realmID)
+	return cryptox.Domain("oidc", "client_credentials", realmID)
 }
 
 func (s *OIDCServer) takeMachineLimit(ctx context.Context, key string, limit int) error {
@@ -173,8 +177,7 @@ func (s *OIDCServer) ExchangeClientCredentials(ctx context.Context, realmID, cli
 		res := domainid.OAuthResource{
 			Audience:   effAud,
 			ScopeID:    cmp.Or(grant.ScopeID, rm.RootScopeID),
-			TenantID:   grant.TenantID,
-			SiteID:     grant.SiteID,
+			Attributes: maps.Clone(grant.Attributes),
 			VerifiedAt: now,
 		}
 		tok := domainid.OAuthAccessToken{
@@ -187,7 +190,7 @@ func (s *OIDCServer) ExchangeClientCredentials(ctx context.Context, realmID, cli
 		if err := s.auth.audit.RecordOnTx(ctx, st, domainaudit.Input{
 			RealmID: rm.ID, ActorID: account.ID, ScopeID: res.ScopeID,
 			ActorName: account.DisplayName, ResourceType: "client", ResourceID: c.ID,
-			Source: "identity", Action: "iam:client_credentials.issued",
+			Source: "identity", Action: domainaudit.ActionClientCredentialsIssue,
 			Detail: map[string]any{"client_id": c.ID, "actor_kind": account.Kind, "audience": effAud},
 		}); err != nil {
 			return err

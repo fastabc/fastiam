@@ -34,13 +34,26 @@ func TestPKCEStateNonceAndSSRFProtection(t *testing.T) {
 		t.Fatalf("State/Nonce failed: %v %v", err, err2)
 	}
 
-	// Endpoint URL & SSRF dial checks.
+	// Outbound endpoint URL & SSRF checks block loopback by default; browser RedirectURL allows RFC 8252 loopback.
 	for _, u := range []string{
 		"https://accounts.google.com/o/oauth2/v2/auth", "https://example.com:8443/oauth/token",
-		"http://127.0.0.1:8080/callback", "http://localhost:3000/callback", "http://[::1]:8080/callback",
 	} {
 		if err := ValidateEndpointURL(u); err != nil {
 			t.Errorf("allowed URL %q rejected: %v", u, err)
+		}
+	}
+	for _, u := range []string{
+		"http://127.0.0.1:8080/callback", "http://localhost:3000/callback", "http://[::1]:8080/callback",
+		"https://127.0.0.1/token",
+	} {
+		if err := ValidateEndpointURL(u); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("outbound loopback URL %q should be blocked by default, got: %v", u, err)
+		}
+		if err := ValidateEndpointURL(u, WithURLAllowLoopback(true)); err != nil {
+			t.Errorf("explicit loopback opt-in for %q rejected: %v", u, err)
+		}
+		if err := ValidateRedirectURL(u); err != nil {
+			t.Errorf("RFC 8252 redirect URL %q rejected: %v", u, err)
 		}
 	}
 	for _, u := range []string{
@@ -56,21 +69,15 @@ func TestPKCEStateNonceAndSSRFProtection(t *testing.T) {
 			t.Errorf("disallowed URL %q accepted", u)
 		}
 	}
-	if err := ValidateEndpointURLWithOptions("https://127.0.0.1/token", false); err != nil {
-		t.Fatalf("explicit HTTPS loopback: %v", err)
-	}
-	if err := ValidateEndpointURLWithOptions("http://127.0.0.1:8080/callback", false); err != nil {
-		t.Fatalf("explicit loopback: %v", err)
-	}
 	for _, u := range []string{"https://169.254.169.254/tok", "https://[::ffff:169.254.169.254]/tok", "https://[64:ff9b::a9fe:a9fe]/tok", "https://[2002:a9fe:a9fe::1]/tok", "https://240.0.0.1/tok"} {
-		if err := ValidateEndpointURLWithOptions(u, true); !errors.Is(err, ErrSSRFBlocked) {
+		if err := ValidateEndpointURL(u, WithURLAllowPrivateIPs(true)); !errors.Is(err, ErrSSRFBlocked) {
 			t.Fatalf("always-blocked %s: %v", u, err)
 		}
 	}
-	if err := ValidateEndpointURLWithOptions("https://10.20.30.40/tok", false); !errors.Is(err, ErrSSRFBlocked) {
+	if err := ValidateEndpointURL("https://10.20.30.40/tok", WithURLAllowPrivateIPs(false)); !errors.Is(err, ErrSSRFBlocked) {
 		t.Fatalf("private IP default: %v", err)
 	}
-	if err := ValidateEndpointURLWithOptions("https://10.20.30.40/tok", true); err != nil {
+	if err := ValidateEndpointURL("https://10.20.30.40/tok", WithURLAllowPrivateIPs(true)); err != nil {
 		t.Fatalf("private IP allowed: %v", err)
 	}
 
@@ -83,19 +90,19 @@ func TestPKCEStateNonceAndSSRFProtection(t *testing.T) {
 		_, _ = w.Write([]byte(strings.Repeat("a", maxResponseBytes+16)))
 	}))
 	defer srv.Close()
-	cl := NewClient()
-	pRedir, _ := NewProvider(ProviderConfig{ID: "oidc-redir", Kind: PresetOIDC, ClientID: "cid", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/redir", UserInfoURL: srv.URL + "/u"})
+	cl := NewClient(WithAllowLoopback(true))
+	pRedir, _ := NewProvider(ProviderConfig{ID: "oidc-redir", Kind: PresetOIDC, ClientID: "cid", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/redir", UserInfoURL: srv.URL + "/u"}, WithProviderAllowLoopback(true))
 	if _, err := cl.ExchangeCode(context.Background(), pRedir, ExchangeParams{Code: "c", RedirectURI: "http://127.0.0.1:8080/cb"}); err == nil || !strings.Contains(err.Error(), "redirect") {
 		t.Fatalf("redirect block: %v", err)
 	}
-	pBig, _ := NewProvider(ProviderConfig{ID: "oidc-big", Kind: PresetOIDC, ClientID: "cid", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/big", UserInfoURL: srv.URL + "/u"})
+	pBig, _ := NewProvider(ProviderConfig{ID: "oidc-big", Kind: PresetOIDC, ClientID: "cid", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/big", UserInfoURL: srv.URL + "/u"}, WithProviderAllowLoopback(true))
 	if _, err := cl.ExchangeCode(context.Background(), pBig, ExchangeParams{Code: "c", RedirectURI: "http://127.0.0.1:8080/cb"}); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("oversized response: %v", err)
 	}
 }
 
 func TestPresetsBuildAuthURLAndValidation(t *testing.T) {
-	if len(BuiltinPresets()) != 52 || !IsBuiltinPreset("github") || !IsBuiltinPreset("discord") || IsBuiltinPreset("oidc") || CanonicalOrder("google") >= CanonicalOrder("github") || CanonicalOrder("custom") != 999 {
+	if len(BuiltinPresets()) != 52 || !IsBuiltinPreset("github") || !IsBuiltinPreset("discord") || IsBuiltinPreset("oidc") || CanonicalOrder("google") >= CanonicalOrder("github") || CanonicalOrder("oidc") != 900 || CanonicalOrder("custom") != 910 || CanonicalOrder("unknown") != 999 {
 		t.Fatal("preset metadata mismatch")
 	}
 	for _, bad := range []ProviderConfig{
@@ -138,11 +145,11 @@ func TestPresetsBuildAuthURLAndValidation(t *testing.T) {
 	}
 
 	pkceOff := false
-	cp, err := NewProviderWithOptions(ProviderConfig{
+	cp, err := NewProvider(ProviderConfig{
 		ID: "corp_idp", DisplayName: "Corp SSO", Icon: "shield", ClientID: "cid_1",
 		AuthURL: "https://10.0.0.50/oauth/authorize", TokenURL: "https://10.0.0.50/oauth/token", UserInfoURL: "https://10.0.0.50/oauth/userinfo",
 		Scopes: []string{"openid", " ", "email"}, PKCE: &pkceOff,
-	}, true)
+	}, WithProviderAllowPrivateIPs(true))
 	if err != nil || cp.ID() != "corp_idp" || cp.Kind() != PresetCustom || cp.DisplayName() != "Corp SSO" ||
 		cp.Icon() != "shield" || cp.ClientID() != "cid_1" || cp.UsesPKCE() || cp.Issuer() != "https://10.0.0.50" ||
 		cp.AuthURL() != "https://10.0.0.50/oauth/authorize" || cp.TokenURL() != "https://10.0.0.50/oauth/token" ||
@@ -252,11 +259,11 @@ func TestHTTPExchangeFetchAllProvidersAppleRS256AndErrorPaths(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cl := NewClient(WithNow(func() time.Time { return now }), WithTimeout(5*time.Second), WithAllowPrivateIPs(false), WithHTTPClient(NewSafeHTTPClient(5*time.Second, false)))
+	cl := NewClient(WithNow(func() time.Time { return now }), WithTimeout(5*time.Second), WithAllowPrivateIPs(false), WithAllowLoopback(true), WithHTTPClient(NewSafeHTTPClient(5*time.Second, false, WithURLAllowLoopback(true))))
 	redir := "http://127.0.0.1:8080/callback"
 
 	// 1. OIDC PKCE + mismatch rejection.
-	oidcProv, _ := NewProvider(ProviderConfig{ID: "okta-corp", Kind: PresetOIDC, ClientID: "okta_cid", ClientSecret: "okta_sec", Issuer: "https://corp.okta.example", AuthURL: srv.URL + "/oidc/auth", TokenURL: srv.URL + "/oidc/token", UserInfoURL: srv.URL + "/oidc/userinfo"})
+	oidcProv, _ := NewProvider(ProviderConfig{ID: "okta-corp", Kind: PresetOIDC, ClientID: "okta_cid", ClientSecret: "okta_sec", Issuer: "https://corp.okta.example", AuthURL: srv.URL + "/oidc/auth", TokenURL: srv.URL + "/oidc/token", UserInfoURL: srv.URL + "/oidc/userinfo"}, WithProviderAllowLoopback(true))
 	if prof, _, err := cl.ExchangeAndFetchUserInfo(ctx, oidcProv, ExchangeParams{Code: "c", RedirectURI: redir, CodeVerifier: pkce.Verifier}, FetchProfileOptions{}); err != nil || prof.Issuer != "https://corp.okta.example" || prof.Subject != "oidc_42" || prof.Email != "oidc@example.com" || !prof.EmailVerified || prof.RawClaims["department"] != "eng" {
 		t.Fatalf("OIDC: %+v err=%v", prof, err)
 	}
@@ -276,7 +283,7 @@ func TestHTTPExchangeFetchAllProvidersAppleRS256AndErrorPaths(t *testing.T) {
 		{ProviderConfig{ID: "wechat", ClientID: "wx_id", ClientSecret: "wx_sec", AuthURL: srv.URL + "/w", TokenURL: srv.URL + "/wechat/token", UserInfoURL: srv.URL + "/wechat/userinfo"}, "code_wx", "wx_union_505", "微信用户", "", "https://wx.example/h.png"},
 		{ProviderConfig{ID: "qq", ClientID: "qq_id", ClientSecret: "qq_sec", AuthURL: srv.URL + "/q", TokenURL: srv.URL + "/qq/token", UserInfoURL: srv.URL + "/qq/userinfo", QQOpenIDURL: srv.URL + "/qq/me"}, "c", "qq_open_606", "QQ用户", "", "https://q.qlogo.cn/a.png"},
 	} {
-		p, err := NewProvider(tc.cfg)
+		p, err := NewProvider(tc.cfg, WithProviderAllowLoopback(true))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -297,7 +304,7 @@ func TestHTTPExchangeFetchAllProvidersAppleRS256AndErrorPaths(t *testing.T) {
 	if _, err := ParseAppleFormPost(url.Values{"state": {"s"}}); err == nil {
 		t.Fatal("expected missing code/id_token failure")
 	}
-	appleProv, _ := NewProvider(ProviderConfig{ID: "apple", ClientID: "com.example.web", ClientSecret: "sec", AuthURL: srv.URL + "/apple/auth", TokenURL: srv.URL + "/apple/token", JWKSURL: srv.URL + "/apple/keys"})
+	appleProv, _ := NewProvider(ProviderConfig{ID: "apple", ClientID: "com.example.web", ClientSecret: "sec", AuthURL: srv.URL + "/apple/auth", TokenURL: srv.URL + "/apple/token", JWKSURL: srv.URL + "/apple/keys"}, WithProviderAllowLoopback(true))
 	if ap, _, err := cl.ExchangeAndFetchUserInfo(ctx, appleProv, ExchangeParams{Code: cb.Code, RedirectURI: redir}, FetchProfileOptions{Nonce: "nonce_xyz", AppleUserJSON: cb.UserJSON}); err != nil || ap.Subject != "apple_sub_001" || ap.Email != "alice@icloud.com" || !ap.EmailVerified || ap.DisplayName != "Alice Apple" {
 		t.Fatalf("Apple exchange: %+v err=%v", ap, err)
 	}
@@ -313,12 +320,16 @@ func TestHTTPExchangeFetchAllProvidersAppleRS256AndErrorPaths(t *testing.T) {
 		"tampered":    {validAppleJWT[:len(validAppleJWT)-2] + "AA", ""},
 		"future_nbf":  {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": []string{"com.other", "com.example.web"}, "nbf": now.Add(5 * time.Minute).Unix(), "exp": now.Add(10 * time.Minute).Unix(), "sub": "a"}), ""},
 		"unknown_kid": {signJWT(map[string]any{"alg": "RS256", "kid": "unknown"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
+		"multi_aud_no_azp": {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": []string{"com.other", "com.example.web"}, "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
+		"wrong_azp":        {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "azp": "com.other", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
+		"crit_header":      {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1", "crit": []string{"exp"}}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
+		"typ_at_jwt":       {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1", "typ": "at+jwt"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
 	} {
 		if _, err := cl.FetchUserInfo(ctx, appleProv, TokenResponse{IDToken: tc.tok}, FetchProfileOptions{Nonce: tc.nonce}); !errors.Is(err, ErrInvalidIDToken) {
 			t.Errorf("Apple %s: got %v want ErrInvalidIDToken", name, err)
 		}
 	}
-	arrJWT := signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": []string{"com.other", "com.example.web"}, "nbf": now.Add(-time.Minute).Unix(), "exp": now.Add(10 * time.Minute).Unix(), "sub": "apple_sub_arr", "email": "arr@icloud.com", "email_verified": true})
+	arrJWT := signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": []string{"com.other", "com.example.web"}, "azp": "com.example.web", "nbf": now.Add(-time.Minute).Unix(), "exp": now.Add(10 * time.Minute).Unix(), "sub": "apple_sub_arr", "email": "arr@icloud.com", "email_verified": true})
 	if ap, err := cl.FetchUserInfo(ctx, appleProv, TokenResponse{IDToken: arrJWT}, FetchProfileOptions{}); err != nil || ap.Subject != "apple_sub_arr" || !ap.EmailVerified {
 		t.Fatalf("Apple array aud: %+v err=%v", ap, err)
 	}
@@ -349,7 +360,7 @@ func TestHTTPExchangeFetchAllProvidersAppleRS256AndErrorPaths(t *testing.T) {
 		t.Fatalf("empty code: %v", err)
 	}
 
-	badStd, _ := NewProvider(ProviderConfig{ID: "oidc-bad", Kind: PresetOIDC, ClientID: "c", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/bad/token", UserInfoURL: srv.URL + "/bad/userinfo-nosub"})
+	badStd, _ := NewProvider(ProviderConfig{ID: "oidc-bad", Kind: PresetOIDC, ClientID: "c", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/bad/token", UserInfoURL: srv.URL + "/bad/userinfo-nosub"}, WithProviderAllowLoopback(true))
 	if _, err := cl.ExchangeCode(ctx, badStd, ExchangeParams{Code: "c", RedirectURI: redir}); !errors.Is(err, ErrTokenExchangeFailed) {
 		t.Fatalf("bad token: %v", err)
 	}
@@ -359,15 +370,15 @@ func TestHTTPExchangeFetchAllProvidersAppleRS256AndErrorPaths(t *testing.T) {
 	if _, err := cl.FetchUserInfo(ctx, badStd, TokenResponse{}, FetchProfileOptions{}); !errors.Is(err, ErrUserInfoFailed) {
 		t.Fatalf("missing access_token: %v", err)
 	}
-	bad502, _ := NewProvider(ProviderConfig{ID: "oidc-502", Kind: PresetOIDC, ClientID: "c", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/bad/token", UserInfoURL: srv.URL + "/bad/userinfo-502"})
+	bad502, _ := NewProvider(ProviderConfig{ID: "oidc-502", Kind: PresetOIDC, ClientID: "c", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/bad/token", UserInfoURL: srv.URL + "/bad/userinfo-502"}, WithProviderAllowLoopback(true))
 	if _, err := cl.FetchUserInfo(ctx, bad502, TokenResponse{AccessToken: "t"}, FetchProfileOptions{}); !errors.Is(err, ErrUserInfoFailed) {
 		t.Fatalf("502 userinfo: %v", err)
 	}
-	ghFB, _ := NewProvider(ProviderConfig{ID: "github", ClientID: "c", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/t", UserInfoURL: srv.URL + "/gh/user", GitHubEmailsURL: srv.URL + "/gh/emails"})
+	ghFB, _ := NewProvider(ProviderConfig{ID: "github", ClientID: "c", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/t", UserInfoURL: srv.URL + "/gh/user", GitHubEmailsURL: srv.URL + "/gh/emails"}, WithProviderAllowLoopback(true))
 	if gp, err := cl.FetchUserInfo(ctx, ghFB, TokenResponse{AccessToken: "t"}, FetchProfileOptions{}); err != nil || gp.Email != "backup@example.com" || !gp.EmailVerified || gp.DisplayName != "devuser" {
 		t.Fatalf("GitHub secondary email fallback: %+v err=%v", gp, err)
 	}
-	wxBad, _ := NewProvider(ProviderConfig{ID: "wechat", ClientID: "wx", ClientSecret: "s", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/wx/token-err", UserInfoURL: srv.URL + "/wx/userinfo-err"})
+	wxBad, _ := NewProvider(ProviderConfig{ID: "wechat", ClientID: "wx", ClientSecret: "s", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/wx/token-err", UserInfoURL: srv.URL + "/wx/userinfo-err"}, WithProviderAllowLoopback(true))
 	if _, err := cl.ExchangeCode(ctx, wxBad, ExchangeParams{Code: "c"}); !errors.Is(err, ErrTokenExchangeFailed) {
 		t.Fatalf("wx token err: %v", err)
 	}
@@ -377,7 +388,7 @@ func TestHTTPExchangeFetchAllProvidersAppleRS256AndErrorPaths(t *testing.T) {
 	if _, err := cl.FetchUserInfo(ctx, wxBad, TokenResponse{AccessToken: "t"}, FetchProfileOptions{}); !errors.Is(err, ErrUserInfoFailed) {
 		t.Fatalf("wx missing openid: %v", err)
 	}
-	qqBad, _ := NewProvider(ProviderConfig{ID: "qq", ClientID: "qq", ClientSecret: "s", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/qq/token-err", UserInfoURL: srv.URL + "/qq/u", QQOpenIDURL: srv.URL + "/qq/me-bad"})
+	qqBad, _ := NewProvider(ProviderConfig{ID: "qq", ClientID: "qq", ClientSecret: "s", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/qq/token-err", UserInfoURL: srv.URL + "/qq/u", QQOpenIDURL: srv.URL + "/qq/me-bad"}, WithProviderAllowLoopback(true))
 	if _, err := cl.ExchangeCode(ctx, qqBad, ExchangeParams{Code: "c", RedirectURI: redir}); !errors.Is(err, ErrTokenExchangeFailed) {
 		t.Fatalf("qq token err: %v", err)
 	}

@@ -91,6 +91,15 @@ func (e *Engine) ValidateRoleWrite(
 	if candidate.ID == "" || candidate.ScopeID == "" {
 		return fmt.Errorf("%w: role id and scope_id are required", ErrInvalidPolicyWrite)
 	}
+	for pat, eff := range candidate.Rules {
+		if err := domain.ValidatePermissionRule(pat); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidPolicyWrite, err)
+		}
+		u := authz.Effect(strings.ToUpper(strings.TrimSpace(string(eff))))
+		if !u.Valid() {
+			return fmt.Errorf("%w: invalid rule effect %q for %q", ErrInvalidPolicyWrite, eff, pat)
+		}
+	}
 	if candidate.BuiltIn {
 		return ErrSystemRoleImmutable
 	}
@@ -145,7 +154,7 @@ func (e *Engine) ValidateRoleWrite(
 		if !rm.System {
 			for _, pat := range allowPatterns {
 				if e.registry.IsPlatformReserved(pat) || !PatternCoversAny(rm.Boundary, pat) {
-					return ErrPlatformReservedPermission
+					return domain.ErrPlatformReservedPermission
 				}
 			}
 		}
@@ -161,6 +170,15 @@ func (e *Engine) ValidateBindingWrite(
 	actor domainid.Principal,
 	binding authz.PolicyBinding,
 ) error {
+	if binding.RealmID == "" || binding.RoleID == "" || binding.ScopeID == "" || binding.SubjectID == "" {
+		return fmt.Errorf("%w: missing required policy binding field", ErrInvalidPolicyWrite)
+	}
+	if binding.SubjectType != authz.SubjectTypeAccount && binding.SubjectType != authz.SubjectTypeGroup {
+		return fmt.Errorf("%w: invalid subject type %q", ErrInvalidPolicyWrite, binding.SubjectType)
+	}
+	if binding.StartsAt != nil && binding.ExpiresAt != nil && binding.ExpiresAt.Before(*binding.StartsAt) {
+		return fmt.Errorf("%w: binding expires_at before starts_at", ErrInvalidPolicyWrite)
+	}
 	realmObj, err := tx.GetRealm(ctx, binding.RealmID)
 	if err != nil {
 		return err
@@ -189,7 +207,7 @@ func (e *Engine) ValidateBindingWrite(
 	if !scope.IsWithinSubtree(targetNode.Path, roleScope.Path) {
 		return ErrOutsideRoleScope
 	}
-	if len(role.AllowedScopeKinds) > 0 && !slices.Contains(role.AllowedScopeKinds, string(targetNode.Kind)) {
+	if len(role.AllowedScopeKinds) > 0 && !slices.Contains(role.AllowedScopeKinds, targetNode.Kind) {
 		return ErrScopeKindDisallowed
 	}
 	realmRoot, err := tx.GetScopeNode(ctx, realmObj.RootScopeID)
@@ -210,7 +228,7 @@ func (e *Engine) ValidateBindingWrite(
 		}
 		for _, pat := range allowPatterns {
 			if e.registry.IsPlatformReserved(pat) || !PatternCoversAny(realmObj.Boundary, pat) {
-				return ErrPlatformReservedPermission
+				return domain.ErrPlatformReservedPermission
 			}
 		}
 	}
@@ -224,12 +242,26 @@ func (e *Engine) ValidateGrantWrite(
 	actor domainid.Principal,
 	grant authz.ResourceGrant,
 ) error {
-	if grant.ScopeID == "" || grant.RealmID == "" || grant.ResourceType == "" || grant.ResourceID == "" || grant.Action == "" {
+	if grant.ScopeID == "" || grant.RealmID == "" || grant.SubjectID == "" || grant.ResourceType == "" || grant.ResourceID == "" || grant.Action == "" {
 		return fmt.Errorf("%w: missing required resource grant field", ErrInvalidPolicyWrite)
 	}
-	eff := strings.ToUpper(grant.Effect)
-	if eff != authz.EffectAllow && eff != authz.EffectDeny {
+	if grant.SubjectType != authz.SubjectTypeAccount && grant.SubjectType != authz.SubjectTypeGroup {
+		return fmt.Errorf("%w: invalid subject type %q", ErrInvalidPolicyWrite, grant.SubjectType)
+	}
+	if err := domain.ValidatePermissionRule(grant.Action); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidPolicyWrite, err)
+	}
+	if grant.StartsAt != nil && grant.ExpiresAt != nil && grant.ExpiresAt.Before(*grant.StartsAt) {
+		return fmt.Errorf("%w: grant expires_at before starts_at", ErrInvalidPolicyWrite)
+	}
+	eff := authz.Effect(strings.ToUpper(strings.TrimSpace(string(grant.Effect))))
+	if !eff.Valid() {
 		return fmt.Errorf("%w: invalid grant effect %q", ErrInvalidPolicyWrite, grant.Effect)
+	}
+	if len(grant.ConstraintJSON) > 0 {
+		if _, err := parseConstraint(e.lookupConstraint(grant.ResourceType), grant.ResourceType, []string{grant.Action}, grant.ConstraintJSON); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidPolicyWrite, err)
+		}
 	}
 	realmObj, err := tx.GetRealm(ctx, grant.RealmID)
 	if err != nil {
@@ -254,8 +286,11 @@ func (e *Engine) ValidateGrantWrite(
 			return err
 		}
 		if e.registry.IsPlatformReserved(grant.Action) || !PatternCoversAny(realmObj.Boundary, grant.Action) {
-			return ErrPlatformReservedPermission
+			return domain.ErrPlatformReservedPermission
 		}
+	}
+	if eff != authz.EffectAllow {
+		return nil
 	}
 	return e.CheckAntiEscalationStrict(ctx, tx, actor, grant.ScopeID, []string{grant.Action})
 }
@@ -285,7 +320,7 @@ func (e *Engine) CheckAntiEscalationStrict(
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	now := e.nowTime()
 	accountCache := make(map[accountCacheKey]*domainid.Account, 1)
 
 	for _, pat := range patterns {
@@ -344,6 +379,10 @@ func (e *Engine) actorCoversWildcard(
 	if !PatternCoversAny(realmObj.Boundary, targetPattern) {
 		return fmt.Errorf("%w: actor realm boundary does not cover %s", ErrPrivilegeEscalation, targetPattern)
 	}
+	if actor.CredentialKind == domainid.AuthenticatedClientCredentials &&
+		(actor.Ceiling == nil || !actor.Ceiling.ExactScope) {
+		return fmt.Errorf("%w: machine credential requires an exact ceiling", ErrPrivilegeEscalation)
+	}
 	if actor.Ceiling != nil {
 		if !snap.credentialScopeAllows(actor.Ceiling, targetNode) {
 			return fmt.Errorf("%w: scope %q outside actor credential ceiling", ErrPrivilegeEscalation, scopeID)
@@ -384,37 +423,31 @@ func (e *Engine) actorCoversWildcard(
 			if !rsOK || !scope.IsWithinSubtree(node.Path, roleScope.Path) {
 				continue
 			}
-			if len(role.raw.AllowedScopeKinds) > 0 && !slices.Contains(role.raw.AllowedScopeKinds, string(node.Kind)) {
+			if len(role.raw.AllowedScopeKinds) > 0 && !slices.Contains(role.raw.AllowedScopeKinds, node.Kind) {
 				continue
 			}
-			visited := map[string]bool{}
-			curID := role.raw.ID
-			for curID != "" && !visited[curID] {
-				visited[curID] = true
-				cr, ok := snap.rolesByID[curID]
-				if !ok || cr.raw.SystemRealmOnly != realmObj.System || (cr.raw.RealmID != "" && cr.raw.RealmID != realmObj.ID) {
-					break
-				}
+			var denyErr error
+			snap.walkRoleChain(nil, role.raw.ID, node.Path, realmObj.System, realmObj.ID, func(cr compiledRole) bool {
 				if cr.condErr != nil {
 					for pat, eff := range cr.raw.Rules {
-						if strings.EqualFold(eff, authz.EffectDeny) && PatternsOverlap(pat, targetPattern) {
-							return fmt.Errorf("%w: actor has overlapping fail-closed DENY for %s", ErrPrivilegeEscalation, targetPattern)
+						if strings.EqualFold(string(eff), string(authz.EffectDeny)) && PatternsOverlap(pat, targetPattern) {
+							denyErr = fmt.Errorf("%w: actor has overlapping fail-closed DENY for %s", ErrPrivilegeEscalation, targetPattern)
+							return false
 						}
 					}
-					curID = cr.raw.InheritsFrom
-					continue
+					return true
 				}
 				if cr.condition != nil {
 					matched, _ := cr.condition.Evaluate(evalCtx.get())
 					if !matched {
-						curID = cr.raw.InheritsFrom
-						continue
+						return true
 					}
 				}
 				for _, r := range cr.rules {
 					if r.isDeny {
 						if PatternsOverlap(r.pattern, targetPattern) {
-							return fmt.Errorf("%w: actor has overlapping DENY %s for %s", ErrPrivilegeEscalation, r.pattern, targetPattern)
+							denyErr = fmt.Errorf("%w: actor has overlapping DENY %s for %s", ErrPrivilegeEscalation, r.pattern, targetPattern)
+							return false
 						}
 					} else if r.isAllow {
 						if PatternCovers(r.pattern, targetPattern) {
@@ -422,7 +455,10 @@ func (e *Engine) actorCoversWildcard(
 						}
 					}
 				}
-				curID = cr.raw.InheritsFrom
+				return true
+			})
+			if denyErr != nil {
+				return denyErr
 			}
 		}
 	}
@@ -454,7 +490,7 @@ func collectCandidateAllowPatterns(ctx context.Context, tx storage.PolicyStore, 
 			break
 		}
 		for pat, eff := range r.Rules {
-			if strings.EqualFold(eff, authz.EffectAllow) && !seen[pat] {
+			if strings.EqualFold(string(eff), string(authz.EffectAllow)) && !seen[pat] {
 				seen[pat] = true
 				out = append(out, pat)
 			}

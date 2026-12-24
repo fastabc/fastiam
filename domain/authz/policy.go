@@ -7,13 +7,29 @@ import (
 	"time"
 )
 
-const (
-	SubjectTypeAccount = "account"
-	SubjectTypeGroup   = "group"
+// SubjectType distinguishes individual accounts from groups in policy bindings and grants.
+type SubjectType string
 
-	EffectAllow = "ALLOW"
-	EffectDeny  = "DENY"
+// Effect is a policy rule or resource grant verdict ("ALLOW" or "DENY").
+type Effect string
+
+const (
+	SubjectTypeAccount SubjectType = "account"
+	SubjectTypeGroup   SubjectType = "group"
+
+	EffectAllow Effect = "ALLOW"
+	EffectDeny  Effect = "DENY"
 )
+
+// Valid reports whether s is a known SubjectType.
+func (s SubjectType) Valid() bool {
+	return s == SubjectTypeAccount || s == SubjectTypeGroup
+}
+
+// Valid reports whether e is a known Effect.
+func (e Effect) Valid() bool {
+	return e == EffectAllow || e == EffectDeny
+}
 
 // Permission describes a registered capability in module:resource.action format.
 type Permission struct {
@@ -32,12 +48,12 @@ type PolicyRole struct {
 	RealmID           string            `json:"realm_id,omitempty"`
 	ScopeID           string            `json:"scope_id"`
 	SystemRealmOnly   bool              `json:"system_realm_only"`
-	AllowedScopeKinds []string          `json:"allowed_scope_kinds,omitempty"`
+	AllowedScopeKinds []ScopeKind       `json:"allowed_scope_kinds,omitempty"`
 	Name              string            `json:"name"`
 	Description       string            `json:"description,omitempty"`
 	BuiltIn           bool              `json:"built_in"`
 	InheritsFrom      string            `json:"inherits_from,omitempty"`
-	Rules             map[string]string `json:"rules"`
+	Rules             map[string]Effect `json:"rules"`
 	ConditionJSON     string            `json:"condition_json,omitempty"`
 	CreatedAt         time.Time         `json:"created_at"`
 	UpdatedAt         time.Time         `json:"updated_at"`
@@ -52,17 +68,17 @@ func (r PolicyRole) Clone() PolicyRole {
 
 // PolicyBinding assigns a PolicyRole to an account or group at a ScopeNode within a Realm.
 type PolicyBinding struct {
-	ID          string     `json:"id"`
-	ScopeID     string     `json:"scope_id"`
-	RealmID     string     `json:"realm_id"`
-	SubjectType string     `json:"subject_type"`
-	SubjectID   string     `json:"subject_id"`
-	RoleID      string     `json:"role_id"`
-	Inheritable bool       `json:"inheritable"`
-	StartsAt    *time.Time `json:"starts_at,omitempty"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
-	Reason      string     `json:"reason,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
+	ID          string      `json:"id"`
+	ScopeID     string      `json:"scope_id"`
+	RealmID     string      `json:"realm_id"`
+	SubjectType SubjectType `json:"subject_type"`
+	SubjectID   string      `json:"subject_id"`
+	RoleID      string      `json:"role_id"`
+	Inheritable bool        `json:"inheritable"`
+	StartsAt    *time.Time  `json:"starts_at,omitempty"`
+	ExpiresAt   *time.Time  `json:"expires_at,omitempty"`
+	Reason      string      `json:"reason,omitempty"`
+	CreatedAt   time.Time   `json:"created_at"`
 }
 
 // Clone returns a deep copy of PolicyBinding.
@@ -79,10 +95,10 @@ type ResourceGrant struct {
 	RealmID        string          `json:"realm_id"`
 	ResourceType   string          `json:"resource_type"`
 	ResourceID     string          `json:"resource_id"`
-	SubjectType    string          `json:"subject_type"`
+	SubjectType    SubjectType     `json:"subject_type"`
 	SubjectID      string          `json:"subject_id"`
 	Action         string          `json:"action"`
-	Effect         string          `json:"effect"`
+	Effect         Effect          `json:"effect"`
 	ConstraintJSON json.RawMessage `json:"constraint_json,omitempty"`
 	StartsAt       *time.Time      `json:"starts_at,omitempty"`
 	ExpiresAt      *time.Time      `json:"expires_at,omitempty"`

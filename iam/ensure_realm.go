@@ -16,16 +16,12 @@ import (
 // EnsureRealmOnTx creates a requested business realm if absent. An existing
 // but different configuration is a conflict, not an implicit edit or activation.
 func (r *RealmRegistry) EnsureRealmOnTx(ctx context.Context, tx storage.Store, spec domainid.RealmSpec) (domainid.Realm, bool, error) {
-	candidate, err := buildBusinessRealm(spec)
+	candidate, err := r.buildBusinessRealm(spec)
 	if err != nil {
 		return domainid.Realm{}, false, err
 	}
-	node, err := tx.GetScopeNode(ctx, candidate.RootScopeID)
-	if err != nil {
+	if err := verifyActiveRootScopeOnTx(ctx, tx, candidate.RootScopeID); err != nil {
 		return domainid.Realm{}, false, err
-	}
-	if node.DeletedAt != nil {
-		return domainid.Realm{}, false, domain.ErrNotFound
 	}
 	existing, err := tx.GetRealm(ctx, candidate.ID)
 	if err == nil {

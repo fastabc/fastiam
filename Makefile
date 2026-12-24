@@ -1,8 +1,8 @@
-.PHONY: check-zero-deps check-no-reverse-deps vet-all test-root test-submodules test-all tidy
+.PHONY: check-zero-deps check-no-reverse-deps check-contracts check-release-manifests test-release-dryrun vet-all test-root test-submodules test-all tidy
 
 GOPROXY ?= https://proxy.golang.org,direct
 GOPRIVATE ?= github.com/fastabc/*
-SUBMODULES := $(patsubst %/go.mod,%,$(wildcard */go.mod */*/go.mod */*/*/go.mod))
+SUBMODULES := $(patsubst %/go.mod,%,$(wildcard */go.mod */*/go.mod */*/*/go.mod */*/*/*/go.mod))
 
 check-zero-deps:
 	@set -eu; \
@@ -17,6 +17,19 @@ check-no-reverse-deps:
 	@set -eu; deps="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -mod=readonly -deps -test ./...)"; \
 	if printf '%s\n' "$$deps" | grep -E '^github\.com/fastabc/(fastmesh|fastworkq|fastui|fastcert|fastdash|fastgate)(/|$$)'; then \
 		echo "ERROR: forbidden reverse dependency" >&2; exit 1; fi
+
+check-contracts:
+	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go vet ./httpapi/identity/testdata/fastui
+	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go build -o /dev/null ./httpapi/identity/testdata/fastui
+	python3 -m json.tool api/openapi/v1/identity.json > /dev/null
+	python3 -m json.tool api/openapi/v1/pdp.json > /dev/null
+	python3 -m json.tool api/openapi/v1/admin.json > /dev/null
+
+check-release-manifests:
+	./scripts/check-release-manifests.sh
+
+test-release-dryrun:
+	./scripts/test-release-dryrun.sh
 
 vet-all:
 	GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go vet ./...

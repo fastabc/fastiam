@@ -12,30 +12,32 @@ The root module (`github.com/fastabc/fastiam`, Go `1.25.0+`) has **zero third-pa
 
 ## Highlights
 
-- **Dual-Mode Facades**: Use `NewSingleRealm` for single-tenant applications or `NewMultiRealm` for full multi-realm isolation with custom `ScopeSchema`, `ScopeAnchorGuard`, `RealmUpdateGuard`, and `SessionBindingResolver`.
-- **Realm & Scope Isolation**: Isolated realms with retirement ID reservation, arbitrary-depth materialized-path Typed Scope Trees, soft-delete recycle bin, and transactional anchor guards.
-- **6-Step RBAC + ABAC Policy Engine**: Compiled read-only snapshots keyed by monotonic `PolicyVersion` with coalesced singleflight rebuilds, inverted subject indexes, bounded AST conditions (`depth <= 16`, `nodes <= 128`, fail-closed on malformed rules), `ResourceConstraint` SPI, wildcard anti-escalation checks, `DryRun` impact analysis, and `EvalSession` batch evaluation.
+- **Dual-Mode Facades**: Use `NewSingleRealm` for single-tenant applications or `NewMultiRealm` for full multi-realm isolation with custom `ScopeSchema`, `ScopeAnchorGuard`, `RealmUpdateGuard`, `SessionBindingResolver`, `ClientGrantResolver`, `Tracer`, and `Coordinator`.
+- **Pure Domain Contracts (`domain/`)**: Zero `net/http` dependency in `domain/...`; strongly typed enums (`SubjectType`, `Effect`, `CredentialType`, `ScopeKind`, `ClientKind`, `IdPKind`, `AdminState`) with host-agnostic `ClientCredentialsGrant` (`Audience` + `Attributes`).
+- **Realm & Scope Isolation**: Isolated realms with retirement ID reservation, arbitrary-depth materialized-path Typed Scope Trees (700-byte path bound enforced on create and move), soft-delete recycle bin with `deletedEpoch` restore isolation, and transactional anchor guards.
+- **6-Step RBAC + ABAC Policy Engine (`policy/`)**: Compiled read-only snapshots keyed by monotonic `PolicyVersion` with `fastkit/syncx.Singleflight` coalesced rebuilds, `coord.RevisionBroadcaster` cluster invalidation (`StartRevisionSync`), inverted subject indexes, bounded AST conditions (`depth <= 16`, `nodes <= 128`, `fastkit/ruleset.IPSet` CIDR evaluation, fail-closed on NaN/Inf/malformed rules), `ResourceConstraint` SPI, wildcard anti-escalation checks, `DryRun` impact analysis, `CheckDecisionsOnSnapshot` (zero-trace PDP fast path), and `EvalSession`.
 - **Identity & Auth Primitives (`authkit/`)**:
-  - `password`: `PBKDF2Hasher`, `CompositeHasher` (zero-reset multi-algorithm verification and optional login rehash), complexity `Policy`, and `DomainTokenPolicy` over `fastkit/cryptox.TokenRing`.
-  - `totp`: RFC 6238 constant-time ±1 step verification with `matchedStep` replay protection (90s limiter window) and recovery codes.
-  - `oauth2`: 52 built-in third-party OAuth2/OIDC presets aligned with `github.com/golang/oauth2` (ordered by global adoption, plus generic `oidc` / `custom`), inspectable configuration & parameter key catalog (`PresetCatalog` / `IdPService.OAuthProviderCatalog`), OIDC Discovery, JWKS verification (RSA/ECDSA/Ed25519), and PKCE S256 using `fastkit/netx/ssrf` outbound protection, `fastkit/errx` secret-safe error wrapping, and `fastkit/iox` + `fastkit/jsonx` bounded single-value decoding. See [docs/oauth-providers.md](./docs/oauth-providers.md).
-  - `ldap`: Pure-stdlib LDAPv3 / Active Directory BER client with TLS and StartTLS.
+  - `password`: `PBKDF2Hasher` (bounded `MaxPasswordBytes`, configurable hash vs verify iteration floors), `CompositeHasher` (zero-reset multi-algorithm verification and optional login rehash), and complexity `Policy`.
+  - `totp`: RFC 6238 constant-time ±1 step verification with 128-bit minimum secret entropy, `matchedStep` replay protection (90s limiter window), and single-source recovery code generation/normalization.
+  - `oauth2` & `oauth2/catalog`: 52 built-in third-party OAuth2/OIDC presets aligned with `github.com/golang/oauth2` (plus generic `oidc` / `custom`), pluggable `Driver` SPI (`WithDriver`), bilingual parameter catalog in `authkit/oauth2/catalog`, singleflight TTL-cached OIDC Discovery & JWKS verification (RSA/ECDSA/Ed25519 with strict `azp`/`crit`/`typ`/`nonce` checks), PKCE S256 via `fastkit/cryptox.RandomBase64URL`, and fail-closed `fastkit/netx/ssrf` outbound protection (`AllowLoopback: false` by default). See [docs/oauth-providers.md](./docs/oauth-providers.md).
+  - `ldap`: Pure-stdlib LDAPv3 / Active Directory BER client with `fastkit/netx/ssrf` dialing, TLS/StartTLS buffered-byte injection protection, and 1 MiB progressive BER decoding.
   - `ipfilter`: Fail-closed CIDR/IP allowlist delegating interval matching to `fastkit/ruleset.IPSet`.
-- **Security-First Session & Account Flows (`iam/`)**: HTTPS `__Host-` session cookies with no fallback to unprefixed names, `LockAccountForLogin` TOCTOU guard, single-use atomic Step-Up proofs (`GetAndDelete`), per-realm OIDC IdP with PKCE S256 and `client_credentials`, invitation CAS transitions, and `fastkit/cryptox.SecretBox` encryption at rest.
-- **Fail-Closed PDP (`pdp/`)**: Transport-neutral `DecisionService` (`Check`, atomic `BatchCheck` 1..200, `AtLeastRevision`), single-snapshot `StoreTokenAuthenticator` (prevents single-connection SQLite deadlocks), and pure `net/http` mTLS handler (`/api/v1/pdp/{check,batch-check,forward}`) extracting SPIFFE URIs strictly from TLS 1.3 `VerifiedChains`.
-- **Clean Storage Ports (`store/`)**: 12 cohesive IAM ports (`TxManager`, `RealmStore`, `ClientStore`, `IdPStore`, `DirectoryStore`, `CredentialStore`, `SessionStore`, `AuthTokenStore`, `InvitationStore`, `ScopeStore`, `PolicyStore`, `AuditStore`) with configurable `TableOptions{Prefix}` (default `"iam_"`), transactional `store/memory`, versioned `store/kv` (with `Watch` invalidation), and a shared `store/storetest` conformance suite.
-- **Pure `net/http` Middleware & Handlers (`httpapi/`)**: `Authenticate`, `RequirePermission`, `RequireAny`, `CSRF` (`Sec-Fetch-Site` + strict `fastkit/httpx.ParseOrigin` / `fastkit/netx.ParseAuthority` or token), `StepUp`, and mountable identity endpoints (including authenticated OAuth account linking/unlinking with lockout protection).
+- **Security-First Session & Account Flows (`iam/`)**: Unified `iam/token_policy.go` (`iam_*` token prefixes), `[]byte` signing/encryption secrets, HTTPS `__Host-` session cookies with no fallback, `LockAccountForLogin` TOCTOU guard (with atomic login rehash and timing dummy hash), rate-limited single-use Step-Up proofs (`GetAndDelete`), per-realm OIDC IdP with atomic PKCE S256 code exchange and `client_credentials`, transactional audit recording for auth/realm/client/IdP mutations, and `fastkit/cryptox.SecretBox` encryption at rest.
+- **Fail-Closed PDP (`pdp/`, `pdp/grpcpdp`, `api/gen/authzv1`, `sdk/pdpclient`)**: Transport-neutral `DecisionService` (`Check`, atomic `BatchCheck` 1..200, `AtLeastRevision`), `ObserveDecider` post-fence metrics/tracing, single-snapshot `StoreTokenAuthenticator`, pure `net/http` mTLS handler (`/api/v1/pdp/{check,batch-check,forward}`), and symmetrical wire decoupling where `pdp/grpcpdp` and `sdk/pdpclient` depend only on `api/gen/authzv1`.
+- **Clean Storage & Coordinator Ports (`store/`, `coord/`)**: 12 cohesive IAM ports with enhanced `TableOptions` (`Prefix` auto trailing `_`, `NoPrefix`, PostgreSQL `Schema`), lock-free CoW `store/memory`, Watch-synced O(1) indexed `store/kv` with key-set CAS (`kv.Open` / `kv.ValidatePrefix`), driver-free `store/gorm` (PostgreSQL, MySQL, MariaDB, TiDB, SQLite), `coord/memory` & `coord/redis` (`UniversalClient` + Pub/Sub), plus shared `store/storetest` and `coord/coordtest` conformance suites.
+- **Pure `net/http` Middleware & Handlers (`httpapi/`)**: `Authenticate` (503 on store error, 401 on credential rejection), `RequirePermission`, `RequireAny`, `CSRF` / `NewCSRF` (scheme-checked same-origin + `AllowedOrigins` + double-submit token), `StepUp`, and mountable `/auth/*` identity endpoints.
 
 ## Module Layout
 
 | Module | Import Path | Purpose |
 | --- | --- | --- |
 | Root | `github.com/fastabc/fastiam` | Zero-third-party-dep IAM core, `authkit`, `coord`, `store/{memory,kv,storetest}`, `scope`, `policy`, `iam`, `audit`, `pdp`, `httpapi` |
+| Authz Wire | `github.com/fastabc/fastiam/api/gen/authzv1` | Protobuf & gRPC wire stubs shared symmetrically by `pdp/grpcpdp` and `sdk/pdpclient` |
 | Argon2id | `github.com/fastabc/fastiam/hasher/argon2` | PHC `$argon2id$v=19$...` password hasher implementing `password.Hasher` |
-| GORM Store | `github.com/fastabc/fastiam/store/gorm` | 18-table SQL backend with dynamic `TableOptions{Prefix}` and dialect migrations |
-| Redis Coord | `github.com/fastabc/fastiam/coord/redis` | Distributed `EphemeralStore`, Lua-atomic `Limiter`, and `RevisionBroadcaster` |
+| GORM Store | `github.com/fastabc/fastiam/store/gorm` | Driver-free 18-table SQL backend with `TableOptions` (`Schema`/`Prefix`/`NoPrefix`) and multi-dialect migrations |
+| Redis Coord | `github.com/fastabc/fastiam/coord/redis` | Distributed `EphemeralStore`, Lua-atomic `Limiter`, and Pub/Sub `RevisionBroadcaster` (`UniversalClient`) |
 | PDP Client | `github.com/fastabc/fastiam/sdk/pdpclient` | Zero-server-dep HTTP/gRPC mTLS client + `Guard` (`ModeLocal` / `ModeShadow` / `ModeEnforce`) |
-| gRPC PDP | `github.com/fastabc/fastiam/pdp/grpc` | TLS 1.3 mTLS SPIFFE gRPC server wrapping `pdp.DecisionService` |
+| gRPC PDP | `github.com/fastabc/fastiam/pdp/grpcpdp` | TLS 1.3 mTLS SPIFFE gRPC server wrapping `pdp.DecisionService` (zero `sdk/pdpclient` dependency) |
 
 ## Quickstart
 
@@ -105,37 +107,59 @@ func main() {
 }
 ```
 
-## KV storage and upgrades
+## Storage Prefixing & Namespace Isolation
 
-Use a dedicated prefix for each store. This example imports `github.com/fastabc/fastiam/store/kv` as `kv`.
+### SQL (`store/gorm`)
+
+`store/gorm` imports zero concrete SQL drivers; hosts supply their own GORM dialector (`postgres`, `mysql`, `sqlite`, etc.) and configure table isolation via `store.TableOptions`:
 
 ```go
-st := kv.NewStore(kv.NewMemoryBackend(), kv.WithPrefix("app/iam"))
+// 1. Table prefix (trailing "_" appended automatically: "app_auth" -> "app_auth_realms")
+st, err := gormstore.New(db, gormstore.Options{
+	Dialect: "postgres",
+	Tables:  store.TableOptions{Prefix: "app_auth"},
+})
+
+// 2. Dedicated PostgreSQL schema without table prefix ("iam"."realms", auto-creates schema on Migrate)
+st, err = gormstore.New(db, gormstore.Options{
+	Dialect: "postgres",
+	Tables:  store.TableOptions{Schema: "iam", NoPrefix: true},
+})
 ```
 
-Custom `kv.Backend` implementations must now provide `CommitCAS(ctx context.Context, prefix string, expected map[string]int64, changes map[string][]byte) error`. `List` must return a consistent prefix snapshot. In one transaction, compare all full keys and versions, including additions and removals, then apply the complete batch including the policy revision. A nil value deletes a key. Reject writes outside the prefix. Return `domain.ErrConflict` for stale snapshots. On error publish no writes or events. The store never retries callbacks.
+Non-empty `Schema` is rejected fail-closed with `domain.ErrInvalid` on dialects without SQL schema support (SQLite, MySQL, MariaDB, TiDB). Migrations record state in `_<prefix>migrations` and seamlessly adopt legacy `_<prefix>iam_migrations` tables on upgrade.
 
-Stop old writers before upgrading. Record keys are unchanged. Protect KV data and `ExportRecords` as sensitive storage. Older records may lack credential hashes, login counters or encrypted provider settings. Restore missing data from a trusted backup or reset affected credentials, reissue tokens and reconfigure providers as needed. The upgrade cannot recover omitted fields.
+### KV (`store/kv`)
 
-`WatchRevisions` takes a policy revision, distinct from the backend event cursor. If a slow reader's stream closes, reconnect using the last received revision to catch up to the latest stored value.
+Use `kv.Open` (which validates prefixes via `kv.ValidatePrefix`) to mount multiple isolated or nested namespaces (e.g. `"prod/app-a/iam/"` and `"prod/app-a/"`) with zero CAS interference:
+
+```go
+st, err := kv.Open(kv.NewMemoryBackend(), kv.WithPrefix("prod/app/iam"))
+```
+
+Custom `kv.Backend` implementations provide a minimal 5-method SPI (`Get`, `List`, `CommitCAS`, `Watch`, `Close`). `CommitCAS(ctx, prefix, expected, changes)` compares only the full keys present in `expected`, atomically applies `changes` (nil deletes), rejects keys outside `prefix`, and returns `domain.ErrConflict` on stale key versions. Hot lookups (`GetSessionByTokenHash`, `GetCredentialBySecretHash`) and append-only audit/login writes execute in O(1) directly against the backend without full-prefix replay.
 
 ## Security Invariants
 
-- Account self-service under `/auth` requires a human session for logout, sessions, PATs, MFA and step-up. `GET /auth/me` also accepts supported bearer credentials. `AuthService.RevokeOwnCredential` restricts revocation to the caller's sessions and PATs. Missing, foreign and wrong-type targets all return HTTP 403.
-- Use `WithPolicyTx` or `WithPolicyFence` for policy changes. `UpdateGroup` preserves members for nil `MemberIDs` and clears them for an empty slice. Bindings and grants are active from the start time until just before expiry. Snapshot errors discard authorization results.
-- **Realm isolation**: Tokens are HMAC-domain-separated per realm and credential kind; PDP checks enforce `client.RealmID != "" && principal.RealmID == client.RealmID`.
-- **Immediate revocation**: Account enabled/locked/expired state is never cached across requests; policy updates advance a monotonic `PolicyVersion` fence.
-- **HTTPS cookie & CSRF hygiene**: HTTPS requests strictly require `__Host-` session cookies without falling back to unprefixed names; cookie-authenticated writes enforce same-origin or CSRF validation.
-- **Replay & TOCTOU defense**: TOTP codes are deduplicated over the 90-second ±1 step window via atomic limiter keys; logins re-verify account state and credential hashes under `LockAccountForLogin`.
+- **Self-service & CSRF**: Account self-service under `/auth` requires an active human session (checked for expiry, `IdleTimeoutSeconds`, and session binding). `GET /auth/me` accepts supported authenticated credentials. HTTPS strictly requires `__Host-` session cookies with no fallback; cookie-authenticated writes enforce scheme-checked same-origin or `AllowedOrigins` / double-submit CSRF validation.
+- **Realm isolation**: Tokens are HMAC-domain-separated per realm and credential kind (`iam_*` prefixes); storage queries unconditionally scope by `realm_id`; PDP checks enforce `client.RealmID != "" && principal.RealmID == client.RealmID`.
+- **Immediate revocation**: Account state is never cached across requests; policy mutations advance a monotonic `PolicyVersion` fence broadcast via `coord.RevisionBroadcaster`.
+- **Replay & TOCTOU defense**: TOTP codes are deduplicated over the 90s ±1 step window via atomic limiter keys; logins and password rehashes re-verify account state and credential hashes under `LockAccountForLogin`.
 - **Fail-closed PDP**: Errors, timeouts, lagging revisions (`revision < AtLeastRevision`), invalid certificates, or forged headers never produce `ALLOW`.
 
-## Development
+## Development & Releasing
 
 ```bash
 make check-zero-deps
 make check-no-reverse-deps
+make check-contracts
+make check-release-manifests
+make vet-all
 make test-all
+make test-release-dryrun
 ```
+
+See [CHANGELOG.md](./CHANGELOG.md) for `v0.2.0` migration notes and [docs/releasing.md](./docs/releasing.md) for the multi-module release workflow.
 
 ## License
 

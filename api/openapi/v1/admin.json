@@ -1,43 +1,436 @@
 {
   "openapi": "3.1.0",
+  "x-fastiam-host-contract": true,
   "info": {
-    "title": "fastiam Admin API",
-    "version": "0.1.0-alpha.1"
+    "title": "fastiam Host Admin BFF API Contract",
+    "version": "0.2.0",
+    "description": "Canonical Host BFF Admin API contract consumed by @fastabc/plugin-iam (fastui/plugins/plugin-iam/src/api.ts). fastiam is an embedded Go library and does not mount these administrative HTTP routes directly; host applications implement this contract on top of fastiam's Go services (iam, scope, policy, audit) with header-based (X-FastUI-Realm) or path-based (/realms/{realmId}) realm routing and host-enforced authorization."
+  },
+  "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+  "components": {
+    "securitySchemes": {
+      "sessionCookie": { "type": "apiKey", "in": "cookie", "name": "__Host-iam_system_session" },
+      "bearerAuth": { "type": "http", "scheme": "bearer" }
+    },
+    "parameters": {
+      "ID": { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } },
+      "RealmHeader": { "name": "X-FastUI-Realm", "in": "header", "required": false, "schema": { "type": "string" } },
+      "StepUpHeader": { "name": "X-FastIAM-Step-Up", "in": "header", "required": false, "schema": { "type": "string" } },
+      "Limit": { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } },
+      "Offset": { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+      "Query": { "name": "q", "in": "query", "schema": { "type": "string" } }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["code", "error"],
+        "properties": { "code": { "type": "string" }, "error": { "type": "string" } }
+      },
+      "IAMUser": {
+        "type": "object",
+        "required": ["id", "email", "display_name", "admin_state"],
+        "properties": {
+          "id": { "type": "string" },
+          "email": { "type": "string" },
+          "display_name": { "type": "string" },
+          "admin_state": { "type": "string" },
+          "effective_status": { "type": "string" },
+          "kind": { "type": "string", "enum": ["human", "service"] },
+          "username": { "type": "string" },
+          "mfa_enabled": { "type": "boolean" },
+          "locked_until": { "type": "string", "format": "date-time" },
+          "attributes": { "type": "object", "additionalProperties": { "type": "string" } },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "IAMGroup": {
+        "type": "object",
+        "required": ["id", "name", "scope_id"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "scope_id": { "type": "string" },
+          "scope_name": { "type": "string" },
+          "parent_id": { "type": "string" },
+          "description": { "type": "string" },
+          "member_ids": { "type": "array", "items": { "type": "string" } },
+          "member_count": { "type": "integer" }
+        }
+      },
+      "IAMRole": {
+        "type": "object",
+        "required": ["id", "name", "scope_id", "rules"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "scope_id": { "type": "string" },
+          "realm_id": { "type": "string" },
+          "description": { "type": "string" },
+          "built_in": { "type": "boolean" },
+          "system_realm_only": { "type": "boolean" },
+          "rules": { "type": "object", "additionalProperties": { "type": "string" } },
+          "inherits_from": { "type": "string" },
+          "allowed_scope_kinds": { "type": "array", "items": { "type": "string" } },
+          "condition": { "type": "string" }
+        }
+      },
+      "IAMRoleDryRunResult": {
+        "type": "object",
+        "required": ["impacts"],
+        "properties": {
+          "affected_accounts": { "type": "integer" },
+          "impacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["account_id", "scope_id", "permission", "after"],
+              "properties": {
+                "account_id": { "type": "string" },
+                "account_name": { "type": "string" },
+                "scope_id": { "type": "string" },
+                "permission": { "type": "string" },
+                "before": { "type": "string" },
+                "after": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "IAMBinding": {
+        "type": "object",
+        "required": ["id", "scope_id", "subject_type", "subject_id", "role_id"],
+        "properties": {
+          "id": { "type": "string" },
+          "scope_id": { "type": "string" },
+          "subject_type": { "type": "string" },
+          "subject_id": { "type": "string" },
+          "role_id": { "type": "string" },
+          "inheritable": { "type": "boolean" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "reason": { "type": "string" },
+          "condition": { "type": "string" }
+        }
+      },
+      "IAMGrant": {
+        "type": "object",
+        "required": ["id", "scope_id", "resource_type", "resource_id", "subject_type", "subject_id", "action", "effect"],
+        "properties": {
+          "id": { "type": "string" },
+          "scope_id": { "type": "string" },
+          "resource_type": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "subject_type": { "type": "string" },
+          "subject_id": { "type": "string" },
+          "action": { "type": "string" },
+          "effect": { "type": "string" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "reason": { "type": "string" },
+          "condition": { "type": "string" }
+        }
+      },
+      "IAMAssignmentPreview": {
+        "type": "object",
+        "properties": {
+          "policy_version": { "type": "string" },
+          "descendant_count": { "type": "integer" },
+          "warnings": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "IAMRevokePreview": {
+        "type": "object",
+        "required": ["active_sessions", "active_pats", "active_service_keys", "pending_invitations", "is_last_admin"],
+        "properties": {
+          "active_sessions": { "type": "integer" },
+          "active_pats": { "type": "integer" },
+          "active_service_keys": { "type": "integer" },
+          "pending_invitations": { "type": "integer" },
+          "is_last_admin": { "type": "boolean" }
+        }
+      },
+      "IAMScope": {
+        "type": "object",
+        "required": ["id", "parent_id", "path", "depth", "kind", "slug", "name"],
+        "properties": {
+          "id": { "type": "string" },
+          "parent_id": { "type": "string" },
+          "path": { "type": "string" },
+          "depth": { "type": "integer" },
+          "kind": { "type": "string" },
+          "slug": { "type": "string" },
+          "name": { "type": "string" },
+          "boundary": { "type": "array", "items": { "type": "string" } },
+          "deleted_at": { "type": ["string", "null"], "format": "date-time" }
+        }
+      },
+      "IAMRealm": {
+        "type": "object",
+        "required": ["id", "name", "enabled", "root_scope_id"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "system": { "type": "boolean" },
+          "enabled": { "type": "boolean" },
+          "root_scope_id": { "type": "string" },
+          "boundary": { "type": "array", "items": { "type": "string" } },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "IAMSession": {
+        "type": "object",
+        "required": ["id", "account_id"],
+        "properties": {
+          "id": { "type": "string" },
+          "account_id": { "type": "string" },
+          "account_name": { "type": "string" },
+          "ip": { "type": "string" },
+          "user_agent": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "last_seen_at": { "type": "string", "format": "date-time" },
+          "current": { "type": "boolean" }
+        }
+      },
+      "IAMInvitation": {
+        "type": "object",
+        "required": ["id", "scope_id", "max_uses"],
+        "properties": {
+          "id": { "type": "string" },
+          "account_id": { "type": "string" },
+          "email": { "type": "string" },
+          "scope_id": { "type": "string" },
+          "role_id": { "type": "string" },
+          "max_uses": { "type": "integer" },
+          "used_count": { "type": "integer" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "invite_url": { "type": "string" }
+        }
+      },
+      "IAMClient": {
+        "type": "object",
+        "required": ["id", "name", "client_id", "kind", "enabled"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "client_id": { "type": "string" },
+          "kind": { "type": "string" },
+          "enabled": { "type": "boolean" },
+          "redirect_uris": { "type": "array", "items": { "type": "string" } },
+          "allowed_permissions": { "type": "array", "items": { "type": "string" } },
+          "workload_spiffe_uri": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "IAMIdentityProvider": {
+        "type": "object",
+        "required": ["id", "name", "preset", "enabled"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "preset": { "type": "string" },
+          "kind": { "type": "string" },
+          "enabled": { "type": "boolean" },
+          "client_id": { "type": "string" },
+          "has_secret": { "type": "boolean" },
+          "issuer_url": { "type": "string" },
+          "redirect_url": { "type": "string" },
+          "scopes": { "type": "array", "items": { "type": "string" } },
+          "allowed_domains": { "type": "array", "items": { "type": "string" } },
+          "auto_register": { "type": "boolean" },
+          "default_role_ids": { "type": "array", "items": { "type": "string" } },
+          "public_config": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "IAMRealmAuthPolicyBundle": {
+        "type": "object",
+        "required": ["auth_policy"],
+        "properties": {
+          "auth_policy": { "type": "object" },
+          "session_policy": { "type": "object" }
+        }
+      },
+      "IAMLoginEvent": {
+        "type": "object",
+        "required": ["id", "occurred_at", "identifier", "method", "outcome"],
+        "properties": {
+          "id": { "type": "string" },
+          "occurred_at": { "type": "string", "format": "date-time" },
+          "account_id": { "type": "string" },
+          "identifier": { "type": "string" },
+          "method": { "type": "string" },
+          "ip": { "type": "string" },
+          "outcome": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      },
+      "IAMAuditEvent": {
+        "type": "object",
+        "required": ["id", "occurred_at", "actor_id", "actor_name", "action", "target", "result"],
+        "properties": {
+          "id": { "type": "string" },
+          "occurred_at": { "type": "string", "format": "date-time" },
+          "actor_id": { "type": "string" },
+          "actor_name": { "type": "string" },
+          "action": { "type": "string" },
+          "target": { "type": "string" },
+          "result": { "type": "string" },
+          "detail": { "type": "object", "additionalProperties": true }
+        }
+      },
+      "ExplainResult": {
+        "type": "object",
+        "required": ["allowed", "reason"],
+        "properties": {
+          "allowed": { "type": "boolean" },
+          "reason": { "type": "string" },
+          "trace": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    }
   },
   "paths": {
-    "/api/v1/realms": {
-      "get": { "summary": "List realms", "responses": { "200": { "description": "Realms" } } },
-      "post": { "summary": "Create realm", "responses": { "201": { "description": "Created" } } }
+    "/api/v1/users": {
+      "get": { "operationId": "listUsers", "summary": "Page accounts in realm", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }, { "$ref": "#/components/parameters/Query" }], "responses": { "200": { "description": "Paged users" } } },
+      "post": { "operationId": "createUser", "summary": "Create human or service account", "responses": { "201": { "description": "Created user" } } }
     },
-    "/api/v1/scopes": {
-      "get": { "summary": "List scope nodes", "responses": { "200": { "description": "Scope tree" } } },
-      "post": { "summary": "Create scope node", "responses": { "201": { "description": "Created" } } }
+    "/api/v1/users/{id}": {
+      "patch": { "operationId": "updateUser", "summary": "Update account profile, admin state, or attributes", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated user" } } }
+    },
+    "/api/v1/accounts/{id}/unlock": {
+      "post": { "operationId": "unlockAccount", "summary": "Clear login failure counter and temporary lock", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Unlocked user" } } }
+    },
+    "/api/v1/accounts/{id}/reset-password": {
+      "post": { "operationId": "resetAccountPassword", "summary": "Generate one-time password reset link", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Reset URL payload" } } }
+    },
+    "/api/v1/accounts/{id}/mfa": {
+      "delete": { "operationId": "resetAccountMFA", "summary": "Administratively reset account TOTP MFA", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "MFA reset" } } }
+    },
+    "/api/v1/accounts/{id}/revoke-preview": {
+      "get": { "operationId": "revokeAccountPreview", "summary": "Preview blast radius of revoking all account credentials and sessions", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Revoke preview" } } }
+    },
+    "/api/v1/accounts/{id}/revoke-access": {
+      "post": { "operationId": "revokeAccountAccess", "summary": "Revoke all active sessions, PATs, service keys, and pending invitations (requires Step-Up)", "parameters": [{ "$ref": "#/components/parameters/ID" }, { "$ref": "#/components/parameters/StepUpHeader" }], "responses": { "204": { "description": "Access revoked" }, "403": { "description": "Step-up verification required" } } }
+    },
+    "/api/v1/groups": {
+      "get": { "operationId": "listGroups", "summary": "List groups in realm", "responses": { "200": { "description": "Groups" } } },
+      "post": { "operationId": "createGroup", "summary": "Create group", "responses": { "201": { "description": "Created group" } } }
+    },
+    "/api/v1/groups/{id}": {
+      "patch": { "operationId": "updateGroup", "summary": "Update group metadata or parent", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated group" } } },
+      "delete": { "operationId": "deleteGroup", "summary": "Delete group", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
+    },
+    "/api/v1/groups/{id}/members": {
+      "get": { "operationId": "listGroupMembers", "summary": "List group members", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Group members" } } },
+      "post": { "operationId": "addGroupMembers", "summary": "Add accounts to group", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Added" } } },
+      "delete": { "operationId": "removeGroupMembers", "summary": "Remove accounts from group", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Removed" } } }
     },
     "/api/v1/roles": {
-      "get": { "summary": "List policy roles", "responses": { "200": { "description": "Roles" } } },
-      "post": { "summary": "Create or update policy role", "responses": { "200": { "description": "Saved" } } }
+      "get": { "operationId": "listRoles", "summary": "List policy roles", "responses": { "200": { "description": "Roles" } } },
+      "post": { "operationId": "createRole", "summary": "Create policy role", "responses": { "201": { "description": "Created role" } } }
+    },
+    "/api/v1/roles/{id}": {
+      "patch": { "operationId": "updateRole", "summary": "Update policy role", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated role" } } },
+      "delete": { "operationId": "deleteRole", "summary": "Delete policy role", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
+    },
+    "/api/v1/roles/dry-run": {
+      "post": { "operationId": "dryRunRole", "summary": "Simulate permission impact of role changes before committing", "responses": { "200": { "description": "Dry-run impact report" } } }
+    },
+    "/api/v1/permissions/tree": {
+      "get": { "operationId": "listPermissionTree", "summary": "List host-registered permission taxonomy tree", "responses": { "200": { "description": "Permission tree" } } }
     },
     "/api/v1/bindings": {
-      "get": { "summary": "Page policy bindings", "responses": { "200": { "description": "Bindings" } } },
-      "post": { "summary": "Create policy binding", "responses": { "201": { "description": "Created" } } }
+      "get": { "operationId": "listBindings", "summary": "Page policy bindings", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }], "responses": { "200": { "description": "Paged bindings" } } },
+      "post": { "operationId": "createBinding", "summary": "Create policy binding with optional optimistic PolicyVersion check", "responses": { "201": { "description": "Created binding" } } }
+    },
+    "/api/v1/bindings/preview": {
+      "post": { "operationId": "previewBinding", "summary": "Preview policy binding blast radius", "responses": { "200": { "description": "Assignment preview" } } }
+    },
+    "/api/v1/bindings/{id}": {
+      "delete": { "operationId": "deleteBinding", "summary": "Delete policy binding", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
     },
     "/api/v1/grants": {
-      "get": { "summary": "Page resource grants", "responses": { "200": { "description": "Grants" } } },
-      "post": { "summary": "Create resource grant", "responses": { "201": { "description": "Created" } } }
+      "get": { "operationId": "listGrants", "summary": "Page resource grants", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }], "responses": { "200": { "description": "Paged grants" } } },
+      "post": { "operationId": "createGrant", "summary": "Create resource grant with optional optimistic PolicyVersion check", "responses": { "201": { "description": "Created grant" } } }
     },
-    "/api/v1/audit": {
-      "get": { "summary": "Query operational audit events", "responses": { "200": { "description": "Audit events" } } }
+    "/api/v1/grants/preview": {
+      "post": { "operationId": "previewGrant", "summary": "Preview resource grant impact", "responses": { "200": { "description": "Assignment preview" } } }
+    },
+    "/api/v1/grants/{id}": {
+      "delete": { "operationId": "deleteGrant", "summary": "Delete resource grant", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
+    },
+    "/api/v1/scopes": {
+      "get": { "operationId": "listScopes", "summary": "List scope tree nodes and optional ScopeSchema", "responses": { "200": { "description": "Scope tree" } } },
+      "post": { "operationId": "createScope", "summary": "Create scope node", "responses": { "201": { "description": "Created scope" } } }
+    },
+    "/api/v1/scopes/{id}": {
+      "patch": { "operationId": "updateScope", "summary": "Update scope name or permission boundary", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated scope" } } },
+      "delete": { "operationId": "deleteScope", "summary": "Soft-delete scope subtree", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Soft-deleted" } } }
+    },
+    "/api/v1/scopes/{id}/move": {
+      "patch": { "operationId": "moveScope", "summary": "Move scope subtree to a new parent", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Moved scope" } } }
+    },
+    "/api/v1/scopes/{id}/restore": {
+      "post": { "operationId": "restoreScope", "summary": "Restore soft-deleted scope subtree", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Restored scope" } } }
+    },
+    "/api/v1/scopes/{id}/purge": {
+      "delete": { "operationId": "purgeScope", "summary": "Permanently purge soft-deleted scope subtree", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Purged" } } }
+    },
+    "/api/v1/realms": {
+      "get": { "operationId": "listRealms", "summary": "List realms", "responses": { "200": { "description": "Realms" } } },
+      "post": { "operationId": "createRealm", "summary": "Create realm", "responses": { "201": { "description": "Created realm" } } }
+    },
+    "/api/v1/realms/{id}": {
+      "patch": { "operationId": "updateRealm", "summary": "Update realm configuration, boundary, or policies", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated realm" } } }
+    },
+    "/api/v1/sessions": {
+      "get": { "operationId": "listAdminSessions", "summary": "Page realm sessions", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }], "responses": { "200": { "description": "Paged sessions" } } }
+    },
+    "/api/v1/sessions/{id}": {
+      "delete": { "operationId": "revokeAdminSession", "summary": "Administratively revoke a session", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Revoked" } } }
+    },
+    "/api/v1/invitations": {
+      "get": { "operationId": "listInvitations", "summary": "Page realm invitations", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }], "responses": { "200": { "description": "Paged invitations" } } },
+      "post": { "operationId": "createInvitation", "summary": "Issue an account invitation", "responses": { "201": { "description": "Created invitation" } } }
+    },
+    "/api/v1/invitations/{id}": {
+      "delete": { "operationId": "revokeInvitation", "summary": "Revoke an invitation", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Revoked" } } }
+    },
+    "/api/v1/clients": {
+      "get": { "operationId": "listClients", "summary": "List OIDC and SPIFFE workload clients", "responses": { "200": { "description": "Clients" } } },
+      "post": { "operationId": "createClient", "summary": "Register OIDC or workload client", "responses": { "201": { "description": "Created client with one-time secret if confidential" } } }
+    },
+    "/api/v1/clients/{id}": {
+      "patch": { "operationId": "updateClient", "summary": "Update OIDC or workload client", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated client" } } },
+      "delete": { "operationId": "deleteClient", "summary": "Delete client and cascade OAuth codes/tokens", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
+    },
+    "/api/v1/clients/{id}/rotate-secret": {
+      "post": { "operationId": "rotateClientSecret", "summary": "Rotate confidential client secret (requires Step-Up)", "parameters": [{ "$ref": "#/components/parameters/ID" }, { "$ref": "#/components/parameters/StepUpHeader" }], "responses": { "200": { "description": "New client_secret" }, "403": { "description": "Step-up verification required" } } }
     },
     "/api/v1/idps": {
-      "get": { "summary": "List configured realm identity providers", "responses": { "200": { "description": "Identity providers" } } },
-      "post": { "summary": "Create or upsert an OAuth2/OIDC or LDAP identity provider", "responses": { "200": { "description": "Saved identity provider" } } }
+      "get": { "operationId": "listIdPs", "summary": "List configured realm identity providers", "responses": { "200": { "description": "Identity providers" } } },
+      "post": { "operationId": "upsertIdP", "summary": "Create or upsert an OAuth2/OIDC or LDAP identity provider", "responses": { "200": { "description": "Saved identity provider" } } }
     },
     "/api/v1/idps/{id}": {
-      "patch": { "summary": "Update an existing realm identity provider", "responses": { "200": { "description": "Updated identity provider" } } },
-      "delete": { "summary": "Delete a realm identity provider", "responses": { "204": { "description": "Deleted" } } }
+      "patch": { "operationId": "updateIdP", "summary": "Update an existing realm identity provider", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated identity provider" } } },
+      "delete": { "operationId": "deleteIdP", "summary": "Delete a realm identity provider", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
     },
     "/api/v1/idps/presets": {
-      "get": { "summary": "List built-in OAuth2/OIDC provider presets ordered by global popularity with setup instructions and parameter key schemas", "responses": { "200": { "description": "Preset catalog descriptors" } } }
+      "get": { "operationId": "listIdPPresets", "summary": "List built-in OAuth2/OIDC provider presets ordered by global popularity with setup instructions and parameter key schemas", "responses": { "200": { "description": "Preset catalog descriptors" } } }
+    },
+    "/api/v1/auth-policy": {
+      "get": { "operationId": "getAuthPolicy", "summary": "Read realm auth and session policy bundle", "responses": { "200": { "description": "Auth policy bundle" } } },
+      "put": { "operationId": "updateAuthPolicy", "summary": "Update realm auth and session policy bundle", "responses": { "200": { "description": "Updated auth policy bundle" } } }
+    },
+    "/api/v1/login-events": {
+      "get": { "operationId": "listLoginEvents", "summary": "Page realm authentication events", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }, { "$ref": "#/components/parameters/Query" }], "responses": { "200": { "description": "Paged login events" } } }
+    },
+    "/api/v1/audit": {
+      "get": { "operationId": "listAudits", "summary": "Page operational audit events", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }, { "$ref": "#/components/parameters/Query" }], "responses": { "200": { "description": "Paged audit events" } } }
+    },
+    "/api/v1/policy/effective": {
+      "get": { "operationId": "getEffectivePermissions", "summary": "Compute effective allowed permissions for an account in a scope", "responses": { "200": { "description": "Effective permissions" } } }
+    },
+    "/api/v1/policy/explain": {
+      "post": { "operationId": "explainPolicyDecision", "summary": "Run 6-step RBAC+ABAC policy simulation with step trace", "responses": { "200": { "description": "Explain result" } } }
     }
   }
 }

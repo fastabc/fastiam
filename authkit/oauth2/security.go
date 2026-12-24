@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fastabc/fastkit/errx"
@@ -15,6 +17,11 @@ import (
 const (
 	defaultHTTPTimeout = 15 * time.Second
 	maxResponseBytes   = 1 << 20 // 1 MiB
+
+	minMetadataCacheTTL = 1 * time.Minute
+	maxMetadataCacheTTL = 1 * time.Hour
+	defaultMetadataTTL  = 10 * time.Minute
+	jwksRefreshCooldown = 10 * time.Second
 )
 
 var (
@@ -26,29 +33,82 @@ var (
 	ErrRedirectBlocked = errors.New("oauth2: provider HTTP redirect blocked")
 )
 
-func oauthSSRFPolicy(timeout time.Duration, allowPrivateIPs bool) ssrf.Policy {
+// URLPolicyOption configures endpoint URL and outbound HTTP SSRF validation.
+type URLPolicyOption func(*urlPolicyConfig)
+
+type urlPolicyConfig struct {
+	allowPrivateIPs bool
+	allowLoopback   bool
+}
+
+// WithURLAllowPrivateIPs permits RFC1918/ULA private IP addresses for internal corporate IdPs.
+func WithURLAllowPrivateIPs(allow bool) URLPolicyOption {
+	return func(c *urlPolicyConfig) { c.allowPrivateIPs = allow }
+}
+
+// WithURLAllowLoopback permits loopback endpoints (http(s)://127.0.0.1, localhost, [::1]) for local development or testing.
+func WithURLAllowLoopback(allow bool) URLPolicyOption {
+	return func(c *urlPolicyConfig) { c.allowLoopback = allow }
+}
+
+func resolveURLPolicyConfig(opts ...URLPolicyOption) urlPolicyConfig {
+	var cfg urlPolicyConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+func outboundSSRFPolicy(timeout time.Duration, allowPrivateIPs, allowLoopback bool) ssrf.Policy {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
 	}
 	return ssrf.Policy{
-		AllowLoopback:   true,
-		AllowPrivateIPs: allowPrivateIPs,
-		AllowPlainHTTP:  false,
-		Timeout:         timeout,
-		MaxIdleConns:    32,
-		MaxRedirects:    0,
+		AllowLoopback:          allowLoopback,
+		AllowPrivateIPs:        allowPrivateIPs,
+		AllowPlainHTTP:         false,
+		Timeout:                timeout,
+		ResponseHeaderTimeout:  timeout,
+		MaxResponseHeaderBytes: 64 << 10,
+		MaxIdleConns:           32,
+		MaxRedirects:           0,
 	}
 }
 
-// ValidateEndpointURL enforces strict HTTPS-or-loopback OAuth/OIDC URL validation
-// and blocks non-loopback private, link-local, metadata, tunnel, reserved, and unspecified IP literals.
-func ValidateEndpointURL(raw string) error {
-	return ValidateEndpointURLWithOptions(raw, false)
+func redirectSSRFPolicy(allowPrivateIPs bool) ssrf.Policy {
+	// Browser redirect_uri follows RFC 8252 and permits loopback callback addresses.
+	return ssrf.Policy{
+		AllowLoopback:   true,
+		AllowPrivateIPs: allowPrivateIPs,
+		AllowPlainHTTP:  false,
+		Timeout:         defaultHTTPTimeout,
+	}
 }
 
-// ValidateEndpointURLWithOptions validates an OAuth/OIDC URL with optional private-IP allowance.
-func ValidateEndpointURLWithOptions(raw string, allowPrivateIPs bool) error {
-	err := ssrf.ValidateURL(raw, oauthSSRFPolicy(defaultHTTPTimeout, allowPrivateIPs))
+// ValidateEndpointURL enforces strict HTTPS and SSRF checks for outbound OAuth/OIDC provider endpoints.
+// Loopback and private IP destinations are blocked by default unless explicitly permitted via options.
+func ValidateEndpointURL(raw string, opts ...URLPolicyOption) error {
+	cfg := resolveURLPolicyConfig(opts...)
+	return validateOutboundURL(raw, cfg.allowPrivateIPs, cfg.allowLoopback)
+}
+
+func validateOutboundURL(raw string, allowPrivateIPs, allowLoopback bool) error {
+	err := ssrf.ValidateURL(raw, outboundSSRFPolicy(defaultHTTPTimeout, allowPrivateIPs, allowLoopback))
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ssrf.ErrBlockedDestination) {
+		return errx.SafeError(ErrSSRFBlocked.Error(), errors.Join(ErrSSRFBlocked, err))
+	}
+	return errx.SafeError(ErrInvalidEndpointURL.Error(), errors.Join(ErrInvalidEndpointURL, err))
+}
+
+// ValidateRedirectURL validates a browser redirect_uri following RFC 8252 (HTTPS or loopback).
+func ValidateRedirectURL(raw string, opts ...URLPolicyOption) error {
+	cfg := resolveURLPolicyConfig(opts...)
+	err := ssrf.ValidateURL(raw, redirectSSRFPolicy(cfg.allowPrivateIPs))
 	if err == nil {
 		return nil
 	}
@@ -59,8 +119,9 @@ func ValidateEndpointURLWithOptions(raw string, allowPrivateIPs bool) error {
 }
 
 // NewSafeHTTPClient constructs an *http.Client that blocks redirects and uses fastkit/netx/ssrf.
-func NewSafeHTTPClient(timeout time.Duration, allowPrivateIPs bool) *http.Client {
-	return ssrf.NewHTTPClient(oauthSSRFPolicy(timeout, allowPrivateIPs))
+func NewSafeHTTPClient(timeout time.Duration, allowPrivateIPs bool, opts ...URLPolicyOption) *http.Client {
+	cfg := resolveURLPolicyConfig(opts...)
+	return ssrf.NewHTTPClient(outboundSSRFPolicy(timeout, allowPrivateIPs || cfg.allowPrivateIPs, cfg.allowLoopback))
 }
 
 func safeRequestError(sentinel error, label string, cause error) error {
@@ -85,15 +146,46 @@ func decodeJSONStrict(body []byte, dst any) error {
 	})
 }
 
-func doHTTP(client *http.Client, req *http.Request, allowPrivateIPs bool) ([]byte, int, error) {
-	if req == nil || req.URL == nil {
-		return nil, 0, ErrInvalidEndpointURL
+func cacheTTLFromHeaders(h http.Header) time.Duration {
+	cc := h.Get("Cache-Control")
+	if cc == "" {
+		return defaultMetadataTTL
 	}
-	if err := ValidateEndpointURLWithOptions(req.URL.String(), allowPrivateIPs); err != nil {
-		return nil, 0, err
+	for _, part := range strings.Split(cc, ",") {
+		part = strings.TrimSpace(part)
+		if strings.EqualFold(part, "no-store") || strings.EqualFold(part, "no-cache") {
+			return minMetadataCacheTTL
+		}
+		if k, v, ok := strings.Cut(part, "="); ok && strings.EqualFold(strings.TrimSpace(k), "max-age") {
+			if secs, err := strconv.ParseInt(strings.Trim(strings.TrimSpace(v), `"`), 10, 64); err == nil {
+				d := time.Duration(secs) * time.Second
+				if d < minMetadataCacheTTL {
+					return minMetadataCacheTTL
+				}
+				if d > maxMetadataCacheTTL {
+					return maxMetadataCacheTTL
+				}
+				return d
+			}
+		}
+	}
+	return defaultMetadataTTL
+}
+
+func doHTTP(client *http.Client, req *http.Request, allowPrivateIPs, allowLoopback bool) ([]byte, int, error) {
+	body, status, _, err := doHTTPWithHeaders(client, req, allowPrivateIPs, allowLoopback)
+	return body, status, err
+}
+
+func doHTTPWithHeaders(client *http.Client, req *http.Request, allowPrivateIPs, allowLoopback bool) ([]byte, int, http.Header, error) {
+	if req == nil || req.URL == nil {
+		return nil, 0, nil, ErrInvalidEndpointURL
+	}
+	if err := validateOutboundURL(req.URL.String(), allowPrivateIPs, allowLoopback); err != nil {
+		return nil, 0, nil, err
 	}
 	if client == nil {
-		client = NewSafeHTTPClient(defaultHTTPTimeout, allowPrivateIPs)
+		client = ssrf.NewHTTPClient(outboundSSRFPolicy(defaultHTTPTimeout, allowPrivateIPs, allowLoopback))
 	}
 	guarded := *client
 	guarded.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -107,33 +199,33 @@ func doHTTP(client *http.Client, req *http.Request, allowPrivateIPs bool) ([]byt
 			_ = resp.Body.Close()
 		}
 		if errors.Is(err, ssrf.ErrRedirectBlocked) {
-			return nil, status, errx.SafeError(
+			return nil, status, nil, errx.SafeError(
 				fmt.Sprintf("%s (HTTP %d)", ErrRedirectBlocked.Error(), status),
 				errors.Join(ErrRedirectBlocked, err),
 			)
 		}
 		if errors.Is(err, ssrf.ErrBlockedDestination) {
-			return nil, status, errx.SafeError(ErrSSRFBlocked.Error(), errors.Join(ErrSSRFBlocked, err))
+			return nil, status, nil, errx.SafeError(ErrSSRFBlocked.Error(), errors.Join(ErrSSRFBlocked, err))
 		}
 		if status > 0 {
-			return nil, status, errx.SafeError(fmt.Sprintf("oauth2: provider request failed (HTTP %d)", status), err)
+			return nil, status, nil, errx.SafeError(fmt.Sprintf("oauth2: provider request failed (HTTP %d)", status), err)
 		}
-		return nil, status, errx.SafeError("oauth2: provider request failed", err)
+		return nil, status, nil, errx.SafeError("oauth2: provider request failed", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return nil, resp.StatusCode, fmt.Errorf("%w (HTTP %d)", ErrRedirectBlocked, resp.StatusCode)
+		return nil, resp.StatusCode, resp.Header, fmt.Errorf("%w (HTTP %d)", ErrRedirectBlocked, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("oauth2: provider request failed (HTTP %d)", resp.StatusCode)
+		return nil, resp.StatusCode, resp.Header, fmt.Errorf("oauth2: provider request failed (HTTP %d)", resp.StatusCode)
 	}
 	b, err := iox.ReadAllMax(resp.Body, maxResponseBytes)
 	if err != nil {
 		if errors.Is(err, iox.ErrLimitExceeded) {
-			return nil, resp.StatusCode, errors.New("oauth2: provider response too large")
+			return nil, resp.StatusCode, resp.Header, errors.New("oauth2: provider response too large")
 		}
-		return nil, resp.StatusCode, errx.SafeError(fmt.Sprintf("oauth2: provider response read failed (HTTP %d)", resp.StatusCode), err)
+		return nil, resp.StatusCode, resp.Header, errx.SafeError(fmt.Sprintf("oauth2: provider response read failed (HTTP %d)", resp.StatusCode), err)
 	}
-	return b, resp.StatusCode, nil
+	return b, resp.StatusCode, resp.Header, nil
 }

@@ -2,18 +2,15 @@ package iam
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/fastabc/fastiam/domain"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 const (
@@ -83,7 +80,7 @@ func (s *AuthService) IssueStepUpToken(ctx context.Context, in StepUpInput) (Ste
 		return StepUpResult{}, ErrForbidden
 	}
 	if action == "" || targetID == "" {
-		return StepUpResult{}, fmt.Errorf("iam: action and target_id are required")
+		return StepUpResult{}, fmt.Errorf("%w: action and target_id are required", domain.ErrInvalid)
 	}
 	if s.ephemeral == nil {
 		return StepUpResult{}, errors.New("iam: step-up ephemeral store unavailable")
@@ -93,16 +90,20 @@ func (s *AuthService) IssueStepUpToken(ctx context.Context, in StepUpInput) (Ste
 	if err != nil {
 		return StepUpResult{}, err
 	}
-	sess, err := s.store.GetSession(ctx, rm.ID, p.SessionID)
-	if err != nil || sess.AccountID != p.AccountID || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
-		return StepUpResult{}, ErrUnauthorized
-	}
-	acc, err := s.store.GetAccount(ctx, rm.ID, p.AccountID)
+	acc, _, err := s.verifyActiveHumanSession(ctx, s.store, rm, p, now)
 	if err != nil {
 		return StepUpResult{}, err
 	}
-	if err := accountAvailable(acc, now); err != nil {
-		return StepUpResult{}, err
+	rateKey := fmt.Sprintf("stepup:%s:%s", rm.ID, acc.ID)
+	if s.loginRateLimit > 0 && s.limiter != nil {
+		allowed, resetAt, err := s.limiter.Take(ctx, rateKey, s.loginRateLimit, s.loginRateWindow)
+		if err != nil {
+			return StepUpResult{}, err
+		}
+		if !allowed {
+			_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, acc.Email, in.IP, in.UserAgent, "stepup", "rate_limited")
+			return StepUpResult{}, RateLimitError{Retry: resetAt}
+		}
 	}
 
 	method := strings.ToLower(strings.TrimSpace(in.Method))
@@ -135,12 +136,14 @@ func (s *AuthService) IssueStepUpToken(ctx context.Context, in StepUpInput) (Ste
 			return StepUpResult{}, err
 		}
 		if !valid {
-			_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, acc.Email, in.IP, in.UserAgent, "stepup_totp", "invalid_totp")
-			return StepUpResult{}, ErrInvalidTOTP
+			return StepUpResult{}, s.recordPasswordFailureAndLockout(ctx, rm, acc, "", acc.Email, in.IP, in.UserAgent, "stepup_totp", "invalid_totp", ErrInvalidTOTP, now)
 		}
 		totpVerified = true
 
 	case StepUpMethodPassword:
+		if !rm.AuthPolicy.PasswordLoginEnabled {
+			return StepUpResult{}, ErrLocalPasswordDisabled
+		}
 		pwCreds, err := s.store.ListCredentials(ctx, rm.ID, acc.ID, domainid.CredentialTypePassword)
 		if err != nil {
 			return StepUpResult{}, err
@@ -153,8 +156,7 @@ func (s *AuthService) IssueStepUpToken(ctx context.Context, in StepUpInput) (Ste
 			}
 		}
 		if pwHash == "" || !s.hasher.Verify(in.Password, pwHash) {
-			_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, acc.Email, in.IP, in.UserAgent, "stepup", "invalid_password")
-			return StepUpResult{}, ErrInvalidCredentials
+			return StepUpResult{}, s.recordPasswordFailureAndLockout(ctx, rm, acc, pwHash, acc.Email, in.IP, in.UserAgent, "stepup", "invalid_password", ErrInvalidCredentials, now)
 		}
 		activeTOTP, hasTOTP, err := s.activeTOTPCredential(ctx, s.store, rm.ID, acc.ID)
 		if err != nil {
@@ -183,21 +185,22 @@ func (s *AuthService) IssueStepUpToken(ctx context.Context, in StepUpInput) (Ste
 					return StepUpResult{}, rerr
 				}
 				if !redeemed {
-					return StepUpResult{}, ErrInvalidTOTP
+					return StepUpResult{}, s.recordPasswordFailureAndLockout(ctx, rm, acc, pwHash, acc.Email, in.IP, in.UserAgent, "stepup", "invalid_totp", ErrInvalidTOTP, now)
 				}
 			}
 		}
 
 	default:
-		return StepUpResult{}, fmt.Errorf("iam: unsupported step-up method %q", in.Method)
+		return StepUpResult{}, fmt.Errorf("%w: unsupported step-up method %q", domain.ErrInvalid, in.Method)
+	}
+	if s.limiter != nil {
+		_ = s.limiter.Reset(ctx, rateKey)
 	}
 
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
+	proof, digest, err := s.tokens.Issue(stepUpPrefix(rm.ID), stepUpDomain(rm.ID, p.SessionID))
+	if err != nil {
 		return StepUpResult{}, fmt.Errorf("iam: generate step-up proof: %w", err)
 	}
-	proof := base64.RawURLEncoding.EncodeToString(raw)
-	digest := hashStepUpProof(proof)
 	grantBytes, err := json.Marshal(StepUpGrant{
 		SessionID:    p.SessionID,
 		RealmID:      rm.ID,
@@ -249,7 +252,11 @@ func (s *AuthService) consumeStepUpToken(ctx context.Context, currentSessionID, 
 	if currentSessionID == "" || realmID == "" || accountID == "" || strings.TrimSpace(action) == "" || strings.TrimSpace(targetID) == "" {
 		return ErrStepUpInvalid
 	}
-	rawBytes, ok, err := s.ephemeral.GetAndDelete(ctx, stepUpNamespace, hashStepUpProof(proof))
+	digest, err := s.tokens.Hash(stepUpPrefix(realmID), stepUpDomain(realmID, currentSessionID), proof)
+	if err != nil {
+		return ErrStepUpInvalid
+	}
+	rawBytes, ok, err := s.ephemeral.GetAndDelete(ctx, stepUpNamespace, digest)
 	if err != nil {
 		return err
 	}
@@ -260,11 +267,11 @@ func (s *AuthService) consumeStepUpToken(ctx context.Context, currentSessionID, 
 	if err := json.Unmarshal(rawBytes, &grant); err != nil {
 		return ErrStepUpInvalid
 	}
-	if !ctEqual(grant.SessionID, currentSessionID) ||
-		!ctEqual(grant.RealmID, realmID) ||
-		!ctEqual(grant.AccountID, accountID) ||
-		!ctEqual(grant.Action, strings.TrimSpace(action)) ||
-		!ctEqual(grant.TargetID, strings.TrimSpace(targetID)) {
+	if !cryptox.ConstantTimeEqual(grant.SessionID, currentSessionID) ||
+		!cryptox.ConstantTimeEqual(grant.RealmID, realmID) ||
+		!cryptox.ConstantTimeEqual(grant.AccountID, accountID) ||
+		!cryptox.ConstantTimeEqual(grant.Action, strings.TrimSpace(action)) ||
+		!cryptox.ConstantTimeEqual(grant.TargetID, strings.TrimSpace(targetID)) {
 		return ErrStepUpInvalid
 	}
 	if requireTOTP && !grant.TOTPVerified {
@@ -273,11 +280,10 @@ func (s *AuthService) consumeStepUpToken(ctx context.Context, currentSessionID, 
 	return nil
 }
 
-func hashStepUpProof(proof string) string {
-	sum := sha256.Sum256([]byte(proof))
-	return hex.EncodeToString(sum[:])
+func stepUpPrefix(realmID string) string {
+	return "iam_su_" + strings.TrimSpace(realmID) + "."
 }
 
-func ctEqual(a, b string) bool {
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+func stepUpDomain(realmID, sessionID string) string {
+	return cryptox.Domain(stepUpNamespace, strings.TrimSpace(realmID), strings.TrimSpace(sessionID))
 }

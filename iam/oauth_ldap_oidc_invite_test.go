@@ -89,7 +89,7 @@ func (m *mockOAuthServer) cfg(allowedDomains ...string) identity.OAuthIdPConfig 
 }
 
 func TestOAuth2PKCEFlowPoliciesAndEmailLinkConfirmation(t *testing.T) {
-	f := newAuthFixture(t)
+	f := newAuthFixture(t, func(cfg *identity.AuthConfig) { cfg.AllowLoopbackOAuth = true })
 	ctx := f.ctx
 	f.ensureSystemRealm()
 	f.createRealm("app", "scope_app", []string{"app:items.read"}, true)
@@ -191,7 +191,7 @@ func TestOAuth2PKCEFlowPoliciesAndEmailLinkConfirmation(t *testing.T) {
 }
 
 func TestOAuthTwoStageMFAChallengeTypoRateLimitAndRecovery(t *testing.T) {
-	f := newAuthFixture(t)
+	f := newAuthFixture(t, func(cfg *identity.AuthConfig) { cfg.AllowLoopbackOAuth = true })
 	ctx := f.ctx
 	f.ensureSystemRealm()
 	f.createRealm("app", "scope_app", []string{"app:items.read"}, false)
@@ -239,7 +239,7 @@ func TestOAuthTwoStageMFAChallengeTypoRateLimitAndRecovery(t *testing.T) {
 
 	// 1. Two-stage challenge: oauth_code consumed, cross-realm fails, typo preserves token, valid code completes, replay fails.
 	exch1, chal1 := nextChallenge("auth_mfa_1", "198.51.100.2", "TestUA")
-	if !strings.HasPrefix(chal1.ChallengeToken, "fd_omfa_") {
+	if !strings.HasPrefix(chal1.ChallengeToken, "iam_omfa_") {
 		t.Fatalf("bad challenge token prefix: %q", chal1.ChallengeToken)
 	}
 	if _, _, err := f.svc.ExchangeOAuthCode(ctx, "app", exch1, "198.51.100.2", "TestUA", true); !errors.Is(err, identity.ErrOAuthInvalidState) {
@@ -337,7 +337,7 @@ func TestLDAPMockFallbackLoginAndTestConnection(t *testing.T) {
 		}
 	}()
 
-	f := newAuthFixture(t)
+	f := newAuthFixture(t, func(cfg *identity.AuthConfig) { cfg.AllowLoopbackLDAP = true })
 	ctx := f.ctx
 	f.ensureSystemRealm()
 	if _, err := f.svc.IdPs().UpsertLDAPProvider(ctx, domainid.SystemRealmID, identity.LDAPIdPInput{
@@ -494,11 +494,11 @@ func TestInvitationServiceRegisterAcceptRoleDigestReissueAndGuards(t *testing.T)
 	ctx := f.ctx
 	owner := f.bootstrapOwner("admin@fastdash.local", "AdminPass-2026!", "Admin")
 	f.createRealm("acme", "org_acme", []string{"docs:pages.read"}, false)
-	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "role_reader", RealmID: "acme", ScopeID: "org_acme", Name: "Reader", Rules: map[string]string{"docs:pages.read": authz.EffectAllow}})
-	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "role_editor", RealmID: "acme", ScopeID: "org_acme", Name: "Editor", Rules: map[string]string{"docs:pages.read": authz.EffectAllow}})
+	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "role_reader", RealmID: "acme", ScopeID: "org_acme", Name: "Reader", Rules: map[string]authz.Effect{"docs:pages.read": authz.EffectAllow}})
+	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "role_editor", RealmID: "acme", ScopeID: "org_acme", Name: "Editor", Rules: map[string]authz.Effect{"docs:pages.read": authz.EffectAllow}})
 
 	invSvc := identity.NewInvitationService(f.svc)
-	adminCtx := domainid.WithPrincipal(ctx, domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: owner.ID, SessionID: "sess_admin"})
+	adminCtx := domainid.WithPrincipal(ctx, domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: owner.ID, SessionID: "sess_admin", Kind: domainid.AccountKindHuman, CredentialKind: domainid.AuthenticatedSession})
 
 	// Validation, authorizer, self-invite, and role-cycle guards.
 	if _, _, err := invSvc.Create(ctx, domainid.InvitationSpec{RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID}); !errors.Is(err, identity.ErrForbidden) {
@@ -527,8 +527,8 @@ func TestInvitationServiceRegisterAcceptRoleDigestReissueAndGuards(t *testing.T)
 	if _, _, err := invSvc.Create(adminCtx, domainid.InvitationSpec{RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID, AccountID: owner.ID}); !errors.Is(err, identity.ErrForbidden) {
 		t.Fatalf("self-invite: %v", err)
 	}
-	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "r_cyc_a", RealmID: "acme", ScopeID: "org_acme", Name: "A", InheritsFrom: "r_cyc_b", Rules: map[string]string{"docs:pages.read": authz.EffectAllow}})
-	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "r_cyc_b", RealmID: "acme", ScopeID: "org_acme", Name: "B", InheritsFrom: "r_cyc_a", Rules: map[string]string{"docs:pages.read": authz.EffectAllow}})
+	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "r_cyc_a", RealmID: "acme", ScopeID: "org_acme", Name: "A", InheritsFrom: "r_cyc_b", Rules: map[string]authz.Effect{"docs:pages.read": authz.EffectAllow}})
+	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "r_cyc_b", RealmID: "acme", ScopeID: "org_acme", Name: "B", InheritsFrom: "r_cyc_a", Rules: map[string]authz.Effect{"docs:pages.read": authz.EffectAllow}})
 	if _, _, err := invSvc.Create(adminCtx, domainid.InvitationSpec{RealmID: "acme", ScopeID: "org_acme", RoleID: "r_cyc_a"}); !errors.Is(err, identity.ErrInvalidInvitation) {
 		t.Fatalf("role cycle: %v", err)
 	}
@@ -570,8 +570,8 @@ func TestInvitationServiceRegisterAcceptRoleDigestReissueAndGuards(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "role_editor", RealmID: "acme", ScopeID: "org_acme", Name: "Editor+", Rules: map[string]string{"docs:pages.read": authz.EffectAllow, "docs:pages.write": authz.EffectAllow}})
-	inviteeCtx := domainid.WithPrincipal(ctx, domainid.Principal{RealmID: "acme", AccountID: regResult.Account.ID, SessionID: regResult.Session.ID})
+	_ = f.st.UpsertRole(ctx, authz.PolicyRole{ID: "role_editor", RealmID: "acme", ScopeID: "org_acme", Name: "Editor+", Rules: map[string]authz.Effect{"docs:pages.read": authz.EffectAllow, "docs:pages.write": authz.EffectAllow}})
+	inviteeCtx := domainid.WithPrincipal(ctx, domainid.Principal{RealmID: "acme", AccountID: regResult.Account.ID, SessionID: regResult.Session.ID, Kind: domainid.AccountKindHuman, CredentialKind: domainid.AuthenticatedSession})
 	if _, err := invSvc.Accept(inviteeCtx, proof2); !errors.Is(err, identity.ErrInvitationUnavailable) {
 		t.Fatalf("tampered role digest: %v", err)
 	}
@@ -799,7 +799,7 @@ func TestInvitationAuditSinkReadsCommittedSource(t *testing.T) {
 	ctx, cancel := context.WithTimeout(f.ctx, 3*time.Second)
 	defer cancel()
 	owner := f.bootstrapOwner("owner@example.test", "Owner-Test-2026!", "Owner")
-	admin := domainid.WithPrincipal(ctx, domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: owner.ID, SessionID: "sess_admin"})
+	admin := domainid.WithPrincipal(ctx, domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: owner.ID, SessionID: "sess_admin", Kind: domainid.AccountKindHuman, CredentialKind: domainid.AuthenticatedSession})
 	svc := identity.NewInvitationService(f.svc)
 	var seen []string
 	var actions []string
@@ -814,7 +814,7 @@ func TestInvitationAuditSinkReadsCommittedSource(t *testing.T) {
 		if ev.ActorID != owner.ID || ev.ScopeID != authz.RootScopeID || ev.RealmID != domainid.SystemRealmID {
 			t.Fatalf("unexpected scope/actor for %s", ev.Action)
 		}
-		if ev.Action == "iam:invitations.revoke" && inv.Status != domainid.InvitationRevoked {
+		if ev.Action == domainaudit.ActionInvitationRevoke && inv.Status != domainid.InvitationRevoked {
 			t.Fatal("revoke observer saw uncommitted state")
 		}
 		actions = append(actions, ev.Action)
@@ -830,7 +830,8 @@ func TestInvitationAuditSinkReadsCommittedSource(t *testing.T) {
 	}
 	if err := svc.Revoke(admin, domainid.SystemRealmID, next.ID); err != nil { t.Fatal(err) }
 	if err := svc.Revoke(admin, domainid.SystemRealmID, next.ID); err == nil { t.Fatal("duplicate revoke unexpectedly accepted") }
-	if strings.Join(actions,",") != "iam:invitations.create,iam:invitations.reissue,iam:invitations.revoke" || len(seen) != 3 || seen[0] != inv.ID || seen[1] != next.ID || seen[2] != next.ID {
+	wantActions := strings.Join([]string{domainaudit.ActionInvitationCreate, domainaudit.ActionInvitationReissue, domainaudit.ActionInvitationRevoke}, ",")
+	if strings.Join(actions, ",") != wantActions || len(seen) != 3 || seen[0] != inv.ID || seen[1] != next.ID || seen[2] != next.ID {
 		t.Fatalf("wrong commit notifications %v", seen)
 	}
 }

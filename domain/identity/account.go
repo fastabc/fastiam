@@ -15,6 +15,9 @@ type AdminState string
 // EffectiveStatus describes an account's availability at a given instant.
 type EffectiveStatus string
 
+// CredentialType classifies an authentication credential record.
+type CredentialType string
+
 const (
 	AccountKindHuman   AccountKind = "human"
 	AccountKindService AccountKind = "service"
@@ -29,12 +32,22 @@ const (
 	AccountEffectiveTempLocked      EffectiveStatus = "temporarily_locked"
 	AccountEffectiveExpired         EffectiveStatus = "expired"
 
-	CredentialTypePassword     = "password"
-	CredentialTypeTOTP         = "totp"
-	CredentialTypeTOTPRecovery = "totp_recovery"
-	CredentialTypePAT          = "pat"
-	CredentialTypeServiceKey   = "service_key"
+	CredentialTypePassword     CredentialType = "password"
+	CredentialTypeTOTP         CredentialType = "totp"
+	CredentialTypeTOTPRecovery CredentialType = "totp_recovery"
+	CredentialTypePAT          CredentialType = "pat"
+	CredentialTypeServiceKey   CredentialType = "service_key"
 )
+
+// Valid reports whether v is a known CredentialType.
+func (v CredentialType) Valid() bool {
+	switch v {
+	case CredentialTypePassword, CredentialTypeTOTP, CredentialTypeTOTPRecovery, CredentialTypePAT, CredentialTypeServiceKey:
+		return true
+	default:
+		return false
+	}
+}
 
 // Valid reports whether v is a known AccountKind.
 func (v AccountKind) Valid() bool {
@@ -93,13 +106,17 @@ func (a Account) Clone() Account {
 	return a
 }
 
-// EffectiveAdminState returns the canonical administrative state, defaulting empty or unknown values to "enabled".
+// EffectiveAdminState returns the canonical administrative state.
+// Empty defaults to enabled for backward compatibility with uninitialized structs,
+// while any unknown or corrupted non-empty state fails closed as disabled.
 func (a Account) EffectiveAdminState() AdminState {
 	switch a.AdminState {
-	case AccountAdminEnabled, AccountAdminDisabled, AccountAdminLockedPermanent:
+	case "", AccountAdminEnabled:
+		return AccountAdminEnabled
+	case AccountAdminDisabled, AccountAdminLockedPermanent:
 		return a.AdminState
 	default:
-		return AccountAdminEnabled
+		return AccountAdminDisabled
 	}
 }
 
@@ -148,11 +165,11 @@ func EvaluateAccountAvailability(acc Account, now time.Time) AccountAvailability
 
 // Credential stores polymorphic authentication secrets partitioned by RealmID and AccountID.
 type Credential struct {
-	ID          string     `json:"id"`
-	RealmID     string     `json:"realm_id"`
-	AccountID   string     `json:"account_id"`
-	Type        string     `json:"type"`
-	Name        string     `json:"name,omitempty"`
+	ID          string         `json:"id"`
+	RealmID     string         `json:"realm_id"`
+	AccountID   string         `json:"account_id"`
+	Type        CredentialType `json:"type"`
+	Name        string         `json:"name,omitempty"`
 	Prefix      string     `json:"prefix,omitempty"`
 	SecretHash  string     `json:"-"`
 	ScopeID     string     `json:"scope_id,omitempty"`

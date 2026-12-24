@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fastabc/fastiam/coord"
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
@@ -31,7 +32,7 @@ type DryRunImpact struct {
 }
 
 // MetricsObserver receives low-cardinality policy evaluation and snapshot rebuild events.
-// *observability.Metrics satisfies this interface directly without coupling pkg/policy to it.
+// Host telemetry adapters satisfy this interface directly without coupling policy to them.
 type MetricsObserver interface {
 	ObservePolicyEvaluation(outcome, cache string)
 	ObservePolicySnapshotRebuild()
@@ -43,11 +44,38 @@ type metricsHolder struct {
 	obs MetricsObserver
 }
 
+// EngineOption configures optional Engine dependencies.
+type EngineOption func(*Engine)
+
+// WithClock overrides the clock used when PolicyRequest.Now is zero.
+func WithClock(fn func() time.Time) EngineOption {
+	return func(e *Engine) {
+		if fn != nil {
+			e.now = fn
+		}
+	}
+}
+
+// WithTracer attaches a SpanStarter for snapshot rebuild tracing.
+func WithTracer(t SpanStarter) EngineOption {
+	return func(e *Engine) {
+		e.SetTracer(t)
+	}
+}
+
+// WithMetrics attaches a low-cardinality MetricsObserver.
+func WithMetrics(obs MetricsObserver) EngineOption {
+	return func(e *Engine) {
+		e.SetMetrics(obs)
+	}
+}
+
 // Engine implements the 6-step deterministic Realm + Typed Scope Tree + Virtual Leaf evaluator
 // backed by a PolicyVersion-keyed compiled read-only snapshot cache.
 type Engine struct {
 	store       storage.Store
 	registry    *Registry
+	now         func() time.Time
 	cache       atomic.Pointer[policySnapshot]
 	metrics     atomic.Pointer[metricsHolder]
 	tracer      atomic.Pointer[tracerHolder]
@@ -55,6 +83,13 @@ type Engine struct {
 
 	flightMu sync.Mutex
 	inflight map[int64]*snapshotFlight
+}
+
+func (e *Engine) nowTime() time.Time {
+	if e != nil && e.now != nil {
+		return e.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // RegisterConstraint registers a ResourceConstraint for its ResourceType (copy-on-write, concurrency-safe).
@@ -83,11 +118,53 @@ func (e *Engine) lookupConstraint(resourceType string) ResourceConstraint {
 }
 
 // NewEngine constructs a policy evaluation engine.
-func NewEngine(store storage.Store, registry *Registry) *Engine {
+func NewEngine(store storage.Store, registry *Registry, opts ...EngineOption) *Engine {
 	if registry == nil {
 		registry = NewRegistry()
 	}
-	return &Engine{store: store, registry: registry}
+	e := &Engine{store: store, registry: registry}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(e)
+		}
+	}
+	return e
+}
+
+// StartRevisionSync subscribes to broadcaster on ch and invalidates the local compiled
+// snapshot cache whenever a higher policy revision is published. The returned channel closes
+// once ctx is canceled or the subscription ends.
+func (e *Engine) StartRevisionSync(ctx context.Context, broadcaster coord.RevisionBroadcaster, ch coord.RevisionChannel, onRevision ...func(int64)) (<-chan struct{}, error) {
+	if e == nil || broadcaster == nil {
+		done := make(chan struct{})
+		close(done)
+		return done, nil
+	}
+	if ch == "" {
+		ch = coord.PolicyRevision
+	}
+	revs, err := broadcaster.SubscribeRevisions(ctx, ch)
+	if err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for rev := range revs {
+			if rev <= 0 {
+				continue
+			}
+			if cur := e.cache.Load(); cur != nil && rev > cur.version {
+				e.cache.Store(nil)
+			}
+			for _, fn := range onRevision {
+				if fn != nil {
+					fn(rev)
+				}
+			}
+		}
+	}()
+	return done, nil
 }
 
 // IsPlatformReserved reports whether pattern is reserved for the system realm in this Engine's Registry.
@@ -102,7 +179,8 @@ func (e *Engine) IsPlatformReserved(pattern string) bool {
 // Engine-scoped module reserved resource prefixes.
 func (e *Engine) ValidateBusinessBoundary(boundary []string) error {
 	if e == nil {
-		return ValidateBusinessBoundary(boundary)
+		_, err := domain.ValidateBusinessBoundary(boundary)
+		return err
 	}
 	return e.registry.ValidateBusinessBoundary(boundary)
 }
@@ -244,16 +322,22 @@ func (e *Engine) EvaluateOnTx(ctx context.Context, tx storage.Store, req authz.P
 // EvaluateBatchOnTx evaluates the transaction's state, which can include
 // uncommitted policy changes. It never reads or publishes the shared cache.
 func (e *Engine) EvaluateBatchOnTx(ctx context.Context, tx storage.Store, reqs []authz.PolicyRequest) ([]authz.PolicyDecision, int64, error) {
-	return e.evaluateBatch(ctx, tx, false, reqs)
+	return e.evaluateBatch(ctx, tx, false, true, reqs)
 }
 
 // EvaluateBatchOnSnapshot evaluates requests on a caller-owned, committed
-// read-only snapshot. No write transaction may be passed here.
+// read-only snapshot with full trace details. No write transaction may be passed here.
 func (e *Engine) EvaluateBatchOnSnapshot(ctx context.Context, tx storage.Store, reqs []authz.PolicyRequest) ([]authz.PolicyDecision, int64, error) {
-	return e.evaluateBatch(ctx, tx, true, reqs)
+	return e.evaluateBatch(ctx, tx, true, true, reqs)
 }
 
-func (e *Engine) evaluateBatch(ctx context.Context, tx storage.Store, committed bool, reqs []authz.PolicyRequest) ([]authz.PolicyDecision, int64, error) {
+// CheckDecisionsOnSnapshot evaluates requests on a caller-owned, committed read-only
+// snapshot using the low-allocation no-trace fast path (intended for PDP hot paths).
+func (e *Engine) CheckDecisionsOnSnapshot(ctx context.Context, tx storage.Store, reqs []authz.PolicyRequest) ([]authz.PolicyDecision, int64, error) {
+	return e.evaluateBatch(ctx, tx, true, false, reqs)
+}
+
+func (e *Engine) evaluateBatch(ctx context.Context, tx storage.Store, committed, wantTrace bool, reqs []authz.PolicyRequest) ([]authz.PolicyDecision, int64, error) {
 	snap, cacheState, err := e.loadSnapshotObserved(ctx, tx, committed)
 	if err != nil {
 		e.observeEvaluation("error", cacheState)
@@ -266,7 +350,7 @@ func (e *Engine) evaluateBatch(ctx context.Context, tx storage.Store, committed 
 			e.observeEvaluation("error", cacheState)
 			return nil, 0, err
 		}
-		dec, err := e.evaluateWithSnapshot(ctx, tx, snap, req, nil, accounts, true, true)
+		dec, err := e.evaluateWithSnapshot(ctx, tx, snap, req, nil, accounts, wantTrace, wantTrace)
 		e.observeDecision(dec, err, cacheState)
 		if err != nil {
 			return nil, 0, err
@@ -293,6 +377,9 @@ func (e *Engine) BatchCheck(ctx context.Context, reqs []authz.PolicyRequest) ([]
 // Effective returns all registered permissions currently allowed for principal at target
 // using one compiled snapshot and one account read (zero N+1 queries).
 func (e *Engine) Effective(ctx context.Context, principal domainid.Principal, target authz.EvalTarget, now time.Time) ([]string, error) {
+	if now.IsZero() {
+		now = e.nowTime()
+	}
 	var allowed []string
 	err := e.store.WithSnapshot(ctx, func(tx storage.Store) error {
 		snap, err := e.loadSnapshot(ctx, tx, true)
@@ -311,6 +398,9 @@ func (e *Engine) Effective(ctx context.Context, principal domainid.Principal, ta
 			Now:       now,
 		}
 		for _, p := range perms {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			req.Permission = p.Code
 			dec, err := e.evaluateWithSnapshot(ctx, tx, snap, req, nil, accounts, false, false)
 			if err != nil {
@@ -390,7 +480,7 @@ func (e *Engine) evaluateWithSnapshot(
 ) (authz.PolicyDecision, error) {
 	now := req.Now
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = e.nowTime()
 	}
 	var trace []authz.PolicyTraceStep
 	if wantTrace {
@@ -453,26 +543,26 @@ func (e *Engine) evaluateWithSnapshot(
 }
 
 type roleEvalOutcome struct {
-	effect       string
+	effect       authz.Effect
 	roleID       string
 	detailSuffix string
 	condErrs     []string
 }
 
-func evaluateRoleChain(
-	snap *policySnapshot,
+// walkRoleChain traverses startID and its InheritsFrom ancestors in a cycle-safe,
+// zero-allocation-for-small-chains manner, invoking visit for each compatible role.
+// Returning false from visit stops traversal immediately.
+func (snap *policySnapshot) walkRoleChain(
 	overrides map[string]compiledRole,
 	startID, bindingNodePath string,
 	realmSystem bool,
-	realmID, perm string,
-	evalCtx *lazyEvalContext,
-	collectCondErrs bool,
-) roleEvalOutcome {
+	realmID string,
+	visit func(cr compiledRole) bool,
+) {
 	var (
 		visitedBuf [8]string
 		visitedN   int
 		visitedMap map[string]bool
-		out        roleEvalOutcome
 	)
 	curID := startID
 	for curID != "" {
@@ -519,10 +609,30 @@ func evaluateRoleChain(
 		if cr.raw.RealmID != "" && cr.raw.RealmID != realmID {
 			break
 		}
-		roleScope, rsOK := snap.scopesByID[cr.raw.ScopeID]
-		if !rsOK || !scope.IsWithinSubtree(bindingNodePath, roleScope.Path) {
-			break
+		if bindingNodePath != "" {
+			roleScope, rsOK := snap.scopesByID[cr.raw.ScopeID]
+			if !rsOK || !scope.IsWithinSubtree(bindingNodePath, roleScope.Path) {
+				break
+			}
 		}
+		if !visit(cr) {
+			return
+		}
+		curID = cr.raw.InheritsFrom
+	}
+}
+
+func evaluateRoleChain(
+	snap *policySnapshot,
+	overrides map[string]compiledRole,
+	startID, bindingNodePath string,
+	realmSystem bool,
+	realmID, perm string,
+	evalCtx *lazyEvalContext,
+	collectCondErrs bool,
+) roleEvalOutcome {
+	var out roleEvalOutcome
+	snap.walkRoleChain(overrides, startID, bindingNodePath, realmSystem, realmID, func(cr compiledRole) bool {
 		if cr.condErr != nil {
 			if collectCondErrs {
 				out.condErrs = append(out.condErrs, fmt.Sprintf("role %s: %v", cr.raw.ID, cr.condErr))
@@ -532,20 +642,17 @@ func evaluateRoleChain(
 				out.effect = authz.EffectDeny
 				out.roleID = cr.raw.ID
 				out.detailSuffix = " [fail-closed malformed condition]"
-				return out
+				return false
 			}
-			curID = cr.raw.InheritsFrom
-			continue
+			return true
 		}
 		if cr.condition != nil {
 			if !cr.matchesAnyRule(perm) {
-				curID = cr.raw.InheritsFrom
-				continue
+				return true
 			}
 			condMatched, _ := cr.condition.Evaluate(evalCtx.get())
 			if !condMatched {
-				curID = cr.raw.InheritsFrom
-				continue
+				return true
 			}
 		}
 		for _, r := range cr.rules {
@@ -555,15 +662,15 @@ func evaluateRoleChain(
 			if r.isDeny {
 				out.effect = authz.EffectDeny
 				out.roleID = cr.raw.ID
-				return out
+				return false
 			}
 			if r.isAllow && out.effect == "" {
 				out.effect = authz.EffectAllow
 				out.roleID = cr.raw.ID
 			}
 		}
-		curID = cr.raw.InheritsFrom
-	}
+		return true
+	})
 	return out
 }
 
@@ -614,7 +721,7 @@ func isTimeActive(now time.Time, startsAt, expiresAt *time.Time) bool {
 	return true
 }
 
-func matchesSubject(subjectType, subjectID, accountID string, groupSet map[string]bool) bool {
+func matchesSubject(subjectType authz.SubjectType, subjectID, accountID string, groupSet map[string]bool) bool {
 	switch subjectType {
 	case authz.SubjectTypeAccount:
 		return subjectID == accountID

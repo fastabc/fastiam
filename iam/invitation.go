@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/domain/authz"
@@ -20,8 +19,6 @@ import (
 	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
 )
-
-const invitationPrefixBase = "iam_inv_"
 
 var invitationIDPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$`)
 
@@ -64,9 +61,11 @@ func (s *InvitationService) WithAuthorizer(fn InvitationAuthorizer) *InvitationS
 	return &cp
 }
 
-func invitationTokenPrefix(realmID string) string { return invitationPrefixBase + realmID + "." }
-func invitationTokenDomain(realmID string) string {
-	return password.Domain("realm", realmID, "invitation")
+func (s *InvitationService) invitationTokenPrefix(realmID string) string {
+	return s.auth.tokenPolicy.InvitePrefix(realmID)
+}
+func (s *InvitationService) invitationTokenDomain(realmID string) string {
+	return s.auth.tokenPolicy.InviteDomain(realmID)
 }
 
 // Create validates and issues a new Realm- and Scope-bound invitation, returning the public
@@ -125,7 +124,7 @@ func (s *InvitationService) issue(ctx context.Context, in domainid.InvitationSpe
 		}
 		now := s.auth.now().UTC()
 		meta := domain.RequestMetaFrom(ctx)
-		action := "iam:invitations.create"
+		action := domainaudit.ActionInvitationCreate
 		var before any
 
 		if priorID != "" {
@@ -157,7 +156,7 @@ func (s *InvitationService) issue(ctx context.Context, in domainid.InvitationSpe
 				}
 				return err
 			}
-			action = "iam:invitations.reissue"
+			action = domainaudit.ActionInvitationReissue
 			before = publicInvitation(prior)
 		}
 
@@ -199,7 +198,7 @@ func (s *InvitationService) issue(ctx context.Context, in domainid.InvitationSpe
 			}
 		}
 
-		rawProof, digest, err := s.auth.tokens.Issue(invitationTokenPrefix(rm.ID), invitationTokenDomain(rm.ID))
+		rawProof, digest, err := s.auth.tokens.Issue(s.invitationTokenPrefix(rm.ID), s.invitationTokenDomain(rm.ID))
 		if err != nil {
 			return err
 		}
@@ -296,7 +295,7 @@ func (s *InvitationService) Revoke(ctx context.Context, realmID, id string) erro
 			ScopeID:      inv.ScopeID,
 			ResourceType: "invitation",
 			ResourceID:   inv.ID,
-			Action:       "iam:invitations.revoke",
+			Action:       domainaudit.ActionInvitationRevoke,
 			Target:       inv.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			Before:       before,
@@ -350,8 +349,8 @@ func (s *InvitationService) Register(ctx context.Context, realmID string, in Inv
 	if !rm.AuthPolicy.PasswordLoginEnabled {
 		return InvitationRegisterResult{}, ErrLocalPasswordDisabled
 	}
-	// Cheap pre-flight check before expensive PBKDF2 hashing: also resolves bound email
-	// when the caller omits email on an email-bound invitation (e.g. Studio RegisterByInvite).
+	// Cheap pre-flight check before expensive password hashing: also resolves bound email
+	// when the caller omits email on an email-bound invitation.
 	rawEmail := strings.TrimSpace(in.Email)
 	preInv, err := s.lookupPendingInvitation(ctx, s.auth.store, rm.ID, in.Token, "", rawEmail)
 	if err != nil {
@@ -393,8 +392,9 @@ func (s *InvitationService) Register(ctx context.Context, realmID string, in Inv
 	}
 	now := s.auth.now().UTC()
 	var (
-		acc     domainid.Account
-		binding *authz.PolicyBinding
+		acc         domainid.Account
+		commitRealm domainid.Realm
+		binding     *authz.PolicyBinding
 	)
 	_, err = s.auth.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		latestRealm, err := tx.GetRealm(ctx, rm.ID)
@@ -407,6 +407,7 @@ func (s *InvitationService) Register(ctx context.Context, realmID string, in Inv
 		if !latestRealm.AuthPolicy.PasswordLoginEnabled {
 			return ErrLocalPasswordDisabled
 		}
+		commitRealm = latestRealm
 		txRawEmail := strings.TrimSpace(in.Email)
 		inv, err := s.lookupPendingInvitation(ctx, tx, latestRealm.ID, in.Token, "", txRawEmail)
 		if err != nil {
@@ -445,7 +446,7 @@ func (s *InvitationService) Register(ctx context.Context, realmID string, in Inv
 		if err := upsertPasswordCredentialOnTx(ctx, tx, latestRealm.ID, acc.ID, pwHash, now); err != nil {
 			return err
 		}
-		bnd, err := s.consumeInvitationOnTx(ctx, tx, latestRealm, inv, acc.ID, "auth.register_by_invite", meta, now)
+		bnd, err := s.consumeInvitationOnTx(ctx, tx, latestRealm, inv, acc.ID, domainaudit.ActionAuthRegisterByInvite, meta, now)
 		if err != nil {
 			return err
 		}
@@ -455,7 +456,7 @@ func (s *InvitationService) Register(ctx context.Context, realmID string, in Inv
 	if err != nil {
 		return InvitationRegisterResult{}, err
 	}
-	authRes, err := s.auth.issueSessionTx(ctx, rm, acc, pwHash, "", "", meta.IP, meta.UserAgent, "invitation", meta.HTTPS, now)
+	authRes, err := s.auth.issueSessionTx(ctx, commitRealm, acc, pwHash, "", "", meta.IP, meta.UserAgent, "invitation", meta.HTTPS, now)
 	if err != nil {
 		return InvitationRegisterResult{}, err
 	}
@@ -497,7 +498,7 @@ func (s *InvitationService) Accept(ctx context.Context, proof string) (*authz.Po
 		if inv.InvitedBy == actor.AccountID {
 			return ErrForbidden
 		}
-		bnd, err := s.consumeInvitationOnTx(ctx, tx, rm, inv, actor.AccountID, "iam:invitations.accept", meta, now)
+		bnd, err := s.consumeInvitationOnTx(ctx, tx, rm, inv, actor.AccountID, domainaudit.ActionInvitationAccept, meta, now)
 		if err != nil {
 			return err
 		}
@@ -511,7 +512,7 @@ func (s *InvitationService) Accept(ctx context.Context, proof string) (*authz.Po
 }
 
 func (s *InvitationService) lookupPendingInvitation(ctx context.Context, st storage.InvitationStore, realmID, proof, accountID, email string) (domainid.Invitation, error) {
-	digest, err := s.auth.tokens.Hash(invitationTokenPrefix(realmID), invitationTokenDomain(realmID), strings.TrimSpace(proof))
+	digest, err := s.auth.tokens.Hash(s.invitationTokenPrefix(realmID), s.invitationTokenDomain(realmID), strings.TrimSpace(proof))
 	if err != nil {
 		return domainid.Invitation{}, ErrInvitationUnavailable
 	}
@@ -738,7 +739,8 @@ func computeRoleChainDigest(ctx context.Context, tx storage.PolicyStore, rm doma
 
 func requireHumanSessionPrincipal(ctx context.Context) (domainid.Principal, error) {
 	p, ok := domainid.PrincipalFrom(ctx)
-	if !ok || p.AccountID == "" || !invitationIDPattern.MatchString(p.AccountID) || p.Ceiling != nil {
+	if !ok || p.AccountID == "" || p.SessionID == "" || !invitationIDPattern.MatchString(p.AccountID) ||
+		p.Kind != domainid.AccountKindHuman || p.CredentialKind != domainid.AuthenticatedSession || p.Ceiling != nil {
 		return domainid.Principal{}, ErrForbidden
 	}
 	return p, nil

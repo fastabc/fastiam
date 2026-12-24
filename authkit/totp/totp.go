@@ -21,6 +21,8 @@ const (
 	Digits = 6
 	// PeriodSeconds is the RFC 6238 time-step size in seconds.
 	PeriodSeconds = 30
+	// MinSecretBytes enforces the RFC 4226 §4 minimum 128-bit secret length.
+	MinSecretBytes = 16
 	// SecretBytes is the entropy length (160 bits) for newly generated TOTP secrets.
 	SecretBytes = 20
 )
@@ -31,6 +33,7 @@ var ErrInvalidSecret = errors.New("totp: invalid base32 secret")
 // GenerateSecret returns a random 160-bit Base32 secret (no padding).
 func GenerateSecret() (string, error) {
 	b := make([]byte, SecretBytes)
+	defer clear(b)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
@@ -131,15 +134,17 @@ func VerifyStep(secret, code string, now time.Time) (int64, bool) {
 	return matchedStep, matched == 1
 }
 
-// GenerateRecoveryCodes returns count cryptographically random recovery codes formatted XXXX-XXXX.
+// GenerateRecoveryCodes returns count distinct cryptographically random recovery codes formatted XXXX-XXXX.
 func GenerateRecoveryCodes(count int) ([]string, error) {
 	if count <= 0 {
 		return nil, nil
 	}
 	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	codes := make([]string, 0, count)
+	seen := make(map[string]struct{}, count)
 	buf := make([]byte, 8)
-	for i := 0; i < count; i++ {
+	defer clear(buf)
+	for len(codes) < count {
 		if _, err := rand.Read(buf); err != nil {
 			return nil, err
 		}
@@ -151,12 +156,18 @@ func GenerateRecoveryCodes(count int) ([]string, error) {
 		for j := 4; j < 8; j++ {
 			out[j+1] = alphabet[int(buf[j])%len(alphabet)]
 		}
-		codes = append(codes, string(out[:]))
+		code := string(out[:])
+		if _, dup := seen[code]; dup {
+			continue
+		}
+		seen[code] = struct{}{}
+		codes = append(codes, code)
 	}
 	return codes, nil
 }
 
-func normalizeSecret(secret string) string {
+// NormalizeSecret strips formatting spaces, dashes, and padding from a Base32 TOTP secret.
+func NormalizeSecret(secret string) string {
 	s := strings.ToUpper(strings.TrimSpace(secret))
 	s = strings.ReplaceAll(s, " ", "")
 	s = strings.ReplaceAll(s, "-", "")
@@ -164,14 +175,30 @@ func normalizeSecret(secret string) string {
 	return s
 }
 
+// NormalizeRecoveryCode normalizes a user-submitted recovery code into uppercase alphanumeric form.
+func NormalizeRecoveryCode(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, "-", "")
+	s = strings.ReplaceAll(s, " ", "")
+	return s
+}
+
+func normalizeSecret(secret string) string {
+	return NormalizeSecret(secret)
+}
+
 func decodeSecret(secret string) ([]byte, error) {
-	clean := normalizeSecret(secret)
+	clean := NormalizeSecret(secret)
 	if clean == "" {
 		return nil, ErrInvalidSecret
 	}
 	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(clean)
-	if err != nil || len(key) == 0 {
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidSecret, err)
+	}
+	if len(key) < MinSecretBytes {
+		clear(key)
+		return nil, fmt.Errorf("%w: secret too short (%d bytes, min %d)", ErrInvalidSecret, len(key), MinSecretBytes)
 	}
 	return key, nil
 }

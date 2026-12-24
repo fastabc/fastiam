@@ -29,43 +29,49 @@ type (
 
 // MultiRealmConfig configures a full multi-realm fastiam Runtime.
 type MultiRealmConfig struct {
-	TablePrefix      string
-	SigningKeyID     string
-	SigningSecret    []byte
-	SecretBox        *cryptox.SecretBox
-	TokenPolicy      password.DomainTokenPolicy
-	Hasher           password.Hasher
-	TOTPIssuer       string
-	BasePath         string
-	ScopeSchema      authz.ScopeSchema
-	AnchorGuard      ScopeAnchorGuard
-	RealmGuard       RealmUpdateGuard
-	SessionBinding   SessionBindingResolver
-	RealmPriority    RealmPriorityResolver
-	ClientGrants     ClientGrantResolver
-	ScopeFromContext func(context.Context) string
-	Tracer           SpanStarter
-	Ephemeral        coord.EphemeralStore
-	Limiter          coord.Limiter
-	Constraints      []ResourceConstraint
-	Permissions      *policy.Registry
-	Now              func() time.Time
+	SigningKeyID        string
+	SigningSecret       []byte
+	SecretBox           *cryptox.SecretBox
+	TokenPolicy         iam.TokenPolicy
+	Hasher              password.Hasher
+	TOTPIssuer          string
+	BasePath            string
+	ScopeSchema         authz.ScopeSchema
+	AnchorGuard         ScopeAnchorGuard
+	RealmGuard          RealmUpdateGuard
+	SessionBinding      SessionBindingResolver
+	RealmPriority       RealmPriorityResolver
+	ClientGrants        ClientGrantResolver
+	ScopeFromContext    func(context.Context) string
+	Tracer              SpanStarter
+	Ephemeral           coord.EphemeralStore
+	Limiter             coord.Limiter
+	RevisionBroadcaster coord.RevisionBroadcaster
+	RevisionChannel     coord.RevisionChannel
+	Constraints         []ResourceConstraint
+	Permissions         *policy.Registry
+	Now                 func() time.Time
 }
 
 // SingleRealmConfig configures a streamlined single-realm fastiam Runtime.
 type SingleRealmConfig struct {
 	RealmID           string // defaults to "system"
+	Boundary          []string
 	SessionCookieName string
 	SigningKeyID      string
 	SigningSecret     []byte
 	SecretBox         *cryptox.SecretBox
-	TokenPolicy       password.DomainTokenPolicy
+	TokenPolicy       iam.TokenPolicy
 	Hasher            password.Hasher
 	TOTPIssuer        string
 	ScopeKinds        []string // optional flat child kinds allowed under root
+	ScopeFromContext  func(context.Context) string
+	Tracer            SpanStarter
 	Constraints       []ResourceConstraint
 	Permissions       *policy.Registry
-	Ephemeral         coord.EphemeralStore
-	Limiter           coord.Limiter
-	Now               func() time.Time
+	Ephemeral           coord.EphemeralStore
+	Limiter             coord.Limiter
+	RevisionBroadcaster coord.RevisionBroadcaster
+	RevisionChannel     coord.RevisionChannel
+	Now                 func() time.Time
 }

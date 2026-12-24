@@ -38,11 +38,24 @@ func (s *AuthService) IssuePATOnTx(ctx context.Context, tx storage.Store, in dom
 	return raw, cred, err
 }
 
-func (s *AuthService) issueTokenCredential(ctx context.Context, credType string, in domainid.TokenSpec) (string, domainid.Credential, error) {
-	return s.issueTokenCredentialOnStore(ctx, s.store, credType, in, true)
+func (s *AuthService) issueTokenCredential(ctx context.Context, credType domainid.CredentialType, in domainid.TokenSpec) (string, domainid.Credential, error) {
+	var (
+		raw  string
+		cred domainid.Credential
+	)
+	err := s.withAuditTx(ctx, func(tx storage.Store) error {
+		var txErr error
+		raw, cred, txErr = s.issueTokenCredentialOnStore(ctx, tx, credType, in, true)
+		return txErr
+	})
+	if err != nil {
+		return "", domainid.Credential{}, err
+	}
+	cred.SecretHash = ""
+	return raw, cred, nil
 }
 
-func (s *AuthService) issueTokenCredentialOnStore(ctx context.Context, st storage.Store, credType string, in domainid.TokenSpec, recordStandaloneAudit bool) (string, domainid.Credential, error) {
+func (s *AuthService) issueTokenCredentialOnStore(ctx context.Context, st storage.Store, credType domainid.CredentialType, in domainid.TokenSpec, recordStandaloneAudit bool) (string, domainid.Credential, error) {
 	rm, err := s.getRealmOnStore(ctx, st, in.RealmID)
 	if err != nil {
 		return "", domainid.Credential{}, err
@@ -128,18 +141,22 @@ func (s *AuthService) issueTokenCredentialOnStore(ctx context.Context, st storag
 		return "", domainid.Credential{}, err
 	}
 	if recordStandaloneAudit {
-		_ = s.audit.Record(ctx, domainaudit.Input{
+		if err := s.audit.RecordOnTx(ctx, st, domainaudit.Input{
 			RealmID:      rm.ID,
 			ActorID:      acc.ID,
 			ActorName:    acc.DisplayName,
 			ScopeID:      scopeOrDefault(scopeID, rm.RootScopeID),
 			ResourceType: "credential",
 			ResourceID:   cred.ID,
-			Action:       "auth.credential.create",
+			Action:       domainaudit.ActionTokenIssue,
 			Target:       cred.ID,
 			Result:       domainaudit.OutcomeSuccess,
-		})
+			OccurredAt:   now,
+		}); err != nil {
+			return "", domainid.Credential{}, err
+		}
 	}
+	cred.SecretHash = ""
 	return raw, cred, nil
 }
 
@@ -166,7 +183,7 @@ func (s *AuthService) authenticateTokenCredentialOnStore(
 	ctx context.Context,
 	st storage.Store,
 	expectedRealmID string,
-	credType string,
+	credType domainid.CredentialType,
 	rawToken string,
 	allowTouch bool,
 ) (domainid.Principal, domainid.Credential, error) {
@@ -285,6 +302,7 @@ func (s *AuthService) authenticateTokenOnStore(ctx context.Context, st storage.S
 	sessBase := s.sessionPrefixBase()
 	patBase := s.patPrefixBase()
 	svcBase := s.svcPrefixBase()
+	machineBase := s.machinePrefixBase()
 	switch {
 	case strings.HasPrefix(rawToken, sessBase):
 		prefix = sessBase
@@ -292,6 +310,8 @@ func (s *AuthService) authenticateTokenOnStore(ctx context.Context, st storage.S
 		prefix = patBase
 	case strings.HasPrefix(rawToken, svcBase):
 		prefix = svcBase
+	case strings.HasPrefix(rawToken, machineBase):
+		prefix = machineBase
 	default:
 		return domainid.Principal{}, ErrUnauthorized
 	}
@@ -309,6 +329,12 @@ func (s *AuthService) authenticateTokenOnStore(ctx context.Context, st storage.S
 		p, _, err = s.authenticateTokenCredentialOnStore(ctx, st, realmID, domainid.CredentialTypePAT, rawToken, allowTouch && allowed)
 	case svcBase:
 		p, _, err = s.authenticateTokenCredentialOnStore(ctx, st, realmID, domainid.CredentialTypeServiceKey, rawToken, allowTouch && allowed)
+	case machineBase:
+		ref, hashErr := s.tokens.Hash(machineBase+realmID+".", machineSecretKey(realmID), rawToken)
+		if hashErr != nil {
+			return domainid.Principal{}, ErrInvalidAccessToken
+		}
+		p, err = s.verifyMachineCredential(ctx, st, realmID, ref, "")
 	}
 	if err == nil && !allowed {
 		return domainid.Principal{}, ErrRealmMismatch

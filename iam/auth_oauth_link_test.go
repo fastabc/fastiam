@@ -17,7 +17,9 @@ import (
 
 func TestAuthenticatedOAuthLinkAndUnlinkFlows(t *testing.T) {
 	ctx := context.Background()
-	f := newAuthFixture(t)
+	f := newAuthFixture(t, func(cfg *identity.AuthConfig) {
+		cfg.AllowLoopbackOAuth = true
+	})
 	f.ensureSystemRealm()
 	f.createRealm("app", "scope_app", []string{"app:items.read"}, true)
 

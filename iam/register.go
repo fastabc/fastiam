@@ -20,8 +20,7 @@ import (
 )
 
 const (
-	bootstrapMarkerKey = "system.bootstrapped_owner_id"
-	passwordResetTTL   = 30 * time.Minute
+	passwordResetTTL = 30 * time.Minute
 )
 
 var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,62}$`)
@@ -48,6 +47,17 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 	if !rm.AuthPolicy.SelfRegisterEnabled {
 		return SessionResult{}, ErrRegistrationDisabled
 	}
+	if s.loginRateLimit > 0 && s.limiter != nil {
+		rateIP := domain.NormalizeIP(meta.IP)
+		rateKey := fmt.Sprintf("register:%s:%s", rm.ID, rateIP)
+		allowed, resetAt, err := s.limiter.Take(ctx, rateKey, s.loginRateLimit, s.loginRateWindow)
+		if err != nil {
+			return SessionResult{}, err
+		}
+		if !allowed {
+			return SessionResult{}, RateLimitError{Retry: resetAt}
+		}
+	}
 	email, err := normalizeEmail(in.Email)
 	if err != nil {
 		return SessionResult{}, err
@@ -55,7 +65,7 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 	username := ""
 	if rawUser := strings.ToLower(strings.TrimSpace(in.Username)); rawUser != "" && rm.AuthPolicy.AllowProfileUsername {
 		if !usernamePattern.MatchString(rawUser) {
-			return SessionResult{}, fmt.Errorf("%w: invalid username format", ErrInvalidCredentials)
+			return SessionResult{}, fmt.Errorf("%w: invalid username format", domain.ErrInvalid)
 		}
 		username = rawUser
 	}
@@ -64,7 +74,7 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 		displayName, _, _ = strings.Cut(email, "@")
 	}
 	if len(displayName) > 255 {
-		return SessionResult{}, fmt.Errorf("%w: display_name too long", ErrInvalidCredentials)
+		return SessionResult{}, fmt.Errorf("%w: display_name too long", domain.ErrInvalid)
 	}
 	if err := s.validateRealmPassword(rm, in.Password); err != nil {
 		return SessionResult{}, err
@@ -83,7 +93,10 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 		return SessionResult{}, err
 	}
 	now := s.now().UTC()
-	var acc domainid.Account
+	var (
+		acc         domainid.Account
+		commitRealm domainid.Realm
+	)
 	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		latestRealm, err := tx.GetRealm(ctx, rm.ID)
 		if err != nil {
@@ -95,6 +108,7 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 		if !latestRealm.AuthPolicy.SelfRegisterEnabled {
 			return ErrRegistrationDisabled
 		}
+		commitRealm = latestRealm
 		acc = domainid.Account{
 			ID:          accID,
 			RealmID:     latestRealm.ID,
@@ -134,7 +148,7 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 			ScopeID:      latestRealm.RootScopeID,
 			ResourceType: "account",
 			ResourceID:   acc.ID,
-			Action:       "auth.register",
+			Action:       domainaudit.ActionAuthRegister,
 			Target:       acc.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:   now,
@@ -143,7 +157,7 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 	if err != nil {
 		return SessionResult{}, err
 	}
-	return s.issueSessionTx(ctx, rm, acc, pwHash, "", "", meta.IP, meta.UserAgent, "password_register", meta.HTTPS, now)
+	return s.issueSessionTx(ctx, commitRealm, acc, pwHash, "", "", meta.IP, meta.UserAgent, "password_register", meta.HTTPS, now)
 }
 
 // SetPassword sets or replaces an account's password (admin operation), deletes pending resets,
@@ -164,7 +178,7 @@ func (s *AuthService) SetPassword(ctx context.Context, realmID, accountID, newPa
 	if p, ok := domainid.PrincipalFrom(ctx); ok && p.AccountID != "" {
 		actorID = p.AccountID
 	}
-	return s.applyPasswordChange(ctx, rm, strings.TrimSpace(accountID), actorID, pwHash, "iam:accounts.reset_password", nil)
+	return s.applyPasswordChange(ctx, rm, strings.TrimSpace(accountID), actorID, pwHash, domainaudit.ActionAccountResetPassword, nil)
 }
 
 // ChangePassword lets an authenticated human session change its own password after verifying currentPassword.
@@ -179,6 +193,21 @@ func (s *AuthService) ChangePassword(ctx context.Context, principal domainid.Pri
 	if !rm.Enabled || !rm.AuthPolicy.PasswordLoginEnabled {
 		return ErrLocalPasswordDisabled
 	}
+	now := s.now().UTC()
+	acc, _, err := s.verifyActiveHumanSession(ctx, s.store, rm, principal, now)
+	if err != nil {
+		return err
+	}
+	rateKey := fmt.Sprintf("chgpwd:%s:%s", rm.ID, acc.ID)
+	if s.loginRateLimit > 0 && s.limiter != nil {
+		allowed, resetAt, err := s.limiter.Take(ctx, rateKey, s.loginRateLimit, s.loginRateWindow)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return RateLimitError{Retry: resetAt}
+		}
+	}
 	if err := s.validateRealmPassword(rm, newPassword); err != nil {
 		return err
 	}
@@ -187,27 +216,36 @@ func (s *AuthService) ChangePassword(ctx context.Context, principal domainid.Pri
 	if err != nil {
 		return err
 	}
-	matched := false
+	var matchedHash string
 	for _, c := range creds {
 		if c.RevokedAt == nil && s.hasher.Verify(currentPassword, c.SecretHash) {
-			matched = true
+			matchedHash = c.SecretHash
 			break
 		}
 	}
-	if !matched {
-		return ErrInvalidCredentials
+	if matchedHash == "" {
+		meta := domain.RequestMetaFrom(ctx)
+		var existingHash string
+		for _, c := range creds {
+			if c.RevokedAt == nil && c.SecretHash != "" {
+				existingHash = c.SecretHash
+				break
+			}
+		}
+		return s.recordPasswordFailureAndLockout(ctx, rm, acc, existingHash, acc.Email, meta.IP, meta.UserAgent, "change_password", "invalid_password", ErrInvalidCredentials, now)
 	}
 	pwHash, err := s.hasher.Hash(newPassword)
 	if err != nil {
 		return err
 	}
-	return s.applyPasswordChange(ctx, rm, principal.AccountID, principal.AccountID, pwHash, "auth.change_password", func(tx storage.Store) error {
-		sess, err := tx.GetSession(ctx, rm.ID, principal.SessionID)
-		if err != nil || sess.AccountID != principal.AccountID || sess.RevokedAt != nil || !s.now().UTC().Before(sess.ExpiresAt) {
-			return ErrUnauthorized
-		}
-		return nil
+	err = s.applyPasswordChange(ctx, rm, principal.AccountID, principal.AccountID, pwHash, domainaudit.ActionAuthChangePassword, func(tx storage.Store) error {
+		_, _, err := s.verifyActiveHumanSession(ctx, tx, rm, principal, s.now().UTC())
+		return err
 	})
+	if err == nil && s.limiter != nil {
+		_ = s.limiter.Reset(ctx, rateKey)
+	}
+	return err
 }
 
 // CreatePasswordReset supersedes previous reset tokens for accountID and returns a single-use
@@ -234,7 +272,7 @@ func (s *AuthService) CreatePasswordReset(ctx context.Context, realmID, accountI
 		return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
 			RealmID: rm.ID, ActorID: actorID, ScopeID: rm.RootScopeID,
 			ResourceType: "account", ResourceID: strings.TrimSpace(accountID),
-			Action: "iam:accounts.reset_link", Target: strings.TrimSpace(accountID),
+			Action: domainaudit.ActionAccountResetLink, Target: strings.TrimSpace(accountID),
 			Result: domainaudit.OutcomeSuccess, OccurredAt: s.now().UTC(),
 		})
 	})
@@ -289,7 +327,7 @@ func (s *AuthService) RedeemPasswordReset(ctx context.Context, realmID, rawToken
 		}
 		return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
 			RealmID: rm.ID, ActorID: acc.ID, ActorName: acc.DisplayName, ScopeID: rm.RootScopeID,
-			ResourceType: "account", ResourceID: acc.ID, Action: "auth.reset_password", Target: acc.ID,
+			ResourceType: "account", ResourceID: acc.ID, Action: domainaudit.ActionAuthResetPassword, Target: acc.ID,
 			Result: domainaudit.OutcomeSuccess, OccurredAt: now,
 		})
 	})
@@ -386,7 +424,26 @@ func (s *AuthService) UnlockAccount(ctx context.Context, realmID, accountID stri
 	err := s.withAuditTx(ctx, func(tx storage.Store) error {
 		var err error
 		out, err = s.UnlockAccountOnTx(ctx, tx, realmID, accountID)
-		return err
+		if err != nil {
+			return err
+		}
+		actorID, actorName := auditActorFromContext(ctx, out.ID)
+		scopeID := ""
+		if rm, err := tx.GetRealm(ctx, out.RealmID); err == nil {
+			scopeID = rm.RootScopeID
+		}
+		return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+			RealmID:      out.RealmID,
+			ActorID:      actorID,
+			ActorName:    actorName,
+			ScopeID:      scopeID,
+			ResourceType: "account",
+			ResourceID:   out.ID,
+			Action:       domainaudit.ActionAccountUnlock,
+			Target:       out.ID,
+			Result:       domainaudit.OutcomeSuccess,
+			OccurredAt:   s.now().UTC(),
+		})
 	})
 	return out, err
 }
@@ -420,12 +477,18 @@ func normalizePage(limit, offset, def, maxLimit int) (int, int) {
 }
 
 func findBootstrappedOwner(ctx context.Context, st storage.Store, normEmail string) (domainid.Account, bool, error) {
-	if bindings, err := st.ListBindingsByScopes(ctx, domainid.SystemRealmID, []string{authz.RootScopeID}); err == nil {
-		for _, b := range bindings {
-			if b.RoleID == domainid.SystemOwnerRoleID && b.SubjectType == authz.SubjectTypeAccount {
-				if existing, err := st.GetAccount(ctx, domainid.SystemRealmID, b.SubjectID); err == nil {
-					return existing, true, nil
-				}
+	bindings, err := st.ListBindingsByScopes(ctx, domainid.SystemRealmID, []string{authz.RootScopeID})
+	if err != nil {
+		return domainid.Account{}, false, err
+	}
+	for _, b := range bindings {
+		if b.RoleID == domainid.SystemOwnerRoleID && b.SubjectType == authz.SubjectTypeAccount {
+			existing, err := st.GetAccount(ctx, domainid.SystemRealmID, b.SubjectID)
+			if err == nil {
+				return existing, true, nil
+			}
+			if !errors.Is(err, domain.ErrNotFound) {
+				return domainid.Account{}, false, err
 			}
 		}
 	}
@@ -453,7 +516,12 @@ func (s *AuthService) BootstrapSystemOwnerWithOptions(
 	if err := password.DefaultPolicy().Validate(rawPassword); err != nil {
 		return domainid.Account{}, false, fmt.Errorf("%w: %v", ErrInvalidPassword, err)
 	}
-	if existing, found, _ := findBootstrappedOwner(ctx, s.store, normEmail); found {
+	if opts.SessionTTL < 0 || (opts.SessionTTL > 0 && opts.SessionTTL < time.Second) {
+		return domainid.Account{}, false, fmt.Errorf("%w: session_ttl must be at least 1s", domain.ErrInvalid)
+	}
+	if existing, found, err := findBootstrappedOwner(ctx, s.store, normEmail); err != nil {
+		return domainid.Account{}, false, err
+	} else if found {
 		return existing, false, nil
 	}
 
@@ -483,7 +551,7 @@ func (s *AuthService) BootstrapSystemOwnerWithOptions(
 		}
 		if _, err := tx.GetScopeNode(ctx, authz.RootScopeID); errors.Is(err, domain.ErrNotFound) {
 			if err := tx.CreateScopeNode(ctx, authz.ScopeNode{
-				ID: authz.RootScopeID, Path: "/" + authz.RootScopeID, Kind: "platform", Slug: authz.RootScopeID, Name: rootName, CreatedAt: now,
+				ID: authz.RootScopeID, Path: "/" + authz.RootScopeID, Kind: authz.ScopeKindPlatform, Slug: authz.RootScopeID, Name: rootName, CreatedAt: now,
 			}); err != nil && !errors.Is(err, domain.ErrConflict) {
 				return err
 			}
@@ -493,7 +561,7 @@ func (s *AuthService) BootstrapSystemOwnerWithOptions(
 		if _, err := tx.GetRealm(ctx, domainid.SystemRealmID); errors.Is(err, domain.ErrNotFound) {
 			sp := domainid.DefaultSessionPolicy(domainid.SystemRealmID, opts.BasePath)
 			sp.CookiePath = NormalizeCookiePath(opts.BasePath)
-			if opts.SessionTTL > 0 && sp.TTLSeconds == 86400 && opts.SessionTTL != 24*time.Hour {
+			if opts.SessionTTL >= time.Second {
 				sp.TTLSeconds = int(opts.SessionTTL / time.Second)
 			}
 			if err := tx.CreateRealm(ctx, domainid.Realm{
@@ -510,7 +578,7 @@ func (s *AuthService) BootstrapSystemOwnerWithOptions(
 			if err := tx.UpsertRole(ctx, authz.PolicyRole{
 				ID: domainid.SystemOwnerRoleID, RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID,
 				SystemRealmOnly: true, Name: "System Owner", Description: "Full administrative access across the entire scope tree",
-				BuiltIn: true, Rules: map[string]string{"*": authz.EffectAllow}, CreatedAt: now,
+				BuiltIn: true, Rules: map[string]authz.Effect{"*": authz.EffectAllow}, CreatedAt: now,
 			}); err != nil {
 				return err
 			}
@@ -542,7 +610,7 @@ func (s *AuthService) BootstrapSystemOwnerWithOptions(
 		}
 		if err := s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
 			RealmID: domainid.SystemRealmID, ActorID: acc.ID, ActorName: acc.DisplayName, ScopeID: authz.RootScopeID,
-			ResourceType: "account", ResourceID: acc.ID, Action: "system.bootstrap", Target: acc.ID, Result: domainaudit.OutcomeSuccess, OccurredAt: now,
+			ResourceType: "account", ResourceID: acc.ID, Action: domainaudit.ActionSystemBootstrap, Target: acc.ID, Result: domainaudit.OutcomeSuccess, OccurredAt: now,
 		}); err != nil {
 			return err
 		}
@@ -632,7 +700,7 @@ func normalizeEmail(raw string) (string, error) {
 	email := strings.ToLower(strings.TrimSpace(raw))
 	parsed, err := mail.ParseAddress(email)
 	if err != nil || parsed.Address != email || len(email) > 255 {
-		return "", fmt.Errorf("%w: invalid email address", ErrInvalidCredentials)
+		return "", fmt.Errorf("%w: invalid email address", domain.ErrInvalid)
 	}
 	return email, nil
 }

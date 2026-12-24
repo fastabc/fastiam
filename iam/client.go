@@ -10,13 +10,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
-	"github.com/fastabc/fastiam/authkit/password"
-
+	"github.com/fastabc/fastiam/audit"
 	"github.com/fastabc/fastiam/domain"
+	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
-	"github.com/fastabc/fastkit/cryptox"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 var (
@@ -40,13 +41,28 @@ type ClientPatch struct {
 type ClientService struct {
 	store        storage.Store
 	realms       *RealmRegistry
-	tokens       *password.TokenRing
+	tokens       *cryptox.TokenRing
 	clientGrants ClientGrantResolver
 	secretPrefix string
+	audit        *audit.Recorder
+	now          func() time.Time
+}
+
+// SetAudit attaches an operational audit recorder for Client CRUD and secret rotation.
+func (s *ClientService) SetAudit(aud *audit.Recorder) { s.audit = aud }
+
+// SetClock overrides the clock used for validation and audit timestamps.
+func (s *ClientService) SetClock(fn func() time.Time) { s.now = fn }
+
+func (s *ClientService) clock() time.Time {
+	if s != nil && s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // NewClientService creates a ClientService sharing the realm registry and signing TokenRing.
-func NewClientService(store storage.Store, realms *RealmRegistry, tokens *password.TokenRing) (*ClientService, error) {
+func NewClientService(store storage.Store, realms *RealmRegistry, tokens *cryptox.TokenRing) (*ClientService, error) {
 	if store == nil || realms == nil || tokens == nil {
 		return nil, errors.New("iam: store, realm registry, and token ring are required")
 	}
@@ -119,7 +135,7 @@ func (s *ClientService) CreateClientOnTx(ctx context.Context, tx storage.Store, 
 	}
 
 	if client.ClientCredentials != nil {
-		if err := validateClientCredentialsBinding(ctx, tx, rm, client, s.clientGrants); err != nil {
+		if err := validateClientCredentialsBinding(ctx, tx, rm, client, s.clientGrants, s.clock()); err != nil {
 			return domainid.Client{}, "", err
 		}
 	}
@@ -151,11 +167,33 @@ func (s *ClientService) CreateClient(ctx context.Context, in domainid.ClientSpec
 		saved       domainid.Client
 		plainSecret string
 	)
-	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err := runAuditedTx(ctx, s.store, s.audit, func(tx storage.Store) error {
 		var err error
 		saved, plainSecret, err = s.CreateClientOnTx(ctx, tx, in)
-		return err
-	})
+		if err != nil {
+			return err
+		}
+		if s.audit != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			scopeID := ""
+			if rm, err := tx.GetRealm(ctx, saved.RealmID); err == nil {
+				scopeID = rm.RootScopeID
+			}
+			return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      saved.RealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      scopeID,
+				ResourceType: "client",
+				ResourceID:   saved.ID,
+				Action:       domainaudit.ActionClientCreate,
+				Target:       saved.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				OccurredAt:   s.clock(),
+			})
+		}
+		return nil
+	}, true)
 	if err != nil {
 		return domainid.Client{}, "", err
 	}
@@ -234,11 +272,33 @@ func (s *ClientService) UpdateClientOnTx(ctx context.Context, tx storage.Store, 
 // UpdateClient applies patch to a Client inside WithPolicyTx (bumping Client.Revision).
 func (s *ClientService) UpdateClient(ctx context.Context, realmID, id string, patch ClientPatch) (domainid.Client, error) {
 	var saved domainid.Client
-	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err := runAuditedTx(ctx, s.store, s.audit, func(tx storage.Store) error {
 		var err error
 		_, saved, err = s.UpdateClientOnTx(ctx, tx, realmID, id, patch)
-		return err
-	})
+		if err != nil {
+			return err
+		}
+		if s.audit != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			scopeID := ""
+			if rm, err := tx.GetRealm(ctx, saved.RealmID); err == nil {
+				scopeID = rm.RootScopeID
+			}
+			return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      saved.RealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      scopeID,
+				ResourceType: "client",
+				ResourceID:   saved.ID,
+				Action:       domainaudit.ActionClientUpdate,
+				Target:       saved.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				OccurredAt:   s.clock(),
+			})
+		}
+		return nil
+	}, true)
 	if err != nil {
 		return domainid.Client{}, err
 	}
@@ -281,11 +341,34 @@ func (s *ClientService) RotateSecret(ctx context.Context, realmID, id string) (d
 		saved       domainid.Client
 		plainSecret string
 	)
-	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err := runAuditedTx(ctx, s.store, s.audit, func(tx storage.Store) error {
 		var err error
 		saved, plainSecret, err = s.RotateSecretOnTx(ctx, tx, realmID, id)
-		return err
-	})
+		if err != nil {
+			return err
+		}
+		if s.audit != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			scopeID := ""
+			if rm, err := tx.GetRealm(ctx, saved.RealmID); err == nil {
+				scopeID = rm.RootScopeID
+			}
+			return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      saved.RealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      scopeID,
+				ResourceType: "client",
+				ResourceID:   saved.ID,
+				Action:       domainaudit.ActionClientUpdate,
+				Target:       saved.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				Detail:       map[string]any{"rotate_secret": true, "revision": saved.Revision},
+				OccurredAt:   s.clock(),
+			})
+		}
+		return nil
+	}, true)
 	if err != nil {
 		return domainid.Client{}, "", err
 	}
@@ -314,10 +397,32 @@ func (s *ClientService) DeleteClientOnTx(ctx context.Context, tx storage.Store, 
 
 // DeleteClient deletes a Client inside WithPolicyTx.
 func (s *ClientService) DeleteClient(ctx context.Context, realmID, id string) error {
-	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
-		_, err := s.DeleteClientOnTx(ctx, tx, realmID, id)
-		return err
-	})
+	_, err := runAuditedTx(ctx, s.store, s.audit, func(tx storage.Store) error {
+		deleted, err := s.DeleteClientOnTx(ctx, tx, realmID, id)
+		if err != nil {
+			return err
+		}
+		if s.audit != nil {
+			actorID, actorName := auditActorFromContext(ctx, "")
+			scopeID := ""
+			if rm, err := tx.GetRealm(ctx, deleted.RealmID); err == nil {
+				scopeID = rm.RootScopeID
+			}
+			return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+				RealmID:      deleted.RealmID,
+				ActorID:      actorID,
+				ActorName:    actorName,
+				ScopeID:      scopeID,
+				ResourceType: "client",
+				ResourceID:   deleted.ID,
+				Action:       domainaudit.ActionClientDelete,
+				Target:       deleted.ID,
+				Result:       domainaudit.OutcomeSuccess,
+				OccurredAt:   s.clock(),
+			})
+		}
+		return nil
+	}, true)
 	return err
 }
 
@@ -341,7 +446,7 @@ func ValidateSPIFFEURI(raw string) error {
 }
 
 func clientSecretDomain(realmID, clientID string) string {
-	return password.Domain("client", realmID, clientID)
+	return cryptox.Domain("client", realmID, clientID)
 }
 
 func normalizeClient(c *domainid.Client) error {
@@ -371,9 +476,11 @@ func normalizeClient(c *domainid.Client) error {
 		if c.Kind != domainid.ClientKindService || c.Public || c.RequirePKCE || len(c.RedirectURIs) != 0 || len(c.AllowedScopes) != 0 || c.WorkloadSPIFFEURI != "" || len(c.AllowedPermissions) != 0 {
 			return fmt.Errorf("%w: client_credentials requires a confidential service client without browser or workload grants", ErrInvalidClient)
 		}
-		g.TenantID, g.SiteID, g.ServiceAccountID = strings.TrimSpace(g.TenantID), strings.TrimSpace(g.SiteID), strings.TrimSpace(g.ServiceAccountID)
-		if g.TenantID == "" || g.SiteID == "" || g.ServiceAccountID == "" {
-			return fmt.Errorf("%w: client_credentials requires tenant_id, site_id and service_account_id", ErrInvalidClient)
+		g.Audience = strings.TrimSpace(g.Audience)
+		g.ScopeID = strings.TrimSpace(g.ScopeID)
+		g.ServiceAccountID = strings.TrimSpace(g.ServiceAccountID)
+		if g.Audience == "" || g.ServiceAccountID == "" {
+			return fmt.Errorf("%w: client_credentials requires audience and service_account_id", ErrInvalidClient)
 		}
 		for _, permission := range g.Permissions {
 			if !oauthScopePattern.MatchString(permission) {

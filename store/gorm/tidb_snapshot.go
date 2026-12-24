@@ -3,7 +3,6 @@ package gormstore
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"strings"
 
 	"github.com/fastabc/fastiam/store"
@@ -35,7 +34,7 @@ func (s *Store) tidbSnapshot(ctx context.Context, fn func(store.Store) error) (e
 
 type selectOnlyPool struct{ source gorm.ConnPool }
 
-var errSnapshotWrite = errors.New("gormstore: read-only snapshot")
+var errSnapshotWrite = store.ErrReadOnlySnapshot
 
 func (selectOnlyPool) PrepareContext(context.Context, string) (*sql.Stmt, error) {
 	return nil, errSnapshotWrite
@@ -46,7 +45,16 @@ func (selectOnlyPool) ExecContext(context.Context, string, ...any) (sql.Result, 
 
 func snapshotQuery(q string) bool {
 	q = strings.TrimSpace(q)
-	return len(q) > 6 && strings.EqualFold(q[:7], "SELECT ") && !strings.Contains(q, ";")
+	if len(q) <= 6 || !strings.EqualFold(q[:7], "SELECT ") || strings.Contains(q, ";") {
+		return false
+	}
+	upper := strings.ToUpper(q)
+	for _, forbidden := range []string{" FOR UPDATE", " FOR SHARE", " LOCK IN SHARE MODE", " FOR NO KEY UPDATE", " FOR KEY SHARE"} {
+		if strings.Contains(upper, forbidden) {
+			return false
+		}
+	}
+	return true
 }
 
 func (p selectOnlyPool) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {

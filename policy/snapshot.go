@@ -37,7 +37,7 @@ func compileRole(r authz.PolicyRole) compiledRole {
 	cond, err := ParseCondition(r.ConditionJSON)
 	rules := make([]compiledRule, 0, len(r.Rules))
 	for pat, eff := range r.Rules {
-		switch strings.ToUpper(eff) {
+		switch authz.Effect(strings.ToUpper(string(eff))) {
 		case authz.EffectDeny:
 			rules = append(rules, compiledRule{pattern: pat, isDeny: true})
 		case authz.EffectAllow:
@@ -63,7 +63,7 @@ func (cr compiledRole) matchesAnyRule(perm string) bool {
 
 type subjectIndexKey struct {
 	realmID     string
-	subjectType string
+	subjectType authz.SubjectType
 	subjectID   string
 }
 
@@ -71,6 +71,7 @@ type subjectIndexKey struct {
 // It is stored in an atomic.Pointer on Engine and replaced atomically whenever PolicyVersion advances.
 type policySnapshot struct {
 	version                  int64
+	reservedVersion          uint64
 	reservedResourcePrefixes []string
 	realms                   map[string]domainid.Realm
 	realmBoundaryErr    map[string]error
@@ -110,7 +111,7 @@ func (e *Engine) loadSnapshotObserved(ctx context.Context, st storage.Store, use
 		snap, err := e.compileSnapshot(ctx, st, ver)
 		return snap, "bypass", err
 	}
-	if cur := e.cache.Load(); cur != nil && cur.version == ver {
+	if cur := e.cache.Load(); cur != nil && cur.version == ver && cur.reservedVersion == e.registry.reservedRev() {
 		return cur, "hit", nil
 	}
 	snap, err := e.rebuildSnapshotCoalesced(ctx, st, ver)
@@ -128,7 +129,7 @@ func (e *Engine) rebuildSnapshotCoalesced(ctx context.Context, st storage.Store,
 			return nil, err
 		}
 		e.flightMu.Lock()
-		if cur := e.cache.Load(); cur != nil && cur.version == ver {
+		if cur := e.cache.Load(); cur != nil && cur.version == ver && cur.reservedVersion == e.registry.reservedRev() {
 			e.flightMu.Unlock()
 			return cur, nil
 		}
@@ -160,7 +161,7 @@ func (e *Engine) rebuildSnapshotCoalesced(ctx context.Context, st storage.Store,
 			defer func() {
 				e.flightMu.Lock()
 				if f.err == nil && f.snap != nil {
-					if cur := e.cache.Load(); cur == nil || f.snap.version > cur.version {
+					if cur := e.cache.Load(); cur == nil || f.snap.version > cur.version || (f.snap.version == cur.version && f.snap.reservedVersion > cur.reservedVersion) {
 						e.cache.Store(f.snap)
 					}
 				}
@@ -196,7 +197,7 @@ func (e *Engine) loadSnapshotForTx(ctx context.Context, tx storage.Store, baseVe
 // modifying the global cache.
 func (e *Engine) loadSnapshotForTxObserved(ctx context.Context, tx storage.Store, baseVersion int64) (*policySnapshot, string, error) {
 	if baseVersion > 0 {
-		if cur := e.cache.Load(); cur != nil && cur.version == baseVersion {
+		if cur := e.cache.Load(); cur != nil && cur.version == baseVersion && cur.reservedVersion == e.registry.reservedRev() {
 			return cur, "hit", nil
 		}
 		// An active write transaction can hold a policy fence. Never join
@@ -260,6 +261,7 @@ func buildCompiledSnapshot(ctx context.Context, st storage.Store, ver int64, reg
 
 	snap := &policySnapshot{
 		version:                  ver,
+		reservedVersion:          reg.reservedRev(),
 		reservedResourcePrefixes: reg.ReservedResourcePrefixes(),
 		realms:                   make(map[string]domainid.Realm, len(realms)),
 		realmBoundaryErr:    make(map[string]error, len(realms)),

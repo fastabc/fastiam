@@ -63,10 +63,10 @@ func (m *Memory) check(ctx context.Context) error {
 	return nil
 }
 
-func validKey(k string) bool { return len(k) > 0 && len(k) <= 512 }
+func validKey(k string) bool { return len(k) > 0 && len(k) <= MaxKeyBytes }
 
 func (m *Memory) Set(ctx context.Context, namespace, name string, value []byte, ttl time.Duration) error {
-	if !validKey(namespace) || !validKey(name) || ttl <= 0 || len(value) > 16<<10 {
+	if !validKey(namespace) || !validKey(name) || ttl <= 0 || len(value) > MaxValueBytes {
 		return ErrInvalidInput
 	}
 	m.mu.Lock()
@@ -162,6 +162,9 @@ func (m *Memory) PublishRevision(ctx context.Context, channel RevisionChannel, r
 	if err := m.check(ctx); err != nil {
 		return err
 	}
+	if _, exists := m.rev[channel]; !exists && len(m.rev) >= m.max {
+		return ErrCapacity
+	}
 	if rev <= m.rev[channel] {
 		return nil
 	}
@@ -227,5 +230,6 @@ func (m *Memory) Close() error {
 	}
 	clear(m.items)
 	clear(m.limits)
+	clear(m.rev)
 	return nil
 }

@@ -1,20 +1,10 @@
 package password
 
 import (
-	"crypto/rand"
 	"errors"
 	"strings"
 	"testing"
 )
-
-func testSecret(t *testing.T) []byte {
-	t.Helper()
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
 
 func TestPBKDF2AndCompositeHasher(t *testing.T) {
 	fast := PBKDF2Hasher{Iterations: 5_000}
@@ -70,43 +60,5 @@ func TestPolicyValidate(t *testing.T) {
 	}
 	if err := pol.Validate("Valid\x00Pass!1"); !errors.Is(err, ErrInvalidPassword) {
 		t.Fatalf("expected NUL rejection, got %v", err)
-	}
-}
-
-func TestDomainTokenPolicyRealmIsolation(t *testing.T) {
-	ring, err := NewTokenRing("k1", testSecret(t), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ring.Close()
-
-	dp := DomainTokenPolicy{
-		Ring:               ring,
-		SessionTokenPrefix: "fmsess_",
-		PATTokenPrefix:     "fmapi_",
-	}
-	raw, digest, err := dp.IssueSession("alpha")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(raw, "fmsess_alpha_k1.") {
-		t.Fatalf("unexpected session token format: %q", raw)
-	}
-	got, err := dp.HashSession("alpha", raw)
-	if err != nil || got != digest {
-		t.Fatalf("HashSession(alpha) = (%q,%v), want %q", got, err, digest)
-	}
-	if _, err := dp.HashSession("beta", raw); err == nil {
-		t.Fatal("cross-realm session hash must fail")
-	}
-	pat, patDigest, err := dp.IssuePAT()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(pat, "fmapi_k1.") {
-		t.Fatalf("unexpected PAT prefix: %q", pat)
-	}
-	if gotPAT, err := dp.HashPAT(pat); err != nil || gotPAT != patDigest {
-		t.Fatalf("HashPAT failed: (%q,%v)", gotPAT, err)
 	}
 }

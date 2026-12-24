@@ -13,9 +13,9 @@ var (
 	ErrInvalidScopePath      = errors.New("authz: invalid scope path")
 	ErrMaxDepthExceeded      = errors.New("authz: max tree depth exceeded")
 	ErrScopeCycle            = errors.New("authz: cannot move node into itself or descendant")
-	ErrRootImmutable         = errors.New("authz: root node cannot be moved or deleted")
-	ErrScopeAnchoredByTenant = errors.New("authz: scope subtree is anchored by an active entity")
-	ErrScopeMoveBlocked      = errors.New("authz: scope move violates domain anchor invariant")
+	ErrRootImmutable    = errors.New("authz: root node cannot be moved or deleted")
+	ErrScopeAnchored    = errors.New("authz: scope subtree is anchored by an active entity")
+	ErrScopeMoveBlocked = errors.New("authz: scope move violates domain anchor invariant")
 )
 
 // MaxScopeDepth limits arbitrary nesting to prevent runaway materialized paths.

@@ -18,17 +18,16 @@ import (
 const (
 	scheme = "argon2id"
 
-	maxPasswordBytes = 1024
-	minMemoryKiB     = 8 * 1024
-	maxMemoryKiB     = 512 * 1024
-	minTime          = 1
-	maxTime          = 16
-	minThreads       = 1
-	maxThreads       = 16
-	minSaltLen       = 8
-	maxSaltLen       = 64
-	minKeyLen        = 16
-	maxKeyLen        = 64
+	minMemoryKiB = 8 * 1024
+	maxMemoryKiB = 512 * 1024
+	minTime      = 1
+	maxTime      = 16
+	minThreads   = 1
+	maxThreads   = 16
+	minSaltLen   = 8
+	maxSaltLen   = 64
+	minKeyLen    = 16
+	maxKeyLen    = 64
 )
 
 // ErrInvalidParams indicates Argon2id parameters outside safe bounds.
@@ -114,15 +113,20 @@ func (*Hasher) Scheme() string { return scheme }
 
 // Hash derives an Argon2id PHC string with a fresh cryptographic salt.
 func (h *Hasher) Hash(pw string) (string, error) {
-	if pw == "" || len(pw) > maxPasswordBytes {
-		return "", fmt.Errorf("argon2: password length must be in [1, %d]", maxPasswordBytes)
+	if h == nil || h.params.validate() != nil {
+		return "", ErrInvalidParams
+	}
+	if pw == "" || len(pw) > password.MaxPasswordBytes {
+		return "", fmt.Errorf("argon2: password length must be in [1, %d]", password.MaxPasswordBytes)
 	}
 	p := h.params
 	salt := make([]byte, int(p.SaltLen))
+	defer clear(salt)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
 	key := xargon2.IDKey([]byte(pw), salt, p.Time, p.Memory, p.Threads, p.KeyLen)
+	defer clear(key)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		xargon2.Version,
 		p.Memory,
@@ -135,24 +139,32 @@ func (h *Hasher) Hash(pw string) (string, error) {
 
 // Verify compares pw against an Argon2id PHC string in constant time.
 func (*Hasher) Verify(pw, encoded string) bool {
-	if pw == "" || len(pw) > maxPasswordBytes || encoded == "" {
+	if pw == "" || len(pw) > password.MaxPasswordBytes || encoded == "" {
 		return false
 	}
 	p, salt, want, ok := parsePHC(encoded)
 	if !ok {
 		return false
 	}
+	defer clear(salt)
+	defer clear(want)
 	got := xargon2.IDKey([]byte(pw), salt, p.Time, p.Memory, p.Threads, uint32(len(want)))
+	defer clear(got)
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
 // NeedsRehash reports whether encoded is invalid or weaker than h's configured parameters.
 func (h *Hasher) NeedsRehash(encoded string) bool {
-	p, _, want, ok := parsePHC(encoded)
+	if h == nil || h.params.validate() != nil {
+		return true
+	}
+	p, salt, want, ok := parsePHC(encoded)
+	defer clear(salt)
+	defer clear(want)
 	if !ok {
 		return true
 	}
-	return p.Memory < h.params.Memory || p.Time < h.params.Time || p.Threads != h.params.Threads || uint32(len(want)) != h.params.KeyLen
+	return p.Memory < h.params.Memory || p.Time < h.params.Time || p.Threads != h.params.Threads || p.SaltLen < h.params.SaltLen || uint32(len(want)) != h.params.KeyLen
 }
 
 func parsePHC(encoded string) (Params, []byte, []byte, bool) {
@@ -169,6 +181,7 @@ func parsePHC(encoded string) (Params, []byte, []byte, bool) {
 		return Params{}, nil, nil, false
 	}
 	var p Params
+	var seenM, seenT, seenP bool
 	for _, kv := range strings.Split(parts[3], ",") {
 		k, v, found := strings.Cut(kv, "=")
 		if !found {
@@ -180,17 +193,29 @@ func parsePHC(encoded string) (Params, []byte, []byte, bool) {
 		}
 		switch k {
 		case "m":
-			p.Memory = uint32(n)
-		case "t":
-			p.Time = uint32(n)
-		case "p":
-			if n > 255 {
+			if seenM {
 				return Params{}, nil, nil, false
 			}
+			seenM = true
+			p.Memory = uint32(n)
+		case "t":
+			if seenT {
+				return Params{}, nil, nil, false
+			}
+			seenT = true
+			p.Time = uint32(n)
+		case "p":
+			if seenP || n > 255 {
+				return Params{}, nil, nil, false
+			}
+			seenP = true
 			p.Threads = uint8(n)
 		default:
 			return Params{}, nil, nil, false
 		}
+	}
+	if !seenM || !seenT || !seenP {
+		return Params{}, nil, nil, false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
@@ -203,6 +228,8 @@ func parsePHC(encoded string) (Params, []byte, []byte, bool) {
 	p.SaltLen = uint32(len(salt))
 	p.KeyLen = uint32(len(key))
 	if p.validate() != nil {
+		clear(salt)
+		clear(key)
 		return Params{}, nil, nil, false
 	}
 	return p, salt, key, true

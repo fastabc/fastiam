@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/fastabc/fastiam/audit"
-	"github.com/fastabc/fastiam/authkit/password"
+	"github.com/fastabc/fastiam/coord"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
@@ -16,17 +16,24 @@ import (
 	"github.com/fastabc/fastiam/policy"
 	"github.com/fastabc/fastiam/scope"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
-// Runtime bundles Store, Scope, Policy, Audit, IAM, and PDP services under one facade.
+// Runtime bundles Store, Scope, Policy, Audit, Realms, IAM, Invitations, OIDC, and PDP services under one facade.
 type Runtime struct {
-	Store   store.Store
-	Scopes  *scope.Service
-	Policy  *policy.Engine
-	Audit   *audit.Recorder
-	IAM     *iam.AuthService
-	PDP     *pdp.DecisionService
-	realmID string
+	Store       store.Store
+	Scopes      *scope.Service
+	Policy      *policy.Engine
+	Audit       *audit.Recorder
+	Realms      *iam.RealmRegistry
+	IAM         *iam.AuthService
+	Invitations *iam.InvitationService
+	OIDC        *iam.OIDCServer
+	PDP         *pdp.DecisionService
+	realmID     string
+	scopeFn     func(context.Context) string
+	stopSync    context.CancelFunc
+	syncDone    <-chan struct{}
 }
 
 // NewMultiRealm constructs a full multi-realm Runtime with optional host SPIs.
@@ -34,7 +41,7 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 	if st == nil {
 		return nil, errors.New("fastiam: store is required")
 	}
-	if len(cfg.SigningSecret) < password.MinSigningKeyBytes && cfg.TokenPolicy.Ring == nil {
+	if len(cfg.SigningSecret) < cryptox.MinSigningKeyBytes && cfg.TokenPolicy.Ring == nil {
 		return nil, errors.New("fastiam: SigningSecret (>= 32 bytes) or TokenPolicy.Ring is required")
 	}
 	schema := cfg.ScopeSchema
@@ -49,10 +56,10 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 		return nil, err
 	}
 
-	eng := policy.NewEngine(st, cfg.Permissions)
-	if cfg.Tracer != nil {
-		eng.SetTracer(cfg.Tracer)
-	}
+	eng := policy.NewEngine(st, cfg.Permissions,
+		policy.WithClock(cfg.Now),
+		policy.WithTracer(cfg.Tracer),
+	)
 	for _, c := range cfg.Constraints {
 		eng.RegisterConstraint(c)
 	}
@@ -63,11 +70,33 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 	}
 
 	realms := iam.NewRealmRegistry(st)
+	realms.SetBoundaryValidator(eng.ValidateBusinessBoundary)
+	realms.SetClock(cfg.Now)
+	realms.SetAudit(aud)
 	if cfg.RealmGuard != nil {
 		realms.AddUpdateGuard(cfg.RealmGuard)
 	}
 	if _, err := realms.EnsureSystemRealm(context.Background(), cfg.BasePath); err != nil {
 		return nil, err
+	}
+
+	var (
+		stopSync context.CancelFunc
+		syncDone <-chan struct{}
+	)
+	if cfg.RevisionBroadcaster != nil {
+		ch := cfg.RevisionChannel
+		if ch == "" {
+			ch = coord.PolicyRevision
+		}
+		syncCtx, cancel := context.WithCancel(context.Background())
+		done, err := eng.StartRevisionSync(syncCtx, cfg.RevisionBroadcaster, ch, realms.NotifyPolicyVersion)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		stopSync = cancel
+		syncDone = done
 	}
 
 	authCfg := iam.AuthConfig{
@@ -77,7 +106,7 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 		TokenPolicy:    cfg.TokenPolicy,
 		SecretBox:      cfg.SecretBox,
 		SigningKeyID:   cfg.SigningKeyID,
-		SigningSecret:  string(cfg.SigningSecret),
+		SigningSecret:  cfg.SigningSecret,
 		TOTPIssuer:     cfg.TOTPIssuer,
 		Audit:          aud,
 		Ephemeral:      cfg.Ephemeral,
@@ -87,21 +116,39 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 	}
 	authSvc, err := iam.NewAuthService(st, realms, authCfg)
 	if err != nil {
+		if stopSync != nil {
+			stopSync()
+			if syncDone != nil {
+				<-syncDone
+			}
+		}
 		return nil, err
 	}
 	pdpSvc, err := pdp.NewStoreService(st, eng, authSvc)
 	if err != nil {
+		if stopSync != nil {
+			stopSync()
+			if syncDone != nil {
+				<-syncDone
+			}
+		}
 		return nil, err
 	}
 
 	return &Runtime{
-		Store:   st,
-		Scopes:  scopes,
-		Policy:  eng,
-		Audit:   aud,
-		IAM:     authSvc,
-		PDP:     pdpSvc,
-		realmID: domainid.SystemRealmID,
+		Store:       st,
+		Scopes:      scopes,
+		Policy:      eng,
+		Audit:       aud,
+		Realms:      realms,
+		IAM:         authSvc,
+		Invitations: iam.NewInvitationService(authSvc),
+		OIDC:        iam.NewOIDCServer(authSvc),
+		PDP:         pdpSvc,
+		realmID:     domainid.SystemRealmID,
+		scopeFn:     cfg.ScopeFromContext,
+		stopSync:    stopSync,
+		syncDone:    syncDone,
 	}, nil
 }
 
@@ -118,7 +165,7 @@ func NewSingleRealm(st store.Store, cfg SingleRealmConfig) (*Runtime, error) {
 			Name:     "single_realm",
 			MaxDepth: 1,
 			AllowedChildren: map[string][]string{
-				"platform": allowed,
+				string(authz.ScopeKindPlatform): allowed,
 			},
 		}
 	}
@@ -127,22 +174,37 @@ func NewSingleRealm(st store.Store, cfg SingleRealmConfig) (*Runtime, error) {
 		binding = fixedCookieBinding{name: cn}
 	}
 	rt, err := NewMultiRealm(st, MultiRealmConfig{
-		SigningKeyID:   cfg.SigningKeyID,
-		SigningSecret:  cfg.SigningSecret,
-		SecretBox:      cfg.SecretBox,
-		TokenPolicy:    cfg.TokenPolicy,
-		Hasher:         cfg.Hasher,
-		TOTPIssuer:     cfg.TOTPIssuer,
-		ScopeSchema:    schema,
-		SessionBinding: binding,
-		Constraints:    cfg.Constraints,
-		Permissions:    cfg.Permissions,
-		Ephemeral:      cfg.Ephemeral,
-		Limiter:        cfg.Limiter,
-		Now:            cfg.Now,
+		SigningKeyID:     cfg.SigningKeyID,
+		SigningSecret:    cfg.SigningSecret,
+		SecretBox:        cfg.SecretBox,
+		TokenPolicy:      cfg.TokenPolicy,
+		Hasher:           cfg.Hasher,
+		TOTPIssuer:       cfg.TOTPIssuer,
+		ScopeSchema:      schema,
+		SessionBinding:   binding,
+		ScopeFromContext: cfg.ScopeFromContext,
+		Tracer:           cfg.Tracer,
+		Constraints:      cfg.Constraints,
+		Permissions:      cfg.Permissions,
+		Ephemeral:           cfg.Ephemeral,
+		Limiter:             cfg.Limiter,
+		RevisionBroadcaster: cfg.RevisionBroadcaster,
+		RevisionChannel:     cfg.RevisionChannel,
+		Now:                 cfg.Now,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if realmID != domainid.SystemRealmID {
+		if _, _, err := rt.Realms.SeedRealmIfAbsent(context.Background(), domainid.RealmSpec{
+			ID:          realmID,
+			Name:        realmID,
+			RootScopeID: authz.RootScopeID,
+			Boundary:    cfg.Boundary,
+		}); err != nil {
+			_ = rt.Close()
+			return nil, err
+		}
 	}
 	rt.realmID = realmID
 	return rt, nil
@@ -194,20 +256,40 @@ func (r *Runtime) ConsumeStepUp(ctx context.Context, req *http.Request, action, 
 
 // RecordAudit persists an operational audit event for principal.
 func (r *Runtime) RecordAudit(ctx context.Context, action, target string, p domainid.Principal) error {
+	realmID := strings.TrimSpace(p.RealmID)
+	if realmID == "" {
+		realmID = r.realmID
+	}
+	scopeID := ""
+	if r.scopeFn != nil {
+		scopeID = strings.TrimSpace(r.scopeFn(ctx))
+	}
+	if scopeID == "" {
+		scopeID = authz.RootScopeID
+	}
 	return r.Audit.Record(ctx, domainaudit.Input{
-		RealmID:   p.RealmID,
+		RealmID:   realmID,
 		ActorID:   p.AccountID,
 		ActorName: p.DisplayName,
 		Action:    action,
 		Target:    target,
-		ScopeID:   authz.RootScopeID,
+		ScopeID:   scopeID,
 		Result:    domainaudit.OutcomeSuccess,
 	})
 }
 
-// Close releases underlying store resources.
+// Close stops background revision synchronization and releases underlying store resources.
 func (r *Runtime) Close() error {
-	if r == nil || r.Store == nil {
+	if r == nil {
+		return nil
+	}
+	if r.stopSync != nil {
+		r.stopSync()
+		if r.syncDone != nil {
+			<-r.syncDone
+		}
+	}
+	if r.Store == nil {
 		return nil
 	}
 	return r.Store.Close()

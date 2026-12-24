@@ -4,19 +4,18 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
-	"github.com/fastabc/fastiam/scope"
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/scope"
 	storage "github.com/fastabc/fastiam/store"
 )
 
 // guardRealmRootChange runs inside the caller's policy transaction. The new
 // root must be live and retain all scoped references, including references to
 // soft-deleted descendants which may be restored later.
-func guardRealmRootChange(ctx context.Context, tx storage.Store, before, after domainid.Realm) error {
+func (r *RealmRegistry) guardRealmRootChange(ctx context.Context, tx storage.Store, before, after domainid.Realm) error {
 	if before.RootScopeID == after.RootScopeID {
 		return nil
 	}
@@ -93,7 +92,7 @@ func guardRealmRootChange(ctx context.Context, tx storage.Store, before, after d
 		}
 	}
 
-	now := time.Now().UTC()
+	now := r.clock()
 	for offset := 0; ; offset += pageSize {
 		page, err := tx.PageInvitations(ctx, storage.InvitationFilter{
 			RealmID: realmID,

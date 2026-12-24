@@ -9,12 +9,12 @@ import (
 	"time"
 
 	"github.com/fastabc/fastiam/authkit/oauth2"
-	"github.com/fastabc/fastiam/authkit/password"
 
 	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 const (
@@ -23,7 +23,6 @@ const (
 	oauthExchangePrefix     = "oauthexchange_"
 	oauthLinkPrefix         = "oauthlink_"
 	oauthLinkCompletePrefix = "oauthlinkdone_"
-	oauthMFAPrefix          = "fd_omfa_"
 	oauthMFAChallengeTTL    = 3 * time.Minute
 	oauthLinkCompleteTTL    = 2 * time.Minute
 	oauthMFAMaxAttempts     = 5
@@ -153,7 +152,7 @@ func (s *AuthService) StartOAuth(ctx context.Context, realmID, providerID, redir
 	if resolvedRedirect == "" {
 		resolvedRedirect = strings.TrimSpace(redirectURI)
 	}
-	if err := oauth2.ValidateEndpointURLWithOptions(resolvedRedirect, s.allowPrivateOAuthIPs); err != nil {
+	if err := oauth2.ValidateRedirectURL(resolvedRedirect, oauth2.WithURLAllowPrivateIPs(s.allowPrivateOAuthIPs)); err != nil {
 		return "", "", fmt.Errorf("%w: %v", ErrInvalidRedirectURI, err)
 	}
 
@@ -293,7 +292,7 @@ func (s *AuthService) HandleOAuthCallback(ctx context.Context, realmID, provider
 
 // ExchangeOAuthCode atomically consumes a 30-second single-use exchange code returned by HandleOAuthCallback.
 // If the account requires TOTP verification under the realm's MFA policy, the verified pending identity is
-// persisted into the "oauthmfa" namespace with a 3-minute TTL ("fd_omfa_" prefix) and an
+// persisted into the "oauthmfa" namespace with a 3-minute TTL (TokenPolicy.OAuthMFAPrefix) and an
 // *OAuthMFAChallengeError (unwrapping to ErrTOTPRequired) is returned so the client can complete Stage 2
 // via VerifyOAuthMFAChallenge without losing the OAuth exchange.
 func (s *AuthService) ExchangeOAuthCode(ctx context.Context, realmID, exchangeCode, ip, userAgent string, https bool) (SessionResult, oauth2.ExternalProfile, error) {
@@ -337,7 +336,7 @@ func (s *AuthService) ExchangeOAuthCode(ctx context.Context, realmID, exchangeCo
 			oauthPendingEntry: pending,
 			ExpiresAt:         now.Add(oauthMFAChallengeTTL),
 		}
-		chalToken, err := s.putOAuthEphemeral(ctx, "oauthmfa", oauthMFAPrefix, rm.ID, chalEntry, oauthMFAChallengeTTL)
+		chalToken, err := s.putOAuthEphemeral(ctx, "oauthmfa", s.tokenPolicy.OAuthMFAPrefix, rm.ID, chalEntry, oauthMFAChallengeTTL)
 		if err != nil {
 			return SessionResult{}, oauth2.ExternalProfile{}, err
 		}
@@ -366,7 +365,7 @@ func (s *AuthService) VerifyOAuthMFAChallenge(ctx context.Context, realmID, chal
 	}
 
 	challengeToken = strings.TrimSpace(challengeToken)
-	digest, err := s.tokens.Hash(oauthMFAPrefix, password.Domain("oauth", "oauthmfa", rm.ID), challengeToken)
+	digest, err := s.tokens.Hash(s.tokenPolicy.OAuthMFAPrefix, cryptox.Domain("oauth", "oauthmfa", rm.ID), challengeToken)
 	if err != nil {
 		return SessionResult{}, oauth2.ExternalProfile{}, ErrOAuthInvalidState
 	}
@@ -423,6 +422,7 @@ func (s *AuthService) VerifyOAuthMFAChallenge(ctx context.Context, realmID, chal
 		return SessionResult{}, oauth2.ExternalProfile{}, err
 	}
 
+	var recoveryCredID string
 	if rm.AuthPolicy.MFAMode != domainid.MFAModeOff && hasTOTP {
 		failAttempt := func(reason string, retErr error) (SessionResult, oauth2.ExternalProfile, error) {
 			entry.Attempts++
@@ -448,23 +448,24 @@ func (s *AuthService) VerifyOAuthMFAChallenge(ctx context.Context, realmID, chal
 			return SessionResult{}, oauth2.ExternalProfile{}, err
 		}
 		if !valid {
-			redeemed, rErr := s.redeemRecoveryCode(ctx, rm, acc, code, now)
+			matchedID, rErr := s.matchRecoveryCode(ctx, s.store, rm, acc, code)
 			if rErr != nil {
 				s.reputOAuthMFAChallenge(ctx, digest, entry, now)
 				return SessionResult{}, oauth2.ExternalProfile{}, rErr
 			}
-			if !redeemed {
+			if matchedID == "" {
 				return failAttempt("invalid_totp", ErrInvalidTOTP)
 			}
+			recoveryCredID = matchedID
 		}
 	}
 
-	if s.limiter != nil {
-		_ = s.limiter.Reset(ctx, rateKey)
-	}
-	res, err := s.issueSessionTx(ctx, rm, acc, "", activeTOTP.SecretHash, "", ip, userAgent, method, https, now)
+	res, err := s.issueSessionTxWithRehash(ctx, rm, acc, "", nil, activeTOTP.SecretHash, recoveryCredID, "", ip, userAgent, method, https, now)
 	if err != nil {
 		return SessionResult{}, oauth2.ExternalProfile{}, err
+	}
+	if s.limiter != nil {
+		_ = s.limiter.Reset(ctx, rateKey)
 	}
 	return res, entry.Profile, nil
 }
@@ -518,12 +519,22 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 	}
 
 	now := s.now().UTC()
+	if s.loginRateLimit > 0 && s.limiter != nil {
+		rateKey := fmt.Sprintf("oauthlink_confirm:%s:%s", rm.ID, principal.AccountID)
+		allowed, resetAt, err := s.limiter.Take(ctx, rateKey, s.loginRateLimit, s.loginRateWindow)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return RateLimitError{Retry: resetAt}
+		}
+	}
 	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
-		acc, err := tx.GetAccount(ctx, rm.ID, principal.AccountID)
+		acc, _, err := s.verifyActiveHumanSession(ctx, tx, rm, principal, now)
 		if err != nil {
 			return ErrUnauthorized
 		}
-		if accountAvailable(acc, now) != nil || !strings.EqualFold(acc.Email, pending.Profile.Email) {
+		if !strings.EqualFold(acc.Email, pending.Profile.Email) {
 			return ErrUnauthorized
 		}
 		pwCreds, err := tx.ListCredentials(ctx, rm.ID, acc.ID, domainid.CredentialTypePassword)
@@ -548,10 +559,6 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 				return ErrUnauthorized
 			}
 		}
-		sess, err := tx.GetSession(ctx, rm.ID, principal.SessionID)
-		if err != nil || sess.AccountID != acc.ID || sess.RevokedAt != nil || !now.Before(sess.ExpiresAt) {
-			return ErrUnauthorized
-		}
 		if err := ensureExternalIdentityBindable(ctx, tx, rm.ID, acc.ID, pending.ProviderID, pending.Profile.Issuer, pending.Profile.Subject); err != nil {
 			return err
 		}
@@ -574,7 +581,7 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "external_identity",
 			ResourceID:   pending.ProviderID + ":" + pending.Profile.Subject,
-			Action:       "auth.oauth.link",
+			Action:       domainaudit.ActionOAuthLink,
 			Target:       pending.ProviderID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:   now,
@@ -712,7 +719,7 @@ func (s *AuthService) StartOAuthLink(ctx context.Context, principal domainid.Pri
 	if resolvedRedirect == "" {
 		resolvedRedirect = strings.TrimSpace(redirectURI)
 	}
-	if err := oauth2.ValidateEndpointURLWithOptions(resolvedRedirect, s.allowPrivateOAuthIPs); err != nil {
+	if err := oauth2.ValidateRedirectURL(resolvedRedirect, oauth2.WithURLAllowPrivateIPs(s.allowPrivateOAuthIPs)); err != nil {
 		return "", "", fmt.Errorf("%w: %v", ErrInvalidRedirectURI, err)
 	}
 
@@ -931,7 +938,7 @@ func (s *AuthService) CompleteOAuthLink(ctx context.Context, principal domainid.
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "external_identity",
 			ResourceID:   idp.ID + ":" + pending.Profile.Subject,
-			Action:       "auth.oauth.link",
+			Action:       domainaudit.ActionOAuthLink,
 			Target:       idp.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:   now,
@@ -1011,7 +1018,7 @@ func (s *AuthService) UnlinkOAuthIdentity(ctx context.Context, principal domaini
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "external_identity",
 			ResourceID:   target.ProviderID + ":" + target.Subject,
-			Action:       "auth.oauth.unlink",
+			Action:       domainaudit.ActionOAuthUnlink,
 			Target:       target.ProviderID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:   now,
@@ -1024,31 +1031,19 @@ func requireInteractiveHumanPrincipal(principal domainid.Principal) error {
 	if principal.RealmID == "" || principal.AccountID == "" || principal.SessionID == "" || principal.Ceiling != nil {
 		return ErrUnauthorized
 	}
-	if principal.Kind != "" && principal.Kind != domainid.AccountKindHuman {
-		return ErrForbidden
-	}
-	if principal.CredentialKind != "" && principal.CredentialKind != domainid.AuthenticatedSession {
+	if principal.Kind != domainid.AccountKindHuman || principal.CredentialKind != domainid.AuthenticatedSession {
 		return ErrForbidden
 	}
 	return nil
 }
 
 func (s *AuthService) verifyLiveHumanSession(ctx context.Context, st storage.Store, realmID string, principal domainid.Principal, now time.Time) (domainid.Account, error) {
-	acc, err := st.GetAccount(ctx, realmID, principal.AccountID)
+	rm, err := s.getRealmOnStore(ctx, st, realmID)
 	if err != nil {
-		return domainid.Account{}, ErrUnauthorized
+		return domainid.Account{}, err
 	}
-	if acc.Kind != domainid.AccountKindHuman {
-		return domainid.Account{}, ErrForbidden
-	}
-	if availErr := accountAvailable(acc, now); availErr != nil {
-		return domainid.Account{}, availErr
-	}
-	sess, err := st.GetSession(ctx, realmID, principal.SessionID)
-	if err != nil || sess.AccountID != acc.ID || sess.RevokedAt != nil || !now.Before(sess.ExpiresAt) {
-		return domainid.Account{}, ErrUnauthorized
-	}
-	return acc, nil
+	acc, _, err := s.verifyActiveHumanSession(ctx, st, rm, principal, now)
+	return acc, err
 }
 
 func ensureExternalIdentityBindable(ctx context.Context, st storage.Store, realmID, accountID, providerID, issuer, subject string) error {
@@ -1121,7 +1116,7 @@ func (s *AuthService) putOAuthEphemeral(ctx context.Context, namespace, prefix, 
 	if err != nil {
 		return "", err
 	}
-	raw, digest, err := s.tokens.Issue(prefix, password.Domain("oauth", namespace, realmID))
+	raw, digest, err := s.tokens.Issue(prefix, cryptox.Domain("oauth", namespace, realmID))
 	if err != nil {
 		return "", err
 	}
@@ -1132,7 +1127,7 @@ func (s *AuthService) putOAuthEphemeral(ctx context.Context, namespace, prefix, 
 }
 
 func (s *AuthService) takeOAuthEphemeral(ctx context.Context, namespace, prefix, realmID, raw string, out any) error {
-	digest, err := s.tokens.Hash(prefix, password.Domain("oauth", namespace, realmID), strings.TrimSpace(raw))
+	digest, err := s.tokens.Hash(prefix, cryptox.Domain("oauth", namespace, realmID), strings.TrimSpace(raw))
 	if err != nil {
 		return ErrOAuthInvalidState
 	}

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/fastabc/fastkit/errx"
@@ -83,13 +84,31 @@ type Provider struct {
 	pkce               bool
 }
 
-// NewProvider validates cfg with strict HTTPS/loopback and SSRF checks and resolves preset defaults.
-func NewProvider(cfg ProviderConfig) (*Provider, error) {
-	return NewProviderWithOptions(cfg, false)
+// ProviderOption configures Provider validation and SSRF policy.
+type ProviderOption func(*urlPolicyConfig)
+
+// WithProviderAllowPrivateIPs permits private RFC1918/ULA IP addresses on provider endpoints.
+func WithProviderAllowPrivateIPs(allow bool) ProviderOption {
+	return func(c *urlPolicyConfig) { c.allowPrivateIPs = allow }
 }
 
-// NewProviderWithOptions validates cfg and resolves preset defaults, optionally allowing private IP literals.
-func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider, error) {
+// WithProviderAllowLoopback permits loopback provider endpoints (for local development or testing).
+func WithProviderAllowLoopback(allow bool) ProviderOption {
+	return func(c *urlPolicyConfig) { c.allowLoopback = allow }
+}
+
+// NewProvider validates cfg with strict HTTPS and SSRF checks and resolves preset defaults.
+func NewProvider(cfg ProviderConfig, opts ...ProviderOption) (*Provider, error) {
+	var pol urlPolicyConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&pol)
+		}
+	}
+	return newProviderWithPolicy(cfg, pol.allowPrivateIPs, pol.allowLoopback)
+}
+
+func newProviderWithPolicy(cfg ProviderConfig, allowPrivateIPs, allowLoopback bool) (*Provider, error) {
 	id := strings.ToLower(strings.TrimSpace(cfg.ID))
 	kind := strings.ToLower(strings.TrimSpace(cfg.Kind))
 	if id == "" {
@@ -128,21 +147,20 @@ func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider
 	explicitEndpoints := strings.TrimSpace(cfg.AuthURL) != "" && strings.TrimSpace(cfg.TokenURL) != ""
 
 	if spec, ok := builtinPresetSpecByKey[kind]; ok {
-		d := spec.desc
-		p.displayName = d.DisplayName
-		p.issuer = d.DefaultIssuer
-		p.authURL = d.DefaultAuthURL
-		p.tokenURL = d.DefaultTokenURL
-		p.userInfoURL = d.DefaultUserInfoURL
-		p.jwksURL = d.DefaultJWKSURL
-		p.scopes = slices.Clone(d.DefaultScopes)
-		p.pkce = d.DefaultPKCE
+		p.displayName = spec.displayName
+		p.issuer = spec.issuer
+		p.authURL = spec.authURL
+		p.tokenURL = spec.tokenURL
+		p.userInfoURL = spec.userInfoURL
+		p.jwksURL = spec.jwksURL
+		p.scopes = slices.Clone(spec.scopes)
+		p.pkce = spec.pkce
 		p.scopeSeparator = spec.scopeSeparator
-		p.tokenAuthMethod = d.TokenAuthMethod
+		p.tokenAuthMethod = spec.tokenAuthMethod
 		p.usesIDToken = spec.usesIDToken
 		p.tokenUserOnly = spec.tokenUserOnly
 
-		if err := applyPresetDerivedEndpoints(p, spec, explicitEndpoints, allowPrivateIPs); err != nil {
+		if err := applyPresetDerivedEndpoints(p, spec, explicitEndpoints, allowPrivateIPs, allowLoopback); err != nil {
 			return nil, err
 		}
 		switch kind {
@@ -229,7 +247,7 @@ func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider
 		p.qqOpenIDURL,
 	} {
 		if endpoint != "" {
-			if err := ValidateEndpointURLWithOptions(endpoint, allowPrivateIPs); err != nil {
+			if err := validateOutboundURL(endpoint, allowPrivateIPs, allowLoopback); err != nil {
 				return nil, errx.SafeError(
 					fmt.Sprintf("%s (%s): %s", ErrInvalidProviderConfig.Error(), id, err.Error()),
 					errors.Join(ErrInvalidProviderConfig, err),
@@ -249,7 +267,7 @@ func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider
 	return p, nil
 }
 
-func applyPresetDerivedEndpoints(p *Provider, spec presetSpec, explicitEndpoints, allowPrivateIPs bool) error {
+func applyPresetDerivedEndpoints(p *Provider, spec presetSpec, explicitEndpoints, allowPrivateIPs, allowLoopback bool) error {
 	switch p.kind {
 	case PresetMicrosoft:
 		tenant := p.tenant
@@ -265,7 +283,7 @@ func applyPresetDerivedEndpoints(p *Provider, spec presetSpec, explicitEndpoints
 		p.tokenURL = fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", tenant)
 	case PresetGitLab:
 		if p.domain != "" {
-			base, err := validateBaseDomain(p.domain, p.id, allowPrivateIPs)
+			base, err := validateBaseDomain(p.domain, p.id, allowPrivateIPs, allowLoopback)
 			if err != nil {
 				return err
 			}
@@ -282,7 +300,7 @@ func applyPresetDerivedEndpoints(p *Provider, spec presetSpec, explicitEndpoints
 			}
 			return nil
 		}
-		base, err := validateBaseDomain(p.domain, p.id, allowPrivateIPs)
+		base, err := validateBaseDomain(p.domain, p.id, allowPrivateIPs, allowLoopback)
 		if err != nil {
 			return err
 		}
@@ -338,22 +356,22 @@ func applyPresetDerivedEndpoints(p *Provider, spec presetSpec, explicitEndpoints
 		p.issuer = base
 		p.authURL = base + "/admin/oauth/authorize"
 		p.tokenURL = base + "/admin/oauth/access_token"
-		p.userInfoURL = base + "/admin/api/2025-01/shop.json"
+		p.userInfoURL = base + "/admin/api/2025-10/shop.json"
 	}
 	return nil
 }
 
 func validIdentifierSegment(s string) bool {
-	return tenantPattern.MatchString(s) && !strings.Contains(s, "..")
+	return tenantPattern.MatchString(s) && s != "." && !strings.Contains(s, "..")
 }
 
 func validHostName(s string) bool {
 	return hostPattern.MatchString(s) && !strings.Contains(s, "..") && !strings.HasSuffix(s, ".")
 }
 
-func validateBaseDomain(raw, id string, allowPrivateIPs bool) (string, error) {
+func validateBaseDomain(raw, id string, allowPrivateIPs, allowLoopback bool) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if err := ValidateEndpointURLWithOptions(trimmed, allowPrivateIPs); err != nil {
+	if err := validateOutboundURL(trimmed, allowPrivateIPs, allowLoopback); err != nil {
 		return "", errx.SafeError(
 			fmt.Sprintf("%s (%s): %s", ErrInvalidProviderConfig.Error(), id, err.Error()),
 			errors.Join(ErrInvalidProviderConfig, err),
@@ -381,8 +399,12 @@ func (p *Provider) JWKSURL() string         { return p.jwksURL }
 func (p *Provider) Scopes() []string        { return slices.Clone(p.scopes) }
 
 // RegistrationFingerprint returns a deterministic SHA-256 fingerprint binding the provider's
-// endpoints, issuer, and client_id so callback state cannot be replayed across reconfigured providers.
+// endpoints, issuer, auxiliary URLs, PKCE, token auth method, and client_id so callback state
+// cannot be replayed across reconfigured providers.
 func (p *Provider) RegistrationFingerprint() string {
-	b, _ := json.Marshal([7]string{p.kind, p.issuer, p.authURL, p.tokenURL, p.userInfoURL, p.jwksURL, p.clientID})
+	b, _ := json.Marshal([12]string{
+		p.kind, p.issuer, p.authURL, p.tokenURL, p.userInfoURL, p.jwksURL, p.clientID,
+		p.githubEmailsURL, p.bitbucketEmailsURL, p.qqOpenIDURL, strconv.FormatBool(p.pkce), p.tokenAuthMethod,
+	})
 	return fmt.Sprintf("provider:%x", sha256.Sum256(b))
 }

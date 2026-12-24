@@ -88,7 +88,7 @@ func (s *AuthService) lookupOrProvisionOAuthAccount(
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "account",
 			ResourceID:   acc.ID,
-			Action:       "auth.oauth.provision",
+			Action:       domainaudit.ActionOAuthProvision,
 			Target:       idp.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:         now,
@@ -144,6 +144,7 @@ func (s *AuthService) tryLDAPFallback(ctx context.Context, rm domainid.Realm, id
 			lastErr = err
 			continue
 		}
+		cfg.AllowLoopback = s.allowLoopbackLDAP
 		userInfo, err := ldap.Authenticate(ctx, cfg, identifier, rawPassword)
 		if err != nil {
 			lastErr = err
@@ -241,7 +242,7 @@ func (s *AuthService) resolveOrProvisionLDAPAccount(
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "account",
 			ResourceID:   acc.ID,
-			Action:       "auth.ldap.provision",
+			Action:       domainaudit.ActionLDAPProvision,
 			Target:       acc.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:         now,

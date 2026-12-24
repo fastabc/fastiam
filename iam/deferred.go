@@ -78,7 +78,7 @@ func (s *AuthService) VerifyDeferredCredentialOnStore(ctx context.Context, st st
 		if err != nil {
 			return domainid.Principal{}, err
 		}
-		if cred.AccountID != old.AccountID || cred.Type != string(old.CredentialKind) || cred.SecretHash == "" ||
+		if cred.AccountID != old.AccountID || cred.Type != domainid.CredentialType(old.CredentialKind) || cred.SecretHash == "" ||
 			cred.RevokedAt != nil || (cred.ExpiresAt != nil && !now.Before(*cred.ExpiresAt)) {
 			return domainid.Principal{}, ErrUnauthorized
 		}

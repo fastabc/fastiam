@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/hkdf"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -88,6 +87,20 @@ var (
 	keyIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 )
 
+// RateLimitError wraps ErrRateLimited with the retry delay so HTTP layers can emit Retry-After.
+type RateLimitError struct {
+	Retry time.Duration
+}
+
+func (e RateLimitError) Error() string { return ErrRateLimited.Error() }
+func (e RateLimitError) Unwrap() error { return ErrRateLimited }
+func (e RateLimitError) RetryAfter() time.Duration {
+	if e.Retry < time.Second {
+		return time.Second
+	}
+	return e.Retry
+}
+
 // ClientGrantResolver returns the host-declared allowed permissions for a confidential
 // client_credentials grant against audience. A nil/empty result disables the grant.
 type ClientGrantResolver func(ctx context.Context, client domainid.Client, audience string) ([]string, error)
@@ -97,19 +110,21 @@ type AuthConfig struct {
 	ClientGrants           ClientGrantResolver
 	SessionBinding         SessionBindingResolver
 	RealmPriority          RealmPriorityResolver
-	TokenPolicy            password.DomainTokenPolicy
+	TokenPolicy            TokenPolicy
 	SecretBox              *cryptox.SecretBox
 	SigningKeyID           string
-	SigningSecret          string
-	PreviousSigningKeys    map[string]string
+	SigningSecret          []byte
+	PreviousSigningKeys    map[string][]byte
 	EncryptionKeyID        string
-	EncryptionKey          string // 32-byte hex string
-	PreviousEncryptionKeys map[string]string
+	EncryptionKey          []byte // 32-byte raw AES-256 key
+	PreviousEncryptionKeys map[string][]byte
 	RequireEncryptionKey   bool
 	TOTPIssuer             string
 	LoginRateLimit         int           // default: 20 per window (set < 0 to disable)
 	LoginRateWindow        time.Duration // default: 5 minutes
 	AllowPrivateOAuthIPs   bool
+	AllowLoopbackOAuth     bool // test/local-only opt-in; loopback OAuth endpoints are blocked by default
+	AllowLoopbackLDAP      bool // test/local-only opt-in; loopback LDAP servers are blocked by default
 
 	Audit       *audit.Recorder
 	Ephemeral   coord.EphemeralStore
@@ -119,8 +134,8 @@ type AuthConfig struct {
 	Now         func() time.Time
 }
 
-// NewTokenRing constructs an immutable authkit/password.TokenRing from cfg.
-func NewTokenRing(cfg AuthConfig) (*password.TokenRing, error) {
+// NewTokenRing constructs an immutable fastkit/cryptox.TokenRing from cfg.
+func NewTokenRing(cfg AuthConfig) (*cryptox.TokenRing, error) {
 	if cfg.TokenPolicy.Ring != nil {
 		return cfg.TokenPolicy.Ring, nil
 	}
@@ -128,17 +143,21 @@ func NewTokenRing(cfg AuthConfig) (*password.TokenRing, error) {
 	if keyID == "" {
 		keyID = "primary"
 	}
-	if len(cfg.SigningSecret) < password.MinSigningKeyBytes {
-		return nil, fmt.Errorf("iam: signing_secret must be at least %d bytes", password.MinSigningKeyBytes)
+	if len(cfg.SigningSecret) < cryptox.MinSigningKeyBytes {
+		return nil, fmt.Errorf("iam: signing_secret must be at least %d bytes", cryptox.MinSigningKeyBytes)
 	}
 	var prev map[string][]byte
 	if len(cfg.PreviousSigningKeys) > 0 {
 		prev = make(map[string][]byte, len(cfg.PreviousSigningKeys))
 		for id, sec := range cfg.PreviousSigningKeys {
-			prev[id] = []byte(sec)
+			cp := make([]byte, len(sec))
+			copy(cp, sec)
+			prev[id] = cp
 		}
 	}
-	return password.NewTokenRing(keyID, []byte(cfg.SigningSecret), prev)
+	active := make([]byte, len(cfg.SigningSecret))
+	copy(active, cfg.SigningSecret)
+	return cryptox.NewTokenRing(keyID, active, prev)
 }
 
 // NewSecretBox returns cfg.SecretBox if supplied, otherwise constructs a versioned
@@ -147,25 +166,27 @@ func NewSecretBox(cfg AuthConfig) (*cryptox.SecretBox, error) {
 	if cfg.SecretBox != nil {
 		return cfg.SecretBox, nil
 	}
-	if cfg.EncryptionKey != "" || cfg.RequireEncryptionKey || cfg.EncryptionKeyID != "" || len(cfg.PreviousEncryptionKeys) > 0 {
+	if len(cfg.EncryptionKey) > 0 || cfg.RequireEncryptionKey || cfg.EncryptionKeyID != "" || len(cfg.PreviousEncryptionKeys) > 0 {
 		if !keyIDPattern.MatchString(cfg.EncryptionKeyID) {
 			return nil, errors.New("iam: explicit encryption requires a valid encryption_key_id")
 		}
-		active, err := hex.DecodeString(strings.TrimSpace(cfg.EncryptionKey))
-		if err != nil || len(active) != 32 {
-			return nil, errors.New("iam: encryption_key must be a 32-byte hex string")
+		if len(cfg.EncryptionKey) != 32 {
+			return nil, errors.New("iam: encryption_key must be 32 bytes")
 		}
 		keys := make(map[string][]byte, len(cfg.PreviousEncryptionKeys)+1)
+		active := make([]byte, 32)
+		copy(active, cfg.EncryptionKey)
 		keys[cfg.EncryptionKeyID] = active
 		for id, raw := range cfg.PreviousEncryptionKeys {
 			if !keyIDPattern.MatchString(id) || id == cfg.EncryptionKeyID {
 				return nil, fmt.Errorf("iam: invalid or duplicate previous encryption key id %q", id)
 			}
-			decoded, err := hex.DecodeString(strings.TrimSpace(raw))
-			if err != nil || len(decoded) != 32 {
-				return nil, fmt.Errorf("iam: previous encryption key %q must be 32-byte hex", id)
+			if len(raw) != 32 {
+				return nil, fmt.Errorf("iam: previous encryption key %q must be 32 bytes", id)
 			}
-			keys[id] = decoded
+			cp := make([]byte, 32)
+			copy(cp, raw)
+			keys[id] = cp
 		}
 		return cryptox.NewSecretBox(cfg.EncryptionKeyID, keys)
 	}
@@ -174,15 +195,15 @@ func NewSecretBox(cfg AuthConfig) (*cryptox.SecretBox, error) {
 	if keyID == "" {
 		keyID = "primary"
 	}
-	if !keyIDPattern.MatchString(keyID) || len(cfg.SigningSecret) < password.MinSigningKeyBytes {
-		return nil, fmt.Errorf("iam: signing_secret must be at least %d bytes", password.MinSigningKeyBytes)
+	if !keyIDPattern.MatchString(keyID) || len(cfg.SigningSecret) < cryptox.MinSigningKeyBytes {
+		return nil, fmt.Errorf("iam: signing_secret must be at least %d bytes", cryptox.MinSigningKeyBytes)
 	}
 	keys := make(map[string][]byte, len(cfg.PreviousSigningKeys)+1)
-	derive := func(id, raw string) error {
-		if !keyIDPattern.MatchString(id) || len(raw) < password.MinSigningKeyBytes {
+	derive := func(id string, raw []byte) error {
+		if !keyIDPattern.MatchString(id) || len(raw) < cryptox.MinSigningKeyBytes {
 			return fmt.Errorf("iam: invalid signing key %q for secretbox derivation", id)
 		}
-		derived, err := hkdf.Key(sha256.New, []byte(raw), nil, "fastiam/credential-at-rest/v1", 32)
+		derived, err := hkdf.Key(sha256.New, raw, nil, "fastiam/credential-at-rest/v1", 32)
 		if err != nil {
 			return err
 		}

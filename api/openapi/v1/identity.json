@@ -2,128 +2,715 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fastiam Identity API",
-    "version": "0.1.0-alpha.1",
-    "description": "Login and registration are public. GET /auth/me accepts supported authenticated credentials. All other operations require a human account session. Cookie-authenticated writes require CSRF protection."
+    "version": "0.2.0",
+    "description": "Mountable pure net/http identity endpoints served by httpapi/identity. Login, self-registration, and OAuth link callbacks are public. GET /auth/me accepts supported authenticated credentials (session cookie, Bearer, X-API-Key). All other endpoints require an active interactive human session. Cookie-authenticated state-changing requests enforce CSRF protection."
   },
   "components": {
+    "securitySchemes": {
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-iam_system_session",
+        "description": "Realm-scoped HttpOnly session cookie (uses __Host- prefix on HTTPS with no fallback)."
+      },
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Session token, Personal Access Token (PAT), service key, or OAuth/OIDC access token."
+      },
+      "apiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+        "description": "Alternative header for session tokens, PATs, or service keys."
+      }
+    },
     "parameters": {
-      "TargetID": { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } },
-      "ProviderID": { "name": "provider", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } }
+      "TargetID": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "minLength": 1 }
+      },
+      "ProviderID": {
+        "name": "provider",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "minLength": 1 }
+      }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["code", "error"],
+        "properties": {
+          "code": { "type": "string", "example": "ERR_UNAUTHORIZED" },
+          "error": { "type": "string", "example": "invalid or expired credentials" }
+        }
+      },
+      "Account": {
+        "type": "object",
+        "required": ["id", "realm_id", "kind", "email", "display_name", "admin_state"],
+        "properties": {
+          "id": { "type": "string" },
+          "realm_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["human", "service"] },
+          "email": { "type": "string", "format": "email" },
+          "username": { "type": "string" },
+          "display_name": { "type": "string" },
+          "avatar_url": { "type": "string" },
+          "admin_state": { "type": "string", "enum": ["enabled", "disabled", "locked_permanent"] },
+          "locked_until": { "type": "string", "format": "date-time" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "required": ["id", "realm_id", "account_id", "expires_at", "created_at"],
+        "properties": {
+          "id": { "type": "string" },
+          "realm_id": { "type": "string" },
+          "account_id": { "type": "string" },
+          "ip": { "type": "string" },
+          "user_agent": { "type": "string" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "last_seen_at": { "type": "string", "format": "date-time" },
+          "revoked_at": { "type": "string", "format": "date-time" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "SessionResponse": {
+        "type": "object",
+        "required": ["session", "account"],
+        "properties": {
+          "token": { "type": "string", "description": "Opaque session bearer token (omitted in cookie-only configurations if stripped by host)." },
+          "session": { "$ref": "#/components/schemas/Session" },
+          "account": { "$ref": "#/components/schemas/Account" }
+        }
+      },
+      "PrincipalResponse": {
+        "type": "object",
+        "required": ["realm_id", "account_id", "kind", "credential_kind"],
+        "properties": {
+          "realm_id": { "type": "string" },
+          "account_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["human", "service"] },
+          "credential_kind": { "type": "string", "enum": ["session", "pat", "service_key", "client_credentials", "oidc_token"] },
+          "credential_id": { "type": "string" },
+          "session_id": { "type": "string" },
+          "client_id": { "type": "string" },
+          "email": { "type": "string" },
+          "username": { "type": "string" },
+          "display_name": { "type": "string" },
+          "totp_enabled": { "type": "boolean", "description": "Included only for authenticated human interactive sessions." }
+        }
+      },
+      "Credential": {
+        "type": "object",
+        "required": ["id", "realm_id", "account_id", "type", "name", "created_at"],
+        "properties": {
+          "id": { "type": "string" },
+          "realm_id": { "type": "string" },
+          "account_id": { "type": "string" },
+          "type": { "type": "string", "enum": ["pat", "service_key", "password", "totp"] },
+          "name": { "type": "string" },
+          "prefix": { "type": "string" },
+          "scope_id": { "type": "string" },
+          "permissions": { "type": "array", "items": { "type": "string" } },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "last_used_at": { "type": "string", "format": "date-time" },
+          "revoked_at": { "type": "string", "format": "date-time" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "required": ["identifier", "password"],
+        "properties": {
+          "identifier": { "type": "string", "minLength": 1 },
+          "password": { "type": "string", "minLength": 1 },
+          "totp_code": { "type": "string" }
+        }
+      },
+      "RegisterRequest": {
+        "type": "object",
+        "required": ["email", "password"],
+        "properties": {
+          "email": { "type": "string", "format": "email" },
+          "username": { "type": "string" },
+          "display_name": { "type": "string" },
+          "password": { "type": "string", "minLength": 1 }
+        }
+      },
+      "StepUpRequest": {
+        "type": "object",
+        "required": ["action"],
+        "properties": {
+          "method": { "type": "string", "enum": ["password", "totp"] },
+          "action": { "type": "string", "minLength": 1 },
+          "target_id": { "type": "string" },
+          "password": { "type": "string" },
+          "totp_code": { "type": "string" }
+        }
+      },
+      "StepUpResponse": {
+        "type": "object",
+        "required": ["proof", "expires_at", "method"],
+        "properties": {
+          "proof": { "type": "string" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "method": { "type": "string" }
+        }
+      },
+      "MFAEnrollResponse": {
+        "type": "object",
+        "required": ["secret", "otpauth_uri"],
+        "properties": {
+          "secret": { "type": "string" },
+          "otpauth_uri": { "type": "string" }
+        }
+      },
+      "MFAConfirmRequest": {
+        "type": "object",
+        "required": ["secret", "code"],
+        "properties": {
+          "secret": { "type": "string", "minLength": 1 },
+          "code": { "type": "string", "minLength": 1 }
+        }
+      },
+      "MFAConfirmResponse": {
+        "type": "object",
+        "required": ["recovery_codes"],
+        "properties": {
+          "recovery_codes": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "MFADisableRequest": {
+        "type": "object",
+        "required": ["code"],
+        "properties": {
+          "code": { "type": "string", "minLength": 1 }
+        }
+      },
+      "CreateTokenRequest": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "scope_id": { "type": "string" },
+          "permissions": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "CreateTokenResponse": {
+        "type": "object",
+        "required": ["token", "credential"],
+        "properties": {
+          "token": { "type": "string" },
+          "credential": { "$ref": "#/components/schemas/Credential" }
+        }
+      },
+      "OAuthLinkProvider": {
+        "type": "object",
+        "required": ["id", "name", "kind"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "kind": { "type": "string" }
+        }
+      },
+      "LinkedOAuthIdentity": {
+        "type": "object",
+        "required": ["provider_id", "issuer", "subject", "can_unlink"],
+        "properties": {
+          "provider_id": { "type": "string" },
+          "provider_name": { "type": "string" },
+          "provider_kind": { "type": "string" },
+          "issuer": { "type": "string" },
+          "subject": { "type": "string" },
+          "email": { "type": "string" },
+          "email_verified": { "type": "boolean" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "can_unlink": { "type": "boolean" }
+        }
+      },
+      "OAuthAccountLinksResponse": {
+        "type": "object",
+        "required": ["providers", "identities"],
+        "properties": {
+          "providers": { "type": "array", "items": { "$ref": "#/components/schemas/OAuthLinkProvider" } },
+          "identities": { "type": "array", "items": { "$ref": "#/components/schemas/LinkedOAuthIdentity" } }
+        }
+      }
     },
     "responses": {
-      "Forbidden": { "description": "A human session is required or the request is forbidden" },
-      "ForbiddenTarget": { "description": "Forbidden session or missing, foreign or wrong-type target" }
+      "BadRequest": {
+        "description": "Malformed JSON or invalid input parameters",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Unauthorized": {
+        "description": "Missing, invalid, or expired authentication credentials",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Forbidden": {
+        "description": "An interactive human session is required, CSRF validation failed, or the action is forbidden",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "ForbiddenTarget": {
+        "description": "Forbidden session or missing, foreign, or wrong-type target",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "PayloadTooLarge": {
+        "description": "Request body exceeded the handler limit",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "RateLimited": {
+        "description": "Rate limit exceeded",
+        "headers": {
+          "Retry-After": {
+            "description": "Minimum wait time in seconds before retrying",
+            "schema": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "ServiceUnavailable": {
+        "description": "Backing store, coordinator, or dependency unavailable (internal error details redacted)",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      }
     }
   },
   "paths": {
     "/auth/login": {
       "post": {
+        "operationId": "login",
         "summary": "Authenticate with local password or LDAP fallback",
-        "responses": { "200": { "description": "Authenticated session" }, "401": { "description": "ERR_TOTP_REQUIRED starts the TOTP challenge. ERR_INVALID_TOTP means the code was incorrect or already used. ERR_UNAUTHORIZED means credentials were not accepted."  }, "429": { "description": "Rate limited" } }
-      }
-    },
-    "/auth/logout": {
-      "post": {
-        "summary": "Revoke current session and clear cookie",
-        "responses": { "204": { "description": "Logged out" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LoginRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Authenticated session",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": {
+            "description": "ERR_TOTP_REQUIRED starts the TOTP challenge. ERR_INVALID_TOTP means the code was incorrect or already used. ERR_UNAUTHORIZED means credentials were not accepted (account lock/inactive/expired states are normalized to prevent account enumeration).",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
       }
     },
     "/auth/register": {
       "post": {
-        "summary": "Self-register with email, username, display_name and password when enabled by realm policy. Invitation redemption is a separate host flow.",
-        "responses": { "201": { "description": "Account created" }, "403": { "description": "Disabled" } }
+        "operationId": "register",
+        "summary": "Self-register with email, optional username/display_name, and password when enabled by realm policy. Invitation redemption is a separate host flow.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegisterRequest" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Account created and signed in",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": {
+            "description": "ERR_REGISTRATION_DISABLED or realm forbidden",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "409": {
+            "description": "ERR_CONFLICT when email or username already exists in the realm",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "summary": "Revoke current interactive session and emit logout Set-Cookie header",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "responses": {
+          "204": { "description": "Logged out" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
       }
     },
     "/auth/me": {
       "get": {
+        "operationId": "getMe",
         "summary": "Return the authenticated principal; interactive human sessions include their own totp_enabled status",
-        "responses": { "200": { "description": "Principal with account_id" }, "401": { "description": "Unauthorized" } }
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Authenticated principal",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PrincipalResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": {
+            "description": "Failed to read MFA enrollment status",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
       }
     },
     "/auth/sessions": {
       "get": {
-        "summary": "List active sessions for the caller",
-        "responses": { "200": { "description": "Sessions" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+        "operationId": "listOwnSessions",
+        "summary": "List active and historical sessions for the caller's account",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Account sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["items"],
+                  "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/Session" } } }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
       }
     },
     "/auth/sessions/{id}": {
       "delete": {
+        "operationId": "revokeOwnSession",
         "summary": "Revoke one of the caller's sessions",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
         "parameters": [{ "$ref": "#/components/parameters/TargetID" }],
-        "responses": { "204": { "description": "Revoked" }, "403": { "$ref": "#/components/responses/ForbiddenTarget" } }
+        "responses": {
+          "204": { "description": "Revoked" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/ForbiddenTarget" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
       }
     },
     "/auth/step-up": {
       "post": {
-        "summary": "Issue a single-use 5-minute step-up proof",
-        "description": "Supply action and target_id with password or with method set to totp and a live totp_code.",
-        "responses": { "200": { "description": "Step-up result with proof" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+        "operationId": "issueStepUpProof",
+        "summary": "Issue a single-use 5-minute step-up proof bound to session, action, and target",
+        "description": "Supply action and optional target_id with password, or with method=\"totp\" and a live totp_code. Subject to rate limiting and idle session timeout checks.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StepUpRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Single-use step-up proof",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StepUpResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
       }
     },
-    "/auth/mfa/enroll": { "post": { "summary": "Begin TOTP enrollment", "responses": { "200": { "description": "Provisioning URI and secret" }, "403": { "$ref": "#/components/responses/Forbidden" } } } },
-    "/auth/mfa/confirm": { "post": { "summary": "Confirm TOTP enrollment with secret and code", "responses": { "200": { "description": "Recovery codes" }, "403": { "$ref": "#/components/responses/Forbidden" } } } },
-    "/auth/mfa/disable": { "post": { "summary": "Disable TOTP MFA with a code", "responses": { "204": { "description": "Disabled" }, "403": { "$ref": "#/components/responses/Forbidden" } } } },
+    "/auth/mfa/enroll": {
+      "post": {
+        "operationId": "enrollMFA",
+        "summary": "Begin TOTP MFA enrollment",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Provisioning URI and secret",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MFAEnrollResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      }
+    },
+    "/auth/mfa/confirm": {
+      "post": {
+        "operationId": "confirmMFA",
+        "summary": "Confirm TOTP MFA enrollment with secret and verification code",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MFAConfirmRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Single-view recovery codes",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MFAConfirmResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      }
+    },
+    "/auth/mfa/disable": {
+      "post": {
+        "operationId": "disableMFA",
+        "summary": "Disable TOTP MFA with a live TOTP or recovery code",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MFADisableRequest" } } }
+        },
+        "responses": {
+          "204": { "description": "Disabled" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      }
+    },
     "/auth/tokens": {
-      "get": { "summary": "List personal access tokens", "responses": { "200": { "description": "Tokens" }, "403": { "$ref": "#/components/responses/Forbidden" } } },
-      "post": { "summary": "Issue a personal access token", "responses": { "201": { "description": "Raw token and credential metadata in token and credential" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+      "get": {
+        "operationId": "listOwnTokens",
+        "summary": "List personal access tokens for the caller",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Personal access token metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["items"],
+                  "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/Credential" } } }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      },
+      "post": {
+        "operationId": "createOwnToken",
+        "summary": "Issue a personal access token (PAT)",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateTokenRequest" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Raw PAT and credential metadata",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateTokenResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      }
     },
     "/auth/tokens/{id}": {
       "delete": {
+        "operationId": "revokeOwnToken",
         "summary": "Revoke one of the caller's personal access tokens",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
         "parameters": [{ "$ref": "#/components/parameters/TargetID" }],
-        "responses": { "204": { "description": "Revoked" }, "403": { "$ref": "#/components/responses/ForbiddenTarget" } }
+        "responses": {
+          "204": { "description": "Revoked" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/ForbiddenTarget" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
       }
     },
     "/auth/oauth/links": {
       "get": {
+        "operationId": "listOAuthLinks",
         "summary": "List enabled OAuth providers in the caller's realm and the caller's linked OAuth identities",
-        "responses": { "200": { "description": "Configured providers and linked identities with can_unlink flags" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Configured providers and linked identities with can_unlink flags",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OAuthAccountLinksResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
       }
     },
     "/auth/oauth/links/{provider}/start": {
       "post": {
+        "operationId": "startOAuthLink",
         "summary": "Start an authenticated PKCE OAuth linking flow bound to the caller's session",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ProviderID" }],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "return_to": { "type": "string", "maxLength": 512, "description": "Safe relative return path without scheme, host, or fragment." }
+                }
+              }
+            }
+          }
+        },
         "responses": {
-          "200": { "description": "Authorization redirect URL in auth_url and HttpOnly state cookie" },
+          "200": {
+            "description": "Authorization redirect URL and HttpOnly state/return cookies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["auth_url"],
+                  "properties": { "auth_url": { "type": "string", "format": "uri" } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "description": "Provider not found" },
-          "409": { "description": "ERR_OAUTH_PROVIDER_ALREADY_LINKED when provider is already bound" }
+          "404": {
+            "description": "Provider not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "409": {
+            "description": "ERR_OAUTH_PROVIDER_ALREADY_LINKED when provider is already bound",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
       }
     },
     "/auth/oauth/links/{provider}/callback": {
       "get": {
+        "operationId": "oauthLinkCallbackGet",
         "summary": "Handle OAuth provider redirect callback and redirect to return_to with a single-use fragment ticket",
-        "parameters": [{ "$ref": "#/components/parameters/ProviderID" }],
-        "responses": { "303": { "description": "Redirects to return_to#oauth_link_ticket=... or #oauth_link_error=..." } }
+        "parameters": [
+          { "$ref": "#/components/parameters/ProviderID" },
+          { "name": "code", "in": "query", "schema": { "type": "string" } },
+          { "name": "state", "in": "query", "schema": { "type": "string" } },
+          { "name": "error", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "303": { "description": "Redirects to return_to#oauth_link_ticket=... or #oauth_link_error=..." }
+        }
       },
       "post": {
-        "summary": "Handle Apple form_post OAuth linking callback",
+        "operationId": "oauthLinkCallbackPost",
+        "summary": "Handle OAuth form_post linking callback (64 KiB max form body; Apple skips cross-site state cookie, other providers require state cookie)",
         "parameters": [{ "$ref": "#/components/parameters/ProviderID" }],
-        "responses": { "303": { "description": "Redirects to return_to#oauth_link_ticket=... or #oauth_link_error=..." } }
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": { "type": "string" },
+                  "state": { "type": "string" },
+                  "error": { "type": "string" },
+                  "user": { "type": "string", "description": "Optional Apple first-login JSON user payload." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "303": { "description": "Redirects to return_to#oauth_link_ticket=... or #oauth_link_error=..." }
+        }
       }
     },
     "/auth/oauth/links/complete": {
       "post": {
+        "operationId": "completeOAuthLink",
         "summary": "Complete an authenticated OAuth binding using the single-use ticket from the callback fragment",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["ticket"],
+                "properties": { "ticket": { "type": "string", "minLength": 1 } }
+              }
+            }
+          }
+        },
         "responses": {
-          "200": { "description": "Linked identity in identity" },
-          "400": { "description": "ERR_OAUTH_INVALID_STATE when ticket is missing, expired, or belongs to another session" },
+          "200": {
+            "description": "Linked identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["identity"],
+                  "properties": { "identity": { "$ref": "#/components/schemas/LinkedOAuthIdentity" } }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "ERR_OAUTH_INVALID_STATE when ticket is missing, expired, or belongs to another session",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "ERR_OAUTH_IDENTITY_ALREADY_LINKED or ERR_OAUTH_PROVIDER_ALREADY_LINKED" }
+          "409": {
+            "description": "ERR_OAUTH_IDENTITY_ALREADY_LINKED or ERR_OAUTH_PROVIDER_ALREADY_LINKED",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
       }
     },
     "/auth/oauth/links/{provider}": {
       "delete": {
+        "operationId": "unlinkOAuthIdentity",
         "summary": "Unlink the caller's OAuth identity for provider while preventing lockout of the last sign-in method",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ProviderID" }],
         "responses": {
           "204": { "description": "Unlinked" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "description": "Binding not found" },
-          "409": { "description": "ERR_CANNOT_UNLINK_LAST_AUTH_METHOD when unlinking would leave no usable login method" }
+          "404": {
+            "description": "Binding not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "409": {
+            "description": "ERR_CANNOT_UNLINK_LAST_AUTH_METHOD when unlinking would leave no usable login method",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
       }
     }

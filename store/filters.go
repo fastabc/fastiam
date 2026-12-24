@@ -4,6 +4,7 @@ import (
 	"time"
 
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
+	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 )
 
@@ -11,8 +12,8 @@ import (
 type AccountFilter struct {
 	RealmID     string
 	Search      string
-	AdminState  string
-	Kind        string
+	AdminState  domainid.AdminState
+	Kind        domainid.AccountKind
 	IDs         []string
 	ExcludeIDs  []string
 	EligibleAt  *time.Time
@@ -24,7 +25,7 @@ type AccountFilter struct {
 // ScopeFilter narrows Typed Scope Tree queries.
 type ScopeFilter struct {
 	ParentID       string
-	Kind           string
+	Kind           authz.ScopeKind
 	RootPath       string
 	IncludeDeleted bool
 	DeletedOnly    bool
@@ -50,7 +51,7 @@ type BindingFilter struct {
 	RealmID     string
 	ScopeID     string
 	ScopeIDs    []string
-	SubjectType string
+	SubjectType authz.SubjectType
 	SubjectID   string
 	RoleID      string
 	Limit       int
@@ -64,7 +65,7 @@ type GrantFilter struct {
 	ScopeIDs     []string
 	ResourceType string
 	ResourceID   string
-	SubjectType  string
+	SubjectType  authz.SubjectType
 	SubjectID    string
 	Action       string
 	Limit        int
@@ -79,6 +80,23 @@ type InvitationFilter struct {
 	Status    domainid.InvitationStatus
 	Limit     int
 	Offset    int
+}
+
+// AuditEventFilter narrows paginated operational audit trail queries.
+type AuditEventFilter struct {
+	RealmID      string
+	ScopeID      string
+	ScopeIDs     []string
+	ResourceType string
+	ResourceID   string
+	ActorID      string
+	Action       string
+	Result       domainaudit.Outcome
+	Search       string
+	Since        *time.Time
+	Until        *time.Time
+	Limit        int
+	Offset       int
 }
 
 // LoginEventFilter narrows paginated login event queries.

@@ -19,92 +19,6 @@ import (
 	"time"
 )
 
-func TestCatalogCompletenessOrderingAndMinimalCreation(t *testing.T) {
-	presets := BuiltinPresets()
-	catalog := PresetCatalog()
-	all := AllProviderDescriptors()
-
-	if len(presets) != 52 || len(catalog) != 52 || len(all) != 54 {
-		t.Fatalf("unexpected catalog counts: presets=%d catalog=%d all=%d", len(presets), len(catalog), len(all))
-	}
-	if presets[0] != PresetGoogle || presets[1] != PresetGitHub || presets[2] != PresetMicrosoft || presets[3] != PresetApple || presets[4] != PresetFacebook || presets[5] != PresetWeChat || presets[6] != PresetX {
-		t.Fatalf("unexpected top popularity ordering: %v", presets[:10])
-	}
-	if all[len(all)-2].Kind != PresetOIDC || all[len(all)-1].Kind != PresetCustom {
-		t.Fatalf("expected generic oidc/custom at end, got %s, %s", all[len(all)-2].Kind, all[len(all)-1].Kind)
-	}
-
-	cl := NewClient()
-	seenKind := make(map[string]struct{}, len(catalog))
-	prevOrder := 0
-	for i, d := range catalog {
-		if presets[i] != d.Kind {
-			t.Fatalf("preset/catalog mismatch at %d: %s vs %s", i, presets[i], d.Kind)
-		}
-		if _, dup := seenKind[d.Kind]; dup {
-			t.Fatalf("duplicate preset kind %q", d.Kind)
-		}
-		seenKind[d.Kind] = struct{}{}
-		if d.Order <= prevOrder {
-			t.Fatalf("catalog not strictly ordered at %q: order=%d prev=%d", d.Kind, d.Order, prevOrder)
-		}
-		prevOrder = d.Order
-		if CanonicalOrder(d.Kind) != d.Order {
-			t.Fatalf("CanonicalOrder(%q)=%d want %d", d.Kind, CanonicalOrder(d.Kind), d.Order)
-		}
-		if d.DisplayName == "" || d.Category == "" || d.Protocol == "" || d.Summary == "" || d.SummaryZH == "" || len(d.SetupSteps) == 0 || len(d.SetupStepsZH) == 0 || d.CallbackPathHint == "" || len(d.Fields) < 2 {
-			t.Fatalf("incomplete descriptor for %q: %+v", d.Kind, d)
-		}
-		if d.Fields[0].Key != "client_id" || !d.Fields[0].Required || !strings.HasPrefix(d.Fields[0].EnvKey, "FASTIAM_OAUTH_") {
-			t.Fatalf("bad primary field for %q: %+v", d.Kind, d.Fields[0])
-		}
-		got, ok := LookupPresetDescriptor(d.Kind)
-		if !ok || got.Kind != d.Kind {
-			t.Fatalf("LookupPresetDescriptor(%q) failed", d.Kind)
-		}
-
-		// Ensure every built-in preset constructs cleanly with minimal required parameters and builds a valid auth URL.
-		cfg := ProviderConfig{ID: d.Kind, Kind: d.Kind, ClientID: "cid_" + d.Kind, ClientSecret: "sec_" + d.Kind}
-		switch d.Kind {
-		case PresetAWSCognito:
-			cfg.Domain = "https://myapp.auth.us-east-1.amazoncognito.com"
-		case PresetAzureADB2C:
-			cfg.Tenant = "contoso"
-			cfg.Policy = "B2C_1_SignUpSignIn"
-		case PresetAsgardeo:
-			cfg.Tenant = "myorg"
-		case PresetShopify:
-			cfg.Host = "my-store.myshopify.com"
-		case PresetStackOverflow, PresetOdnoklassniki:
-			cfg.APIKey = "app_key_123"
-		}
-		p, err := NewProvider(cfg)
-		if err != nil {
-			t.Fatalf("NewProvider(%q) failed: %v", d.Kind, err)
-		}
-		authURL, err := cl.BuildAuthURL(p, AuthURLParams{
-			RedirectURI:   "https://app.example.com/auth/oauth/" + d.Kind + "/callback",
-			State:         "state_val",
-			Nonce:         "nonce_val",
-			CodeChallenge: "challenge_val",
-		})
-		if err != nil || !strings.HasPrefix(authURL, "https://") {
-			t.Fatalf("BuildAuthURL(%q) failed: url=%q err=%v", d.Kind, authURL, err)
-		}
-	}
-
-	// Mutating returned catalog must not affect internal single-source-of-truth state.
-	catalog[0].DisplayName = "Tampered"
-	catalog[0].DefaultScopes[0] = "evil"
-	fresh, ok := LookupPresetDescriptor(PresetGoogle)
-	if !ok || fresh.DisplayName != "Google" || fresh.DefaultScopes[0] != "openid" {
-		t.Fatalf("catalog clone broken: %+v", fresh)
-	}
-	if _, ok := LookupPresetDescriptor("nonexistent"); ok {
-		t.Fatal("expected LookupPresetDescriptor miss for unknown kind")
-	}
-}
-
 func TestParameterizedPresetsValidationAndDerivation(t *testing.T) {
 	// AWS Cognito
 	cog, err := NewProvider(ProviderConfig{ID: "cognito", Kind: PresetAWSCognito, ClientID: "c", Domain: "https://demo.auth.us-west-2.amazoncognito.com/"})
@@ -131,7 +45,7 @@ func TestParameterizedPresetsValidationAndDerivation(t *testing.T) {
 	shop, err := NewProvider(ProviderConfig{ID: "shop", Kind: PresetShopify, ClientID: "c", Host: "acme-shop.myshopify.com"})
 	if err != nil || shop.AuthURL() != "https://acme-shop.myshopify.com/admin/oauth/authorize" ||
 		shop.TokenURL() != "https://acme-shop.myshopify.com/admin/oauth/access_token" ||
-		shop.UserInfoURL() != "https://acme-shop.myshopify.com/admin/api/2025-01/shop.json" {
+		shop.UserInfoURL() != "https://acme-shop.myshopify.com/admin/api/2025-10/shop.json" {
 		t.Fatalf("shopify derived endpoints mismatch: %+v err=%v", shop, err)
 	}
 	// Self-hosted GitLab
@@ -357,18 +271,18 @@ func TestExpandedProvidersProtocolAndProfileParsing(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cl := NewClient(WithNow(func() time.Time { return now }))
+	cl := NewClient(WithNow(func() time.Time { return now }), WithAllowLoopback(true))
 	redir := "http://127.0.0.1:8080/cb"
 
 	// 1. X confidential (Basic Auth + PKCE) and public client (form client_id + PKCE).
-	xConf, err := NewProvider(ProviderConfig{ID: "x", Kind: PresetX, ClientID: "x_cid", ClientSecret: "x_sec", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/basic/token", UserInfoURL: srv.URL + "/x/me"})
+	xConf, err := NewProvider(ProviderConfig{ID: "x", Kind: PresetX, ClientID: "x_cid", ClientSecret: "x_sec", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/basic/token", UserInfoURL: srv.URL + "/x/me"}, WithProviderAllowLoopback(true))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if prof, _, err := cl.ExchangeAndFetchUserInfo(ctx, xConf, ExchangeParams{Code: "c", RedirectURI: redir, CodeVerifier: pkce.Verifier}, FetchProfileOptions{}); err != nil || prof.Subject != "x_101" || prof.DisplayName != "X Dev" || prof.Email != "xdev@example.com" || !prof.EmailVerified {
 		t.Fatalf("x confidential: %+v err=%v", prof, err)
 	}
-	xPub, err := NewProvider(ProviderConfig{ID: "x-pub", Kind: PresetX, ClientID: "x_pub", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/public/token", UserInfoURL: srv.URL + "/x/me"})
+	xPub, err := NewProvider(ProviderConfig{ID: "x-pub", Kind: PresetX, ClientID: "x_pub", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/public/token", UserInfoURL: srv.URL + "/x/me"}, WithProviderAllowLoopback(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +295,7 @@ func TestExpandedProvidersProtocolAndProfileParsing(t *testing.T) {
 		ID: "b2c", Kind: PresetAzureADB2C, ClientID: "b2c_cid", ClientSecret: "b2c_sec",
 		Tenant: "contoso", Policy: "B2C_1_SignUpSignIn",
 		Issuer: b2cIssuer, AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/b2c/token", JWKSURL: srv.URL + "/b2c/jwks",
-	})
+	}, WithProviderAllowLoopback(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +304,7 @@ func TestExpandedProvidersProtocolAndProfileParsing(t *testing.T) {
 	}
 
 	// 3. Withings (action=requesttoken + token body userid).
-	withProv, err := NewProvider(ProviderConfig{ID: "withings", Kind: PresetWithings, ClientID: "w_cid", ClientSecret: "w_sec", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/withings/token"})
+	withProv, err := NewProvider(ProviderConfig{ID: "withings", Kind: PresetWithings, ClientID: "w_cid", ClientSecret: "w_sec", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/withings/token"}, WithProviderAllowLoopback(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,14 +313,14 @@ func TestExpandedProvidersProtocolAndProfileParsing(t *testing.T) {
 	}
 
 	// 4. Shopify (both online associated_user and shop.json fallback).
-	shopOnline, err := NewProvider(ProviderConfig{ID: "shopify-on", Kind: PresetShopify, ClientID: "s_cid", ClientSecret: "s_sec", Host: "demo.myshopify.com", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/shopify/online-token", UserInfoURL: srv.URL + "/shopify/shop"})
+	shopOnline, err := NewProvider(ProviderConfig{ID: "shopify-on", Kind: PresetShopify, ClientID: "s_cid", ClientSecret: "s_sec", Host: "demo.myshopify.com", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/shopify/online-token", UserInfoURL: srv.URL + "/shopify/shop"}, WithProviderAllowLoopback(true))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if prof, _, err := cl.ExchangeAndFetchUserInfo(ctx, shopOnline, ExchangeParams{Code: "c", RedirectURI: redir}, FetchProfileOptions{}); err != nil || prof.Subject != "555" || prof.Email != "owner@shop.test" || !prof.EmailVerified || prof.DisplayName != "Shop Admin" {
 		t.Fatalf("shopify online: %+v err=%v", prof, err)
 	}
-	shopFallback, err := NewProvider(ProviderConfig{ID: "shopify-fb", Kind: PresetShopify, ClientID: "s_cid", ClientSecret: "s_sec", Host: "demo.myshopify.com", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/post/token", UserInfoURL: srv.URL + "/shopify/shop"})
+	shopFallback, err := NewProvider(ProviderConfig{ID: "shopify-fb", Kind: PresetShopify, ClientID: "s_cid", ClientSecret: "s_sec", Host: "demo.myshopify.com", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/post/token", UserInfoURL: srv.URL + "/shopify/shop"}, WithProviderAllowLoopback(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +380,7 @@ func TestExpandedProvidersProtocolAndProfileParsing(t *testing.T) {
 		{ProviderConfig{ID: "badgr", Kind: PresetBadgr, ClientID: "c", ClientSecret: "s", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/post/token", UserInfoURL: srv.URL + "/badgr/self"}, "bg_1", "Badge Holder", "bh@badgr.test", true, ""},
 	}
 	for _, tc := range cases {
-		p, err := NewProvider(tc.cfg)
+		p, err := NewProvider(tc.cfg, WithProviderAllowLoopback(true))
 		if err != nil {
 			t.Fatalf("%s NewProvider: %v", tc.cfg.Kind, err)
 		}

@@ -1,4 +1,5 @@
-// Package redis provides a Redis 6.2+ implementation of coord.Coordinator.
+// Package redis provides a Redis 6.2+ implementation of coord.Coordinator
+// supporting Standalone, Sentinel, and Cluster topologies via go-redis UniversalClient.
 package redis
 
 import (
@@ -6,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"sync"
@@ -17,36 +19,56 @@ import (
 
 // Options configures a Redis-backed Coordinator.
 type Options struct {
+	// Client optionally supplies a caller-managed UniversalClient (Standalone, Sentinel, or Cluster).
+	// When set, Coordinator does not close Client on Close().
+	Client goredis.UniversalClient
+	// Universal optionally opens a dedicated UniversalClient (Cluster/Sentinel/Failover) owned by Coordinator.
+	Universal *goredis.UniversalOptions
+	// Redis configures a single-primary client when Client and Universal are nil.
 	Redis        goredis.Options
 	Prefix       string
 	KeyNamespace string // defaults to "iam"
 	PollInterval time.Duration
+	Logger       *slog.Logger
 }
 
-// Coordinator implements coord.Coordinator using a single-primary Redis client.
+type channelHub struct {
+	mu     sync.Mutex
+	last   int64
+	subs   map[chan int64]struct{}
+	cancel context.CancelFunc
+}
+
+// Coordinator implements coord.Coordinator over any goredis.UniversalClient.
 type Coordinator struct {
-	db       *goredis.Client
+	db       goredis.UniversalClient
+	owned    bool
 	prefix   string
 	poll     time.Duration
+	logger   *slog.Logger
 	ctx      context.Context
 	cancel   context.CancelFunc
 	once     sync.Once
 	closeErr error
+
+	hubMu sync.Mutex
+	hubs  map[coord.RevisionChannel]*channelHub
 }
 
 var _ coord.Coordinator = (*Coordinator)(nil)
 var prefixRE = regexp.MustCompile("^[a-zA-Z0-9_.-]{1,80}$")
 
-// New owns a dedicated client and disables silent retries on ambiguous writes.
+// New constructs a Coordinator backed by Redis Standalone, Sentinel, or Cluster.
+// Dedicated clients disable silent retries on ambiguous writes.
 func New(ctx context.Context, o Options) (*Coordinator, error) {
-	if !prefixRE.MatchString(o.Prefix) || o.Redis.Addr == "" || o.PollInterval < 0 {
+	if !prefixRE.MatchString(o.Prefix) || o.PollInterval < 0 {
 		return nil, coord.ErrInvalidInput
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if o.PollInterval == 0 {
-		o.PollInterval = 100 * time.Millisecond
+		o.PollInterval = 500 * time.Millisecond
 	}
 	if o.PollInterval < 10*time.Millisecond {
 		return nil, coord.ErrInvalidInput
@@ -58,22 +80,81 @@ func New(ctx context.Context, o Options) (*Coordinator, error) {
 	if !prefixRE.MatchString(ns) {
 		return nil, coord.ErrInvalidInput
 	}
-	o.Redis.MaxRetries = -1
-	o.Redis.ContextTimeoutEnabled = true
-	db := goredis.NewClient(&o.Redis)
+
+	var (
+		db    goredis.UniversalClient
+		owned bool
+	)
+	switch {
+	case o.Client != nil:
+		db = o.Client
+		owned = false
+	case o.Universal != nil:
+		if len(o.Universal.Addrs) == 0 {
+			return nil, coord.ErrInvalidInput
+		}
+		uo := *o.Universal
+		uo.MaxRetries = -1
+		uo.ContextTimeoutEnabled = true
+		db = goredis.NewUniversalClient(&uo)
+		owned = true
+	default:
+		if o.Redis.Addr == "" {
+			return nil, coord.ErrInvalidInput
+		}
+		ro := o.Redis
+		ro.MaxRetries = -1
+		ro.ContextTimeoutEnabled = true
+		db = goredis.NewClient(&ro)
+		owned = true
+	}
+
 	if err := db.Ping(ctx).Err(); err != nil {
-		_ = db.Close()
+		if owned {
+			_ = db.Close()
+		}
 		return nil, err
 	}
+	log := o.Logger
+	if log == nil {
+		log = slog.Default()
+	}
 	life, cancel := context.WithCancel(context.Background())
-	return &Coordinator{db: db, prefix: ns + ":" + o.Prefix + ":", poll: o.PollInterval, ctx: life, cancel: cancel}, nil
+	return &Coordinator{
+		db:     db,
+		owned:  owned,
+		prefix: ns + ":" + o.Prefix + ":",
+		poll:   o.PollInterval,
+		logger: log,
+		ctx:    life,
+		cancel: cancel,
+		hubs:   make(map[coord.RevisionChannel]*channelHub),
+	}, nil
 }
 
 func (c *Coordinator) Ephemeral() coord.EphemeralStore      { return c }
 func (c *Coordinator) Limiter() coord.Limiter               { return c }
 func (c *Coordinator) Revisions() coord.RevisionBroadcaster { return c }
+
 func (c *Coordinator) Close() error {
-	c.once.Do(func() { c.cancel(); c.closeErr = c.db.Close() })
+	c.once.Do(func() {
+		c.cancel()
+		c.hubMu.Lock()
+		for ch, hub := range c.hubs {
+			hub.cancel()
+			hub.mu.Lock()
+			for sub := range hub.subs {
+				delete(hub.subs, sub)
+				close(sub)
+			}
+			hub.mu.Unlock()
+			delete(c.hubs, ch)
+		}
+		c.hubMu.Unlock()
+		if c.owned && c.db != nil {
+			c.closeErr = c.db.Close()
+		}
+	})
 	return c.closeErr
 }
 
@@ -87,15 +168,23 @@ func (c *Coordinator) check(ctx context.Context) error {
 	return nil
 }
 
-func valid(k string) bool { return len(k) > 0 && len(k) <= 512 }
+func valid(k string) bool { return len(k) > 0 && len(k) <= coord.MaxKeyBytes }
 
 // Length-prefix the namespace before hashing to prevent (a, b:c) / (a:b, c) collisions.
 func (c *Coordinator) key(kind, ns, k string) string {
 	return fmt.Sprintf("%s%s:%x", c.prefix, kind, sha256.Sum256([]byte(strconv.Itoa(len(ns))+":"+ns+k)))
 }
 
+func (c *Coordinator) revKey(channel coord.RevisionChannel) string {
+	return c.key("revision", "", string(channel))
+}
+
+func (c *Coordinator) pubsubChannel(channel coord.RevisionChannel) string {
+	return c.key("revpub", "", string(channel))
+}
+
 func (c *Coordinator) Set(ctx context.Context, ns, k string, v []byte, ttl time.Duration) error {
-	if !valid(ns) || !valid(k) || len(v) > 16<<10 || ttl < time.Millisecond {
+	if !valid(ns) || !valid(k) || len(v) > coord.MaxValueBytes || ttl < time.Millisecond {
 		return coord.ErrInvalidInput
 	}
 	if err := c.check(ctx); err != nil {
@@ -121,7 +210,7 @@ func (c *Coordinator) GetAndDelete(ctx context.Context, ns, k string) ([]byte, b
 	return v, true, nil
 }
 
-var takeScript = goredis.NewScript(`
+const takeScriptSrc = `
 local ttl = redis.call("PTTL", KEYS[1])
 if ttl == -2 then
  redis.call("HSET", KEYS[1], "limit", ARGV[1], "window", ARGV[2], "used", "1")
@@ -130,12 +219,20 @@ if ttl == -2 then
 end
 if ttl < 0 then return redis.error_reply("invalid limiter TTL") end
 local v = redis.call("HMGET", KEYS[1], "limit", "window", "used")
-if v[1] ~= ARGV[1] or v[2] ~= ARGV[2] then return -1 end
+if v[1] ~= ARGV[1] or v[2] ~= ARGV[2] then
+ redis.call("HSET", KEYS[1], "limit", ARGV[1], "window", ARGV[2], "used", "1")
+ redis.call("PEXPIRE", KEYS[1], ARGV[3])
+ return 0
+end
 if not v[3] or not string.match(v[3], "^[1-9]%d*$") then return redis.error_reply("invalid limiter counter") end
 if #v[3] > #ARGV[1] or (#v[3] == #ARGV[1] and v[3] >= ARGV[1]) then return math.max(ttl, 1) end
 redis.call("HINCRBY", KEYS[1], "used", 1)
 return 0
-`)
+`
+
+// Single-key atomic rate limiter: resets bucket cleanly when limit or window config changes
+// (matching coord.Memory semantics and remaining Redis Cluster hash-slot safe).
+var takeScript = goredis.NewScript(takeScriptSrc)
 
 func (c *Coordinator) Take(ctx context.Context, k string, limit int, window time.Duration) (bool, time.Duration, error) {
 	if !valid(k) || limit <= 0 || window < time.Millisecond {
@@ -151,9 +248,6 @@ func (c *Coordinator) Take(ctx context.Context, k string, limit int, window time
 	r, err := takeScript.Run(ctx, c.db, []string{c.key("limit", "", k)}, limit, window.Nanoseconds(), ms).Int64()
 	if err != nil {
 		return false, 0, err
-	}
-	if r < 0 {
-		return false, 0, coord.ErrInvalidInput
 	}
 	if r > window.Milliseconds() {
 		return false, window, nil
@@ -174,7 +268,12 @@ func (c *Coordinator) Reset(ctx context.Context, k string) error {
 var publishScript = goredis.NewScript(`
 local old = redis.call("GET", KEYS[1])
 if old and (#old ~= 19 or not string.match(old, "^%d+$")) then return redis.error_reply("invalid revision") end
-if not old or old < ARGV[1] then redis.call("SET", KEYS[1], ARGV[1]) end
+if not old or old < ARGV[1] then
+ redis.call("SET", KEYS[1], ARGV[1])
+ if ARGV[2] and ARGV[2] ~= "" then
+  redis.call("PUBLISH", ARGV[2], ARGV[1])
+ end
+end
 return 1
 `)
 
@@ -185,22 +284,26 @@ func (c *Coordinator) PublishRevision(ctx context.Context, channel coord.Revisio
 	if err := c.check(ctx); err != nil {
 		return err
 	}
-	return publishScript.Run(ctx, c.db, []string{c.prefix + "revision:" + string(channel)}, fmt.Sprintf("%019d", rev)).Err()
+	return publishScript.Run(ctx, c.db, []string{c.revKey(channel)}, fmt.Sprintf("%019d", rev), c.pubsubChannel(channel)).Err()
+}
+
+func parseRevision(v string) (int64, error) {
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 || len(v) != 19 {
+		return 0, errors.New("redis: malformed revision")
+	}
+	return n, nil
 }
 
 func (c *Coordinator) revision(ctx context.Context, channel coord.RevisionChannel) (int64, error) {
-	v, err := c.db.Get(ctx, c.prefix+"revision:"+string(channel)).Result()
+	v, err := c.db.Get(ctx, c.revKey(channel)).Result()
 	if errors.Is(err, goredis.Nil) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	n, err := strconv.ParseInt(v, 10, 64)
-	if err != nil || n <= 0 || len(v) != 19 {
-		return 0, errors.New("redis: malformed revision")
-	}
-	return n, nil
+	return parseRevision(v)
 }
 
 func (c *Coordinator) SubscribeRevisions(ctx context.Context, channel coord.RevisionChannel) (<-chan int64, error) {
@@ -210,36 +313,130 @@ func (c *Coordinator) SubscribeRevisions(ctx context.Context, channel coord.Revi
 	if err := c.check(ctx); err != nil {
 		return nil, err
 	}
-	last, err := c.revision(ctx, channel)
+	initial, err := c.revision(ctx, channel)
 	if err != nil {
 		return nil, err
 	}
-	ch := make(chan int64, 1)
-	if last > 0 {
-		ch <- last
+
+	sub := make(chan int64, 1)
+	c.hubMu.Lock()
+	if c.ctx.Err() != nil {
+		c.hubMu.Unlock()
+		return nil, coord.ErrClosed
 	}
-	go func() {
-		defer close(ch)
-		ticker := time.NewTicker(c.poll)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-c.ctx.Done():
-				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				n, err := c.revision(ctx, channel)
-				if err == nil && n > last {
-					last = n
-					select {
-					case <-ch:
-					default:
-					}
-					ch <- n
-				}
-			}
+	hub, exists := c.hubs[channel]
+	if !exists {
+		hubCtx, cancel := context.WithCancel(c.ctx)
+		hub = &channelHub{
+			last:   initial,
+			subs:   make(map[chan int64]struct{}),
+			cancel: cancel,
 		}
+		c.hubs[channel] = hub
+		go c.runChannelHub(hubCtx, channel, hub)
+	}
+	hub.mu.Lock()
+	if initial > hub.last {
+		hub.last = initial
+	}
+	if hub.last > 0 {
+		sub <- hub.last
+	}
+	hub.subs[sub] = struct{}{}
+	hub.mu.Unlock()
+	c.hubMu.Unlock()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-c.ctx.Done():
+		}
+		c.unsubscribe(channel, hub, sub)
 	}()
-	return ch, nil
+	return sub, nil
+}
+
+func (c *Coordinator) unsubscribe(channel coord.RevisionChannel, hub *channelHub, sub chan int64) {
+	c.hubMu.Lock()
+	defer c.hubMu.Unlock()
+	hub.mu.Lock()
+	if _, ok := hub.subs[sub]; ok {
+		delete(hub.subs, sub)
+		close(sub)
+	}
+	empty := len(hub.subs) == 0
+	hub.mu.Unlock()
+	if empty && c.hubs[channel] == hub {
+		hub.cancel()
+		delete(c.hubs, channel)
+	}
+}
+
+func (c *Coordinator) broadcastHub(hub *channelHub, rev int64) {
+	if rev <= 0 {
+		return
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if rev <= hub.last {
+		return
+	}
+	hub.last = rev
+	for sub := range hub.subs {
+		select {
+		case <-sub:
+		default:
+		}
+		sub <- rev
+	}
+}
+
+// runChannelHub combines Redis Pub/Sub push notifications with periodic reconciliation
+// polling and bounded exponential backoff on transient Redis errors.
+func (c *Coordinator) runChannelHub(ctx context.Context, channel coord.RevisionChannel, hub *channelHub) {
+	pubsubChName := c.pubsubChannel(channel)
+	ps := c.db.Subscribe(ctx, pubsubChName)
+	var msgCh <-chan *goredis.Message
+	if ps != nil {
+		defer func() { _ = ps.Close() }()
+		msgCh = ps.Channel()
+	}
+
+	backoff := c.poll
+	maxBackoff := max(c.poll*16, 10*time.Second)
+	timer := time.NewTimer(c.poll)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg, ok := <-msgCh:
+			if !ok {
+				// Pub/Sub dropped; fall back to reconciliation timer only.
+				msgCh = nil
+				continue
+			}
+			if msg == nil {
+				continue
+			}
+			if n, err := parseRevision(msg.Payload); err == nil {
+				c.broadcastHub(hub, n)
+			}
+		case <-timer.C:
+			n, err := c.revision(ctx, channel)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				c.logger.Warn("coord/redis: revision poll failed", "channel", string(channel), "err", err, "retry_in", backoff)
+				backoff = min(backoff*2, maxBackoff)
+				timer.Reset(backoff)
+				continue
+			}
+			backoff = c.poll
+			c.broadcastHub(hub, n)
+			timer.Reset(c.poll)
+		}
+	}
 }

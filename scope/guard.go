@@ -7,7 +7,7 @@ import (
 	storage "github.com/fastabc/fastiam/store"
 )
 
-// AnchorGuard validates external domain anchor invariants (e.g. Spaces, Sites)
+// AnchorGuard validates external host domain anchor invariants
 // inside scope mutation transactions before structural changes commit.
 type AnchorGuard interface {
 	BeforeMove(ctx context.Context, tx storage.Store, node, newParent authz.ScopeNode, subtreeIDs []string) error

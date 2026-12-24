@@ -123,7 +123,7 @@ func TestLDAPAuthenticateGroupsFilterValidationAndTLS(t *testing.T) {
 	}()
 
 	cfg := DefaultConfig()
-	cfg.Enabled, cfg.Host, cfg.Port = true, "127.0.0.1", ln.Addr().(*net.TCPAddr).Port
+	cfg.Enabled, cfg.Host, cfg.Port, cfg.AllowLoopback = true, "127.0.0.1", ln.Addr().(*net.TCPAddr).Port, true
 	cfg.BaseDN, cfg.BindDN, cfg.BindPassword = "dc=corp,dc=local", "cn=svc,dc=corp,dc=local", "svc-secret"
 	cfg.GroupBaseDN, cfg.GroupFilter = "ou=groups,dc=corp,dc=local", "(&(objectClass=groupOfNames)(member=%s))"
 	cl, err := NewClient(cfg)
@@ -232,7 +232,7 @@ func TestLDAPAuthenticateGroupsFilterValidationAndTLS(t *testing.T) {
 			}
 			handleMockLDAPConn(tls.Server(c, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
 		}(mode)
-		u, err := Authenticate(tctx, Config{Enabled: true, Host: "127.0.0.1", Port: srv.Addr().(*net.TCPAddr).Port, UseTLS: mode == "LDAPS", StartTLS: mode == "StartTLS", TLSConfig: &tls.Config{RootCAs: pool}}, "alice", "AlicePass123!")
+		u, err := Authenticate(tctx, Config{Enabled: true, Host: "127.0.0.1", Port: srv.Addr().(*net.TCPAddr).Port, UseTLS: mode == "LDAPS", StartTLS: mode == "StartTLS", TLSConfig: &tls.Config{RootCAs: pool}, AllowLoopback: true}, "alice", "AlicePass123!")
 		cancel()
 		if err != nil || u.Email != "alice@corp.local" || len(u.Groups) != 2 {
 			t.Fatalf("%s auth: %+v err=%v", mode, u, err)

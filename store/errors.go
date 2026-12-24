@@ -2,9 +2,16 @@
 // It depends solely on fastiam/domain and the Go standard library.
 package store
 
-import "github.com/fastabc/fastiam/domain"
+import (
+	"errors"
+
+	"github.com/fastabc/fastiam/domain"
+)
 
 var (
+	// ErrReadOnlySnapshot is returned when a mutation or write transaction is attempted on a WithSnapshot handle.
+	ErrReadOnlySnapshot = errors.New("store: write attempted inside read-only snapshot")
+
 	// Lifecycle conflicts wrap domain.ErrConflict (and their domain sentinel where applicable).
 	ErrRealmNotEmpty      = lifecycleConflict{msg: "store: realm has dependent records; disable it or remove dependencies first", extra: domain.ErrRealmNotEmpty}
 	ErrRealmRetired       = lifecycleConflict{msg: "store: realm ID has been retired; choose a new ID", extra: domain.ErrRealmRetired}
@@ -13,9 +20,8 @@ var (
 	ErrGroupHasGrants     = lifecycleConflict{msg: "store: group has resource grants; remove them first"}
 	ErrRoleHasBindings    = lifecycleConflict{msg: "store: role has bindings; remove them first"}
 	ErrRoleHasChildren    = lifecycleConflict{msg: "store: role is inherited by another role; detach the derived role first"}
-	ErrRoleHasInvitations   = lifecycleConflict{msg: "store: role is assigned by pending invitations; revoke them first"}
-	ErrScopeAnchoredRealm   = lifecycleConflict{msg: "store: scope anchors an active business realm; detach or retire the realm first"}
-	ErrScopeAnchoredByRealm = ErrScopeAnchoredRealm
+	ErrRoleHasInvitations = lifecycleConflict{msg: "store: role is assigned by pending invitations; revoke them first"}
+	ErrScopeAnchoredRealm = lifecycleConflict{msg: "store: scope anchors an active business realm; detach or retire the realm first"}
 )
 
 type lifecycleConflict struct {

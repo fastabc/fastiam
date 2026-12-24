@@ -132,7 +132,7 @@ func TestOAuthErrorSanitizationAndSentinelPreservation(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		cl := NewClient()
+		cl := NewClient(WithAllowLoopback(true))
 		wx, err := NewProvider(ProviderConfig{
 			ID:           "wechat",
 			ClientID:     "wx_app",
@@ -140,7 +140,7 @@ func TestOAuthErrorSanitizationAndSentinelPreservation(t *testing.T) {
 			AuthURL:      srv.URL + "/auth",
 			TokenURL:     srv.URL + "/token",
 			UserInfoURL:  srv.URL + "/userinfo",
-		})
+		}, WithProviderAllowLoopback(true))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -203,23 +203,23 @@ func TestOAuthErrorSanitizationAndSentinelPreservation(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		cl := NewClient()
+		cl := NewClient(WithAllowLoopback(true))
 
-		std, _ := NewProvider(ProviderConfig{ID: "oidc-test", Kind: PresetOIDC, ClientID: "cid", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/std/token", UserInfoURL: srv.URL + "/u"})
+		std, _ := NewProvider(ProviderConfig{ID: "oidc-test", Kind: PresetOIDC, ClientID: "cid", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/std/token", UserInfoURL: srv.URL + "/u"}, WithProviderAllowLoopback(true))
 		_, err := cl.ExchangeCode(ctx, std, ExchangeParams{Code: synthCode, RedirectURI: redir})
 		assertNoSecretLeak(t, "std reflected error", err, secrets...)
 		if !errors.Is(err, ErrTokenExchangeFailed) {
 			t.Fatalf("want ErrTokenExchangeFailed, got %v", err)
 		}
 
-		ap, _ := NewProvider(ProviderConfig{ID: "apple", ClientID: "cid", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/apple/token", JWKSURL: srv.URL + "/k"})
+		ap, _ := NewProvider(ProviderConfig{ID: "apple", ClientID: "cid", AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/apple/token", JWKSURL: srv.URL + "/k"}, WithProviderAllowLoopback(true))
 		_, err = cl.ExchangeCode(ctx, ap, ExchangeParams{Code: synthCode, RedirectURI: redir})
 		assertNoSecretLeak(t, "apple reflected error", err, secrets...)
 		if !errors.Is(err, ErrTokenExchangeFailed) {
 			t.Fatalf("want ErrTokenExchangeFailed, got %v", err)
 		}
 
-		wx, _ := NewProvider(ProviderConfig{ID: "wechat", ClientID: "wx", ClientSecret: synthSecret, AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/wx/token", UserInfoURL: srv.URL + "/wx/userinfo"})
+		wx, _ := NewProvider(ProviderConfig{ID: "wechat", ClientID: "wx", ClientSecret: synthSecret, AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/wx/token", UserInfoURL: srv.URL + "/wx/userinfo"}, WithProviderAllowLoopback(true))
 		_, err = cl.ExchangeCode(ctx, wx, ExchangeParams{Code: synthCode})
 		assertNoSecretLeak(t, "wechat reflected errmsg", err, secrets...)
 		if !errors.Is(err, ErrTokenExchangeFailed) || !strings.Contains(err.Error(), "40029") {
@@ -231,7 +231,7 @@ func TestOAuthErrorSanitizationAndSentinelPreservation(t *testing.T) {
 			t.Fatalf("want ErrUserInfoFailed with errcode 40003, got %v", err)
 		}
 
-		qq, _ := NewProvider(ProviderConfig{ID: "qq", ClientID: "qq", ClientSecret: synthSecret, AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/qq/token", UserInfoURL: srv.URL + "/u"})
+		qq, _ := NewProvider(ProviderConfig{ID: "qq", ClientID: "qq", ClientSecret: synthSecret, AuthURL: srv.URL + "/a", TokenURL: srv.URL + "/qq/token", UserInfoURL: srv.URL + "/u"}, WithProviderAllowLoopback(true))
 		_, err = cl.ExchangeCode(ctx, qq, ExchangeParams{Code: synthCode, RedirectURI: redir})
 		assertNoSecretLeak(t, "qq reflected error_description", err, secrets...)
 		if !errors.Is(err, ErrTokenExchangeFailed) || !strings.Contains(err.Error(), "10001") {
@@ -269,7 +269,7 @@ func TestOAuthStrictJSONDecoding(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cl := NewClient()
+	cl := NewClient(WithAllowLoopback(true))
 	oidcProv, _ := NewProvider(ProviderConfig{
 		ID:          "oidc-strict",
 		Kind:        PresetOIDC,
@@ -277,7 +277,7 @@ func TestOAuthStrictJSONDecoding(t *testing.T) {
 		AuthURL:     srv.URL + "/auth",
 		TokenURL:    srv.URL + "/token",
 		UserInfoURL: srv.URL + "/userinfo",
-	})
+	}, WithProviderAllowLoopback(true))
 
 	for _, tc := range []struct {
 		name string
@@ -332,7 +332,7 @@ func TestOAuthStrictJSONDecoding(t *testing.T) {
 		TokenURL:        srv.URL + "/token",
 		UserInfoURL:     srv.URL + "/userinfo",
 		GitHubEmailsURL: srv.URL + "/github/emails",
-	})
+	}, WithProviderAllowLoopback(true))
 	userBody = `{"id":9007199254740993,"login":"bigint"}`
 	prof, err := cl.FetchUserInfo(ctx, ghProv, TokenResponse{AccessToken: "tok"}, FetchProfileOptions{})
 	if err != nil || prof.Subject != "9007199254740993" {

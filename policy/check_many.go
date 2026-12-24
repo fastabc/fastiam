@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"time"
 
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
@@ -62,7 +61,7 @@ func (e *Engine) CheckManyOnTx(ctx context.Context, tx storage.Store, reqs []aut
 func (e *Engine) checkManyWithSnapshot(ctx context.Context, tx storage.Store, reqs []authz.PolicyRequest, snap *policySnapshot, cacheState string) ([]bool, error) {
 	out := make([]bool, len(reqs))
 	accounts := make(map[accountCacheKey]*domainid.Account, 1)
-	now := time.Now().UTC()
+	now := e.nowTime()
 	for i, req := range reqs {
 		if err := ctx.Err(); err != nil {
 			return nil, err

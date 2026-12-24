@@ -8,6 +8,13 @@ import (
 	"time"
 )
 
+const (
+	// MaxKeyBytes caps namespace and key lengths accepted by Coordinator implementations.
+	MaxKeyBytes = 512
+	// MaxValueBytes caps ephemeral payload size (16 KiB) accepted by EphemeralStore.Set.
+	MaxValueBytes = 16 << 10
+)
+
 var (
 	ErrClosed       = errors.New("coord: coordinator closed")
 	ErrCapacity     = errors.New("coord: capacity exceeded")

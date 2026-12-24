@@ -20,7 +20,7 @@ func (s *Store) UpsertRole(ctx context.Context, r authz.PolicyRole) error {
 	}
 	r.UpdatedAt = now
 	if r.Rules == nil {
-		r.Rules = map[string]string{}
+		r.Rules = map[string]authz.Effect{}
 	}
 	m := policyRoleModel{
 		ID: r.ID, RealmID: r.RealmID, ScopeID: r.ScopeID, SystemRealmOnly: r.SystemRealmOnly,
@@ -38,6 +38,17 @@ func (s *Store) UpsertRole(ctx context.Context, r authz.PolicyRole) error {
 	}
 	if result.RowsAffected != 0 {
 		return nil
+	}
+	if s.adapter != nil && s.adapter.NeedsMySQLRowsAffectedRecheck() {
+		exists, err := hasReference(db, &policyRoleModel{},
+			"id = ? AND realm_id = ? AND scope_id = ? AND system_realm_only = ? AND built_in = ?",
+			m.ID, m.RealmID, m.ScopeID, m.SystemRealmOnly, m.BuiltIn)
+		if err != nil {
+			return s.mapErr(err)
+		}
+		if exists {
+			return nil
+		}
 	}
 	return s.mapErr(db.Create(&m).Error)
 }
@@ -119,7 +130,7 @@ func (s *Store) CreateBinding(ctx context.Context, b authz.PolicyBinding) error 
 		b.CreatedAt = time.Now().UTC()
 	}
 	m := policyBindingModel{
-		ID: b.ID, ScopeID: b.ScopeID, RealmID: b.RealmID, SubjectType: b.SubjectType, SubjectID: b.SubjectID,
+		ID: b.ID, ScopeID: b.ScopeID, RealmID: b.RealmID, SubjectType: string(b.SubjectType), SubjectID: b.SubjectID,
 		RoleID: b.RoleID, Inheritable: b.Inheritable, StartsAt: b.StartsAt, ExpiresAt: b.ExpiresAt, Reason: b.Reason, CreatedAt: b.CreatedAt,
 	}
 	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
@@ -134,15 +145,12 @@ func (s *Store) GetBinding(ctx context.Context, id string) (authz.PolicyBinding,
 }
 
 func (s *Store) ListBindingsByScopes(ctx context.Context, realmID string, scopeIDs []string) ([]authz.PolicyBinding, error) {
-	if len(scopeIDs) == 0 {
+	if strings.TrimSpace(realmID) == "" || len(scopeIDs) == 0 {
 		return []authz.PolicyBinding{}, nil
 	}
 	out := make([]authz.PolicyBinding, 0)
 	for batch := range slices.Chunk(scopeIDs, 500) {
-		q := s.db.WithContext(ctx).Model(&policyBindingModel{}).Where("scope_id IN ?", batch)
-		if realmID != "" {
-			q = q.Where("realm_id = ?", realmID)
-		}
+		q := s.db.WithContext(ctx).Model(&policyBindingModel{}).Where("realm_id = ? AND scope_id IN ?", realmID, batch)
 		var models []policyBindingModel
 		if err := q.Order("id ASC").Find(&models).Error; err != nil {
 			return nil, err
@@ -179,10 +187,10 @@ func (s *Store) PageBindings(ctx context.Context, filter store.BindingFilter) (d
 		q = q.Where("scope_id = ?", filter.ScopeID)
 	}
 	if len(filter.ScopeIDs) > 0 {
-		q = q.Where("scope_id IN ?", filter.ScopeIDs)
+		q = whereChunkedIn(q, "scope_id", filter.ScopeIDs)
 	}
 	if filter.SubjectType != "" {
-		q = q.Where("subject_type = ?", filter.SubjectType)
+		q = q.Where("subject_type = ?", string(filter.SubjectType))
 	}
 	if filter.SubjectID != "" {
 		q = q.Where("subject_id = ?", filter.SubjectID)
@@ -224,7 +232,7 @@ func (s *Store) CreateGrant(ctx context.Context, g authz.ResourceGrant) error {
 	}
 	m := resourceGrantModel{
 		ID: g.ID, ScopeID: g.ScopeID, RealmID: g.RealmID, ResourceType: g.ResourceType, ResourceID: g.ResourceID,
-		SubjectType: g.SubjectType, SubjectID: g.SubjectID, Action: g.Action, Effect: g.Effect,
+		SubjectType: string(g.SubjectType), SubjectID: g.SubjectID, Action: g.Action, Effect: string(g.Effect),
 		ConstraintJSON: cj, StartsAt: g.StartsAt, ExpiresAt: g.ExpiresAt, Reason: g.Reason, CreatedAt: g.CreatedAt,
 	}
 	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
@@ -239,11 +247,11 @@ func (s *Store) GetGrant(ctx context.Context, id string) (authz.ResourceGrant, e
 }
 
 func (s *Store) ListGrantsForResource(ctx context.Context, realmID, scopeID, resourceType, resourceID string) ([]authz.ResourceGrant, error) {
-	q := s.db.WithContext(ctx).Model(&resourceGrantModel{}).
-		Where("scope_id = ? AND resource_type = ? AND resource_id = ?", scopeID, resourceType, resourceID)
-	if realmID != "" {
-		q = q.Where("realm_id = ?", realmID)
+	if strings.TrimSpace(realmID) == "" {
+		return []authz.ResourceGrant{}, nil
 	}
+	q := s.db.WithContext(ctx).Model(&resourceGrantModel{}).
+		Where("realm_id = ? AND scope_id = ? AND resource_type = ? AND resource_id = ?", realmID, scopeID, resourceType, resourceID)
 	var models []resourceGrantModel
 	if err := q.Order("id ASC").Find(&models).Error; err != nil {
 		return nil, err
@@ -271,7 +279,7 @@ func (s *Store) PageGrants(ctx context.Context, filter store.GrantFilter) (domai
 		q = q.Where("scope_id = ?", filter.ScopeID)
 	}
 	if len(filter.ScopeIDs) > 0 {
-		q = q.Where("scope_id IN ?", filter.ScopeIDs)
+		q = whereChunkedIn(q, "scope_id", filter.ScopeIDs)
 	}
 	if filter.ResourceType != "" {
 		q = q.Where("resource_type = ?", filter.ResourceType)
@@ -280,7 +288,7 @@ func (s *Store) PageGrants(ctx context.Context, filter store.GrantFilter) (domai
 		q = q.Where("resource_id = ?", filter.ResourceID)
 	}
 	if filter.SubjectType != "" {
-		q = q.Where("subject_type = ?", filter.SubjectType)
+		q = q.Where("subject_type = ?", string(filter.SubjectType))
 	}
 	if filter.SubjectID != "" {
 		q = q.Where("subject_id = ?", filter.SubjectID)

@@ -88,7 +88,7 @@ func TestPDPRealmIsolationRevisionLagAndForwardRoute(t *testing.T) {
 	_ = st.CreateAccount(ctx, domainid.Account{ID: "u2", RealmID: "r2", Kind: domainid.AccountKindHuman, Email: "u2@example.test", AdminState: domainid.AccountAdminEnabled, CreatedAt: now, UpdatedAt: now})
 	_ = st.CreateClient(ctx, domainid.Client{ID: "gw", RealmID: "r1", Name: "GW", Kind: domainid.ClientKindService, Enabled: true, WorkloadSPIFFEURI: uri, AllowedPermissions: []string{"app:doc.read"}, Revision: 1, CreatedAt: now, UpdatedAt: now})
 	_, _ = st.WithPolicyTx(ctx, func(tx store.Store) error {
-		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_r", RealmID: "r1", ScopeID: authz.RootScopeID, Name: "Reader", Rules: map[string]string{"app:doc.read": authz.EffectAllow}})
+		_ = tx.UpsertRole(ctx, authz.PolicyRole{ID: "role_r", RealmID: "r1", ScopeID: authz.RootScopeID, Name: "Reader", Rules: map[string]authz.Effect{"app:doc.read": authz.EffectAllow}})
 		return tx.CreateBinding(ctx, authz.PolicyBinding{ID: "b1", ScopeID: authz.RootScopeID, RealmID: "r1", SubjectType: authz.SubjectTypeAccount, SubjectID: "u1", RoleID: "role_r", Inheritable: true})
 	})
 
@@ -96,7 +96,7 @@ func TestPDPRealmIsolationRevisionLagAndForwardRoute(t *testing.T) {
 	svc, err := pdp.NewStoreService(st, eng, staticStoreAuthn{tokens: map[string]domainid.Principal{
 		"tok_r1": {RealmID: "r1", AccountID: "u1"},
 		"tok_r2": {RealmID: "r2", AccountID: "u2"},
-	}}, pdp.WithLegacyDecisionHeader(true))
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestPDPRealmIsolationRevisionLagAndForwardRoute(t *testing.T) {
 	req.Header.Set("X-Forwarded-User", "spoofed-admin")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNoContent || rec.Header().Get(pdp.DecisionIDHeader) == "" || rec.Header().Get(pdp.LegacyDecisionIDHeader) == "" {
+	if rec.Code != http.StatusNoContent || rec.Header().Get(pdp.DecisionIDHeader) == "" {
 		t.Fatalf("forward allow failed: code=%d headers=%v", rec.Code, rec.Header())
 	}
 

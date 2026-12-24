@@ -16,23 +16,63 @@ import (
 // DefaultTablePrefix is the default SQL/KV namespace prefix for IAM tables.
 const DefaultTablePrefix = "iam_"
 
-var tablePrefixPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+var (
+	tablePrefixPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,30}_$`)
+	sqlSchemaPattern   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+)
 
-// TableOptions configures SQL table or KV key prefixing (e.g. "iam_" or "fd_").
+// TableOptions configures SQL schema and table name prefixing for multi-service data classification.
 type TableOptions struct {
+	// Schema is an optional SQL schema name (for example "iam" on PostgreSQL).
+	// When empty, the connection default schema is used.
+	Schema string
+	// Prefix is the table name prefix (defaults to "iam_"). Any non-empty prefix
+	// without a trailing "_" is automatically normalized with a trailing "_"
+	// (for example "app_auth" -> "app_auth_"), capped at 32 lowercase ASCII bytes.
+	Prefix string
+	// NoPrefix disables table name prefixing when Prefix is empty (useful together
+	// with Schema to produce tables such as "iam"."realms").
+	NoPrefix bool
+}
+
+// NormalizedTableOptions holds validated SQL schema and table prefix values.
+type NormalizedTableOptions struct {
+	Schema string
 	Prefix string
 }
 
-// Normalize validates and returns the effective prefix, defaulting empty strings to DefaultTablePrefix.
+// Resolve validates and normalizes o into a NormalizedTableOptions.
+func (o TableOptions) Resolve() (NormalizedTableOptions, error) {
+	schema := strings.TrimSpace(o.Schema)
+	if schema != "" && !sqlSchemaPattern.MatchString(schema) {
+		return NormalizedTableOptions{}, fmt.Errorf("%w: invalid sql schema %q", domain.ErrInvalid, o.Schema)
+	}
+	rawPrefix := strings.TrimSpace(o.Prefix)
+	if rawPrefix == "" {
+		if o.NoPrefix {
+			return NormalizedTableOptions{Schema: schema, Prefix: ""}, nil
+		}
+		return NormalizedTableOptions{Schema: schema, Prefix: DefaultTablePrefix}, nil
+	}
+	if o.NoPrefix {
+		return NormalizedTableOptions{}, fmt.Errorf("%w: cannot set both Prefix and NoPrefix", domain.ErrInvalid)
+	}
+	if !strings.HasSuffix(rawPrefix, "_") {
+		rawPrefix += "_"
+	}
+	if !tablePrefixPattern.MatchString(rawPrefix) {
+		return NormalizedTableOptions{}, fmt.Errorf("%w: invalid table prefix %q (max 32 lowercase ASCII bytes)", domain.ErrInvalid, o.Prefix)
+	}
+	return NormalizedTableOptions{Schema: schema, Prefix: rawPrefix}, nil
+}
+
+// Normalize validates and returns the effective table prefix, defaulting empty strings to DefaultTablePrefix.
 func (o TableOptions) Normalize() (string, error) {
-	p := strings.TrimSpace(o.Prefix)
-	if p == "" {
-		return DefaultTablePrefix, nil
+	resolved, err := o.Resolve()
+	if err != nil {
+		return "", err
 	}
-	if !tablePrefixPattern.MatchString(p) {
-		return "", fmt.Errorf("%w: invalid table prefix %q", domain.ErrInvalid, o.Prefix)
-	}
-	return p, nil
+	return resolved.Prefix, nil
 }
 
 // Store composes the 12 pure IAM persistence ports.
@@ -72,8 +112,7 @@ type RealmStore interface {
 	DeleteRealm(ctx context.Context, id string) error
 }
 
-// ClientStore persists Realm-scoped OAuth2/OIDC clients, SPIFFE workloads,
-// and OIDC authorization codes / access tokens.
+// ClientStore persists Realm-scoped OAuth2/OIDC clients and SPIFFE workloads.
 type ClientStore interface {
 	CreateClient(ctx context.Context, c domainid.Client) error
 	GetClient(ctx context.Context, realmID, id string) (domainid.Client, error)
@@ -81,12 +120,6 @@ type ClientStore interface {
 	ListClients(ctx context.Context, realmID string) ([]domainid.Client, error)
 	UpdateClient(ctx context.Context, c domainid.Client) error
 	DeleteClient(ctx context.Context, realmID, id string) error
-
-	CreateOAuthAuthCode(ctx context.Context, code domainid.OAuthAuthCode) error
-	ConsumeOAuthAuthCode(ctx context.Context, codeHash string, now time.Time) (domainid.OAuthAuthCode, error)
-	CreateOAuthAccessToken(ctx context.Context, tok domainid.OAuthAccessToken) error
-	GetOAuthAccessToken(ctx context.Context, tokenHash string) (domainid.OAuthAccessToken, error)
-	RevokeOAuthAccessToken(ctx context.Context, tokenHash string) error
 }
 
 // IdPStore persists Realm-scoped upstream Identity Providers and ExternalIdentity mappings.
@@ -102,7 +135,7 @@ type IdPStore interface {
 	DeleteExternalIdentity(ctx context.Context, realmID, accountID, providerID, issuer, subject string) error
 }
 
-// DirectoryStore persists Realm-partitioned Accounts, password resets, and nested Groups.
+// DirectoryStore persists Realm-partitioned Accounts and nested Groups.
 type DirectoryStore interface {
 	CreateAccount(ctx context.Context, a domainid.Account) error
 	GetAccount(ctx context.Context, realmID, accountID string) (domainid.Account, error)
@@ -115,10 +148,6 @@ type DirectoryStore interface {
 	SetAccountLastLogin(ctx context.Context, realmID, accountID string, at time.Time, ip, method string) error
 	SetAccountLoginAttempts(ctx context.Context, realmID, accountID string, failures int, failedAt, lockUntil *time.Time) error
 	DeleteAccount(ctx context.Context, realmID, accountID string) error
-
-	PutPasswordReset(ctx context.Context, reset domainid.PasswordReset) error
-	ConsumePasswordReset(ctx context.Context, realmID, tokenHash string, now time.Time) (string, error)
-	DeletePasswordResets(ctx context.Context, realmID, accountID string) error
 
 	CreateGroup(ctx context.Context, g domainid.Group) error
 	GetGroup(ctx context.Context, realmID, groupID string) (domainid.Group, error)
@@ -135,8 +164,8 @@ type CredentialStore interface {
 	CreateCredential(ctx context.Context, c domainid.Credential) error
 	UpsertCredential(ctx context.Context, c domainid.Credential) error
 	GetCredential(ctx context.Context, realmID, id string) (domainid.Credential, error)
-	GetCredentialBySecretHash(ctx context.Context, credType, secretHash string) (domainid.Credential, error)
-	ListCredentials(ctx context.Context, realmID, accountID, credType string) ([]domainid.Credential, error)
+	GetCredentialBySecretHash(ctx context.Context, credType domainid.CredentialType, secretHash string) (domainid.Credential, error)
+	ListCredentials(ctx context.Context, realmID, accountID string, credType domainid.CredentialType) ([]domainid.Credential, error)
 	UpdateCredential(ctx context.Context, c domainid.Credential) error
 	TouchCredentialUsage(ctx context.Context, id string, at, cutoff time.Time) error
 	RevokeCredential(ctx context.Context, realmID, id string) error
@@ -155,8 +184,18 @@ type SessionStore interface {
 	PruneExpiredSessions(ctx context.Context, before time.Time) error
 }
 
-// AuthTokenStore manages retention for short-lived authentication tokens.
+// AuthTokenStore persists short-lived authentication tokens (password resets, OAuth auth codes, and OAuth access tokens).
 type AuthTokenStore interface {
+	PutPasswordReset(ctx context.Context, reset domainid.PasswordReset) error
+	ConsumePasswordReset(ctx context.Context, realmID, tokenHash string, now time.Time) (string, error)
+	DeletePasswordResets(ctx context.Context, realmID, accountID string) error
+
+	CreateOAuthAuthCode(ctx context.Context, code domainid.OAuthAuthCode) error
+	ConsumeOAuthAuthCode(ctx context.Context, codeHash string, now time.Time) (domainid.OAuthAuthCode, error)
+	CreateOAuthAccessToken(ctx context.Context, tok domainid.OAuthAccessToken) error
+	GetOAuthAccessToken(ctx context.Context, tokenHash string) (domainid.OAuthAccessToken, error)
+	RevokeOAuthAccessToken(ctx context.Context, tokenHash string) error
+
 	RevokeAccountAuthTokens(ctx context.Context, realmID, accountID string) (int64, error)
 	PruneExpiredAuthTokens(ctx context.Context, before time.Time) (int64, error)
 }
@@ -210,7 +249,7 @@ type PolicyStore interface {
 // AuditStore persists immutable operational audit and authentication login events.
 type AuditStore interface {
 	AppendAudit(ctx context.Context, ev domainaudit.Event) error
-	PageAudits(ctx context.Context, filter domainaudit.Filter) (domain.Page[domainaudit.Event], error)
+	PageAudits(ctx context.Context, filter AuditEventFilter) (domain.Page[domainaudit.Event], error)
 	PruneAudits(ctx context.Context, before time.Time) (int64, error)
 
 	AppendLoginEvent(ctx context.Context, ev domainaudit.LoginEvent) error

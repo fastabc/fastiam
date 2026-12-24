@@ -104,7 +104,7 @@ func TestConditionEvaluationNestingBoundsAndCompiledCIDR(t *testing.T) {
 		t.Fatal("over-max values accepted")
 	}
 	c2, err := ParseCondition(`{"field":"env.ip","op":"cidr","values":["10.0.0.0/8","2001:db8::/32"]}`)
-	if err != nil || len(c2.compiledPrefixes) != 2 {
+	if err != nil || c2.compiledIPSet.Len() != 2 {
 		t.Fatalf("precompiled CIDR: %+v err=%v", c2, err)
 	}
 	c2.Values = []string{"not-a-cidr"}

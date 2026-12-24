@@ -14,6 +14,14 @@ func TestIPFilterFailClosedAndFKR05MappedPrefixes(t *testing.T) {
 		t.Fatal("disabled filter must allow all")
 	}
 
+	// Disabled filter with malformed CIDR must still fail Validate/New (F-ROB-07).
+	if err := (Config{Enabled: false, CIDRs: []string{"not-a-cidr"}}).Validate(); err == nil {
+		t.Fatal("Config.Validate must reject invalid CIDR even when Enabled=false")
+	}
+	if _, err := New(Config{Enabled: false, CIDRs: []string{"999.999.999.999/24"}}); err == nil {
+		t.Fatal("New must reject invalid CIDR even when Enabled=false")
+	}
+
 	emptyEnabled, err := New(Config{Enabled: true, CIDRs: []string{"  ", ""}})
 	if err != nil {
 		t.Fatal(err)
@@ -46,12 +54,22 @@ func TestIPFilterFailClosedAndFKR05MappedPrefixes(t *testing.T) {
 		t.Fatal("::ffff:192.0.2.0/120 must reject 198.51.100.1")
 	}
 
-	mixed, err := New(Config{Enabled: true, CIDRs: []string{"10.0.0.0/8", "203.0.113.7", "2001:db8::/32"}})
+	mixed, err := New(Config{Enabled: true, CIDRs: []string{"10.0.0.0/8", "203.0.113.7", "2001:db8::/32", "::1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !mixed.AllowedRemoteAddr("10.1.2.3:8443") || !mixed.Allowed("203.0.113.7") || !mixed.Allowed("2001:db8::1") {
 		t.Fatal("expected mixed allowlist entries to match")
+	}
+	// Bracketed IPv6 with and without port must both work; zoned IPv6 must be rejected.
+	if !mixed.AllowedRemoteAddr("[::1]") || !mixed.AllowedRemoteAddr("[::1]:443") {
+		t.Fatal("expected bracketed [::1] and [::1]:443 to match ::1")
+	}
+	if mixed.Allowed("fe80::1%eth0") || mixed.AllowedRemoteAddr("[fe80::1%eth0]:443") {
+		t.Fatal("zoned IPv6 address must not be allowed")
+	}
+	if _, err := New(Config{Enabled: true, CIDRs: []string{"fe80::1%eth0/64"}}); err == nil {
+		t.Fatal("zoned IPv6 CIDR must be rejected")
 	}
 	if mixed.Allowed("not-an-ip") || mixed.Allowed("203.0.113.8") {
 		t.Fatal("unexpected match for invalid/unlisted IP")

@@ -23,6 +23,13 @@ import (
 func TestRealmRegistryCookiePathCacheSeedOrderingAndGuards(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()
+	for _, n := range []authz.ScopeNode{
+		{ID: authz.RootScopeID, Kind: authz.ScopeKindPlatform, Slug: "root", Name: "Root"},
+		{ID: "scope_cust", ParentID: authz.RootScopeID, Kind: "org", Slug: "cust", Name: "Customers"},
+		{ID: "scope_alpha", ParentID: authz.RootScopeID, Kind: "org", Slug: "alpha", Name: "Alpha"},
+	} {
+		_ = st.CreateScopeNode(ctx, n)
+	}
 	reg1, reg2 := identity.NewRealmRegistry(st), identity.NewRealmRegistry(st)
 
 	sys, err := reg1.EnsureSystemRealm(ctx, "")
@@ -99,11 +106,16 @@ type countingRealmStore struct {
 	listCalls atomic.Int64
 }
 
-func (c *countingRealmStore) ListRealms(ctx context.Context) ([]domainid.Realm, error) {
-	c.listCalls.Add(1)
-	if c.delay > 0 {
+type countingRealmSnapshot struct {
+	storage.Store
+	parent *countingRealmStore
+}
+
+func (c *countingRealmSnapshot) ListRealms(ctx context.Context) ([]domainid.Realm, error) {
+	c.parent.listCalls.Add(1)
+	if c.parent.delay > 0 {
 		select {
-		case <-time.After(c.delay):
+		case <-time.After(c.parent.delay):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -111,10 +123,21 @@ func (c *countingRealmStore) ListRealms(ctx context.Context) ([]domainid.Realm, 
 	return c.Store.ListRealms(ctx)
 }
 
+func (c *countingRealmStore) WithSnapshot(ctx context.Context, fn func(storage.Store) error) error {
+	return c.Store.WithSnapshot(ctx, func(tx storage.Store) error {
+		return fn(&countingRealmSnapshot{Store: tx, parent: c})
+	})
+}
+
+func (c *countingRealmStore) ListRealms(ctx context.Context) ([]domainid.Realm, error) {
+	return (&countingRealmSnapshot{Store: c.Store, parent: c}).ListRealms(ctx)
+}
+
 func TestRealmRetirementRollbackSingleflightAndUpdateGuard(t *testing.T) {
 	ctx := t.Context()
 	// 1. Retirement persistence across reopen + rollback safety + detached record rejection.
 	var st storage.Store = memory.New()
+	_ = st.CreateScopeNode(ctx, authz.ScopeNode{ID: authz.RootScopeID, Kind: authz.ScopeKindPlatform, Slug: "root", Name: "Root"})
 	openFile := func() storage.Store { return st }
 	t.Cleanup(func() { _ = st.Close() })
 	reg := identity.NewRealmRegistry(st)
