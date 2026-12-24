@@ -92,3 +92,74 @@ func TestCSRFAndAuthMiddlewareR3(t *testing.T) {
 	_ = time.Second
 	_ = authz.RootScopeID
 }
+
+func TestCSRFOriginValidation(t *testing.T) {
+	okNext := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	defaultCSRF := middleware.CSRF(middleware.CSRFConfig{})
+	handler := defaultCSRF(okNext)
+
+	for _, tc := range []struct {
+		name     string
+		host     string
+		origin   string
+		referer  string
+		wantCode int
+	}{
+		{"same_origin_default_https_port", "app.example.test", "https://App.Example.Test:443", "", http.StatusOK},
+		{"host_explicit_default_port", "app.example.test:443", "https://app.example.test", "", http.StatusOK},
+		{"ipv6_default_port", "[::1]", "https://[::1]:443", "", http.StatusOK},
+		{"cross_port_rejected", "app.example.test", "https://app.example.test:8443", "", http.StatusForbidden},
+		{"trailing_dot_host_mismatch", "app.example.test.", "https://app.example.test", "", http.StatusForbidden},
+		{"origin_with_path_rejected", "app.example.test", "https://app.example.test/evil", "", http.StatusForbidden},
+		{"origin_with_userinfo_rejected", "app.example.test", "https://user@app.example.test", "", http.StatusForbidden},
+		{"origin_opaque_null_rejected", "app.example.test", "null", "", http.StatusForbidden},
+		{"origin_wildcard_rejected", "app.example.test", "https://*.example.test", "", http.StatusForbidden},
+		{"origin_numeric_alias_rejected", "127.0.0.1", "https://127.1", "", http.StatusForbidden},
+		{"referer_with_userinfo_rejected", "app.example.test", "", "https://user:pass@app.example.test/page", http.StatusForbidden},
+		{"referer_same_origin_accepted", "app.example.test", "", "https://app.example.test/page", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "https://app.example.test/api/x", nil)
+			r.Host = tc.host
+			r.AddCookie(&http.Cookie{Name: "__Host-iam_default_session", Value: "abc"})
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			if tc.referer != "" {
+				r.Header.Set("Referer", tc.referer)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("host=%q origin=%q referer=%q: got %d, want %d (body=%s)",
+					tc.host, tc.origin, tc.referer, rec.Code, tc.wantCode, rec.Body.String())
+			}
+		})
+	}
+
+	// Explicit AllowedOrigins canonicalizes default ports and rejects unlisted or malformed entries.
+	allowHandler := middleware.CSRF(middleware.CSRFConfig{
+		AllowedOrigins: []string{"https://App.Example.Test:443", "https://bad.example.test/path"},
+	})(okNext)
+
+	rAllowed := httptest.NewRequest(http.MethodPost, "https://api.example.test/api/x", nil)
+	rAllowed.AddCookie(&http.Cookie{Name: "__Host-iam_default_session", Value: "abc"})
+	rAllowed.Header.Set("Origin", "https://app.example.test")
+	rec := httptest.NewRecorder()
+	allowHandler.ServeHTTP(rec, rAllowed)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("allowed canonical origin expected 200, got %d", rec.Code)
+	}
+
+	rIgnoredBad := httptest.NewRequest(http.MethodPost, "https://api.example.test/api/x", nil)
+	rIgnoredBad.AddCookie(&http.Cookie{Name: "__Host-iam_default_session", Value: "abc"})
+	rIgnoredBad.Header.Set("Origin", "https://bad.example.test")
+	rec2 := httptest.NewRecorder()
+	allowHandler.ServeHTTP(rec2, rIgnoredBad)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("malformed AllowedOrigins entry must not be admitted, got %d", rec2.Code)
+	}
+}

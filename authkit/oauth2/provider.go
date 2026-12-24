@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/fastabc/fastkit/errx"
 )
 
 const (
@@ -289,7 +291,10 @@ func NewProviderWithOptions(cfg ProviderConfig, allowPrivateIPs bool) (*Provider
 	} {
 		if endpoint != "" {
 			if err := ValidateEndpointURLWithOptions(endpoint, allowPrivateIPs); err != nil {
-				return nil, fmt.Errorf("%w (%s): %v", ErrInvalidProviderConfig, id, err)
+				return nil, errx.SafeError(
+					fmt.Sprintf("%s (%s): %s", ErrInvalidProviderConfig.Error(), id, err.Error()),
+					errors.Join(ErrInvalidProviderConfig, err),
+				)
 			}
 		}
 	}

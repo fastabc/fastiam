@@ -19,6 +19,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/fastabc/fastkit/errx"
 )
 
 // ErrInvalidIDToken indicates an OIDC/Apple id_token failed signature or claim validation.
@@ -42,7 +44,7 @@ func (c *Client) DiscoverOIDC(ctx context.Context, issuerURL string) (OIDCDiscov
 	metaURL := iss + "/.well-known/openid-configuration"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
-		return OIDCDiscovery{}, err
+		return OIDCDiscovery{}, safeRequestError(ErrInvalidEndpointURL, "oidc discovery", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
@@ -51,17 +53,20 @@ func (c *Client) DiscoverOIDC(ctx context.Context, issuerURL string) (OIDCDiscov
 		return OIDCDiscovery{}, fmt.Errorf("oauth2: oidc discovery failed: %w", err)
 	}
 	var doc OIDCDiscovery
-	if err := json.Unmarshal(body, &doc); err != nil {
+	if err := decodeJSONStrict(body, &doc); err != nil {
 		return OIDCDiscovery{}, fmt.Errorf("oauth2: invalid oidc discovery document: %w", err)
 	}
 	docIss := strings.TrimRight(strings.TrimSpace(doc.Issuer), "/")
 	if docIss != iss {
-		return OIDCDiscovery{}, fmt.Errorf("%w: discovery issuer %q does not match %q", ErrInvalidProviderConfig, doc.Issuer, issuerURL)
+		return OIDCDiscovery{}, fmt.Errorf("%w: discovery issuer mismatch", ErrInvalidProviderConfig)
 	}
 	for _, ep := range []string{doc.AuthorizationEndpoint, doc.TokenEndpoint, doc.UserInfoEndpoint, doc.JWKSURI} {
 		if ep != "" {
 			if err := ValidateEndpointURLWithOptions(ep, c.allowPrivateIPs); err != nil {
-				return OIDCDiscovery{}, fmt.Errorf("%w: invalid discovery endpoint: %v", ErrInvalidProviderConfig, err)
+				return OIDCDiscovery{}, errx.SafeError(
+					fmt.Sprintf("%s: invalid discovery endpoint", ErrInvalidProviderConfig.Error()),
+					errors.Join(ErrInvalidProviderConfig, err),
+				)
 			}
 		}
 	}
@@ -103,7 +108,7 @@ func ParseAppleFormPost(values url.Values) (AppleCallbackPayload, error) {
 		ErrorDescription: strings.TrimSpace(values.Get("error_description")),
 	}
 	if payload.Error != "" {
-		return payload, fmt.Errorf("oauth2: apple callback error %q: %s", payload.Error, payload.ErrorDescription)
+		return payload, errors.New("oauth2: apple callback rejected")
 	}
 	if payload.Code == "" && payload.IDToken == "" {
 		return payload, errors.New("oauth2: apple callback missing code and id_token")
@@ -118,7 +123,7 @@ func ParseAppleUserJSON(raw string) (AppleUser, error) {
 		return AppleUser{}, nil
 	}
 	var user AppleUser
-	if err := json.Unmarshal([]byte(raw), &user); err != nil {
+	if err := decodeJSONStrict([]byte(raw), &user); err != nil {
 		return AppleUser{}, fmt.Errorf("oauth2: invalid apple user JSON: %w", err)
 	}
 	return user, nil
@@ -179,7 +184,7 @@ func VerifyIDToken(
 		return ExternalProfile{}, ErrInvalidIDToken
 	}
 	var hdr jwtHeader
-	if err := json.Unmarshal(headerBytes, &hdr); err != nil || hdr.Kid == "" {
+	if err := decodeJSONStrict(headerBytes, &hdr); err != nil || hdr.Kid == "" {
 		return ExternalProfile{}, ErrInvalidIDToken
 	}
 	switch hdr.Alg {
@@ -194,7 +199,7 @@ func VerifyIDToken(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
 	if err != nil {
-		return ExternalProfile{}, err
+		return ExternalProfile{}, safeRequestError(ErrInvalidIDToken, "jwks", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	jwksBody, _, err := doHTTP(httpClient, req, allowPrivateIPs)
@@ -204,7 +209,7 @@ func VerifyIDToken(
 	var jwks struct {
 		Keys []jwkKey `json:"keys"`
 	}
-	if err := json.Unmarshal(jwksBody, &jwks); err != nil {
+	if err := decodeJSONStrict(jwksBody, &jwks); err != nil {
 		return ExternalProfile{}, ErrInvalidIDToken
 	}
 
@@ -229,7 +234,7 @@ func VerifyIDToken(
 		return ExternalProfile{}, ErrInvalidIDToken
 	}
 	var claims idTokenClaims
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+	if err := decodeJSONStrict(payloadBytes, &claims); err != nil {
 		return ExternalProfile{}, ErrInvalidIDToken
 	}
 	if claims.Issuer != expectedIssuer || !audienceMatches(claims.Audience, expectedAudience) {

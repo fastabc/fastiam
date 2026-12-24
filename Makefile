@@ -5,12 +5,16 @@ GOPRIVATE ?= github.com/fastabc/*
 SUBMODULES := $(patsubst %/go.mod,%,$(wildcard */go.mod */*/go.mod */*/*/go.mod))
 
 check-zero-deps:
-	@set -eu; mods="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -m -f '{{.Path}}' all)"; \
+	@set -eu; \
+	mods="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -mod=readonly -m -f '{{.Path}}{{if .Replace}} => {{.Replace.Path}}{{end}}' all)"; \
 	test "$$(printf '%s\n' "$$mods" | LC_ALL=C sort)" = "$$(printf '%s\n' github.com/fastabc/fastiam github.com/fastabc/fastkit)" || \
-	{ printf 'unexpected root module graph:\n%s\n' "$$mods" >&2; exit 1; }
+	{ printf 'unexpected root module graph:\n%s\n' "$$mods" >&2; exit 1; }; \
+	vers="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -mod=readonly -m -f '{{if not .Main}}{{.Version}}{{end}}' all)"; \
+	if printf '%s\n' "$$vers" | grep -Eq '^v0\.0\.0(-|$$)'; then \
+		printf 'ERROR: root module graph contains unpinned v0.0.0 dependency:\n%s\n' "$$vers" >&2; exit 1; fi
 
 check-no-reverse-deps:
-	@set -eu; deps="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -deps ./...)"; \
+	@set -eu; deps="$$(GOWORK=off GOPRIVATE=$(GOPRIVATE) GOPROXY=$(GOPROXY) go list -mod=readonly -deps -test ./...)"; \
 	if printf '%s\n' "$$deps" | grep -E '^github\.com/fastabc/(fastmesh|fastworkq|fastui|fastcert|fastdash|fastgate)(/|$$)'; then \
 		echo "ERROR: forbidden reverse dependency" >&2; exit 1; fi
 

@@ -10,6 +10,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/fastabc/fastkit/errx"
+	"github.com/fastabc/fastkit/jsonx"
 )
 
 const userAgent = "FastIAM-AuthKit-OAuth2"
@@ -156,7 +159,7 @@ func (c *Client) BuildAuthURL(p *Provider, params AuthURLParams) (string, error)
 	}
 	u, err := url.Parse(p.authURL)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidEndpointURL, err)
+		return "", errx.SafeError(ErrInvalidEndpointURL.Error(), errors.Join(ErrInvalidEndpointURL, err))
 	}
 
 	scopes := p.scopes
@@ -315,7 +318,7 @@ func (c *Client) exchangeStandard(ctx context.Context, p *Provider, code, redire
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return TokenResponse{}, err
+		return TokenResponse{}, safeRequestError(ErrTokenExchangeFailed, p.id, err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -323,7 +326,7 @@ func (c *Client) exchangeStandard(ctx context.Context, p *Provider, code, redire
 
 	body, status, err := doHTTP(c.httpClient, req, c.allowPrivateIPs)
 	if err != nil {
-		return TokenResponse{}, fmt.Errorf("%w (%s HTTP %d): %v", ErrTokenExchangeFailed, p.id, status, err)
+		return TokenResponse{}, safeHTTPStageError(ErrTokenExchangeFailed, p.id, status, err)
 	}
 
 	var parsed struct {
@@ -336,7 +339,13 @@ func (c *Client) exchangeStandard(ctx context.Context, p *Provider, code, redire
 		Error        string `json:"error"`
 	}
 	rawObj, decErr := decodeJSONObject(body)
-	if decErr != nil || json.Unmarshal(body, &parsed) != nil {
+	if decErr == nil {
+		decErr = decodeJSONStrict(body, &parsed)
+	}
+	if decErr != nil {
+		if !errors.Is(decErr, jsonx.ErrInvalidJSON) {
+			return TokenResponse{}, fmt.Errorf("%w: %s invalid token response: %w", ErrTokenExchangeFailed, p.id, decErr)
+		}
 		// Fallback for URL-encoded token responses (e.g., legacy GitHub form response).
 		vals, err2 := url.ParseQuery(string(body))
 		if err2 != nil {
@@ -354,8 +363,11 @@ func (c *Client) exchangeStandard(ctx context.Context, p *Provider, code, redire
 			}
 		}
 	}
-	if parsed.Error != "" || strings.TrimSpace(parsed.AccessToken) == "" {
-		return TokenResponse{}, fmt.Errorf("%w: %s token missing (%s)", ErrTokenExchangeFailed, p.id, parsed.Error)
+	if parsed.Error != "" {
+		return TokenResponse{}, fmt.Errorf("%w: %s token endpoint rejected", ErrTokenExchangeFailed, p.id)
+	}
+	if strings.TrimSpace(parsed.AccessToken) == "" {
+		return TokenResponse{}, fmt.Errorf("%w: %s token missing", ErrTokenExchangeFailed, p.id)
 	}
 	return TokenResponse{
 		AccessToken:  parsed.AccessToken,
@@ -383,7 +395,7 @@ func (c *Client) exchangeApple(ctx context.Context, p *Provider, code, redirectU
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return TokenResponse{}, err
+		return TokenResponse{}, safeRequestError(ErrTokenExchangeFailed, "apple", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -391,7 +403,7 @@ func (c *Client) exchangeApple(ctx context.Context, p *Provider, code, redirectU
 
 	body, status, err := doHTTP(c.httpClient, req, c.allowPrivateIPs)
 	if err != nil {
-		return TokenResponse{}, fmt.Errorf("%w (apple HTTP %d): %v", ErrTokenExchangeFailed, status, err)
+		return TokenResponse{}, safeHTTPStageError(ErrTokenExchangeFailed, "apple", status, err)
 	}
 
 	var parsed struct {
@@ -402,8 +414,14 @@ func (c *Client) exchangeApple(ctx context.Context, p *Provider, code, redirectU
 		IDToken      string `json:"id_token"`
 		Error        string `json:"error"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Error != "" || strings.TrimSpace(parsed.IDToken) == "" {
-		return TokenResponse{}, fmt.Errorf("%w: apple id_token missing (%s)", ErrTokenExchangeFailed, parsed.Error)
+	if err := decodeJSONStrict(body, &parsed); err != nil {
+		return TokenResponse{}, fmt.Errorf("%w: apple invalid token response: %w", ErrTokenExchangeFailed, err)
+	}
+	if parsed.Error != "" {
+		return TokenResponse{}, fmt.Errorf("%w: apple token endpoint rejected", ErrTokenExchangeFailed)
+	}
+	if strings.TrimSpace(parsed.IDToken) == "" {
+		return TokenResponse{}, fmt.Errorf("%w: apple id_token missing", ErrTokenExchangeFailed)
 	}
 	rawObj, _ := decodeJSONObject(body)
 	return TokenResponse{
@@ -419,7 +437,7 @@ func (c *Client) exchangeApple(ctx context.Context, p *Provider, code, redirectU
 func (c *Client) exchangeWeChat(ctx context.Context, p *Provider, code string) (TokenResponse, error) {
 	u, err := url.Parse(p.tokenURL)
 	if err != nil {
-		return TokenResponse{}, err
+		return TokenResponse{}, safeRequestError(ErrTokenExchangeFailed, "wechat", err)
 	}
 	q := u.Query()
 	q.Set("appid", p.clientID)
@@ -430,14 +448,14 @@ func (c *Client) exchangeWeChat(ctx context.Context, p *Provider, code string) (
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return TokenResponse{}, err
+		return TokenResponse{}, safeRequestError(ErrTokenExchangeFailed, "wechat", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 
 	body, status, err := doHTTP(c.httpClient, req, c.allowPrivateIPs)
 	if err != nil {
-		return TokenResponse{}, fmt.Errorf("%w (wechat HTTP %d): %v", ErrTokenExchangeFailed, status, err)
+		return TokenResponse{}, safeHTTPStageError(ErrTokenExchangeFailed, "wechat", status, err)
 	}
 	var parsed struct {
 		AccessToken  string `json:"access_token"`
@@ -449,8 +467,11 @@ func (c *Client) exchangeWeChat(ctx context.Context, p *Provider, code string) (
 		ErrCode      int    `json:"errcode"`
 		ErrMsg       string `json:"errmsg"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil || parsed.ErrCode != 0 || strings.TrimSpace(parsed.AccessToken) == "" {
-		return TokenResponse{}, fmt.Errorf("%w: wechat error %d: %s", ErrTokenExchangeFailed, parsed.ErrCode, parsed.ErrMsg)
+	if err := decodeJSONStrict(body, &parsed); err != nil {
+		return TokenResponse{}, fmt.Errorf("%w: wechat invalid token response: %w", ErrTokenExchangeFailed, err)
+	}
+	if parsed.ErrCode != 0 || strings.TrimSpace(parsed.AccessToken) == "" {
+		return TokenResponse{}, fmt.Errorf("%w: wechat error %d", ErrTokenExchangeFailed, parsed.ErrCode)
 	}
 	rawObj, _ := decodeJSONObject(body)
 	return TokenResponse{
@@ -467,7 +488,7 @@ func (c *Client) exchangeWeChat(ctx context.Context, p *Provider, code string) (
 func (c *Client) exchangeQQ(ctx context.Context, p *Provider, code, redirectURI string) (TokenResponse, error) {
 	u, err := url.Parse(p.tokenURL)
 	if err != nil {
-		return TokenResponse{}, err
+		return TokenResponse{}, safeRequestError(ErrTokenExchangeFailed, "qq", err)
 	}
 	q := u.Query()
 	q.Set("grant_type", "authorization_code")
@@ -480,14 +501,14 @@ func (c *Client) exchangeQQ(ctx context.Context, p *Provider, code, redirectURI 
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return TokenResponse{}, err
+		return TokenResponse{}, safeRequestError(ErrTokenExchangeFailed, "qq", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 
 	body, status, err := doHTTP(c.httpClient, req, c.allowPrivateIPs)
 	if err != nil {
-		return TokenResponse{}, fmt.Errorf("%w (qq HTTP %d): %v", ErrTokenExchangeFailed, status, err)
+		return TokenResponse{}, safeHTTPStageError(ErrTokenExchangeFailed, "qq", status, err)
 	}
 
 	var parsed struct {
@@ -498,7 +519,13 @@ func (c *Client) exchangeQQ(ctx context.Context, p *Provider, code, redirectURI 
 		ErrorDesc    string `json:"error_description"`
 	}
 	rawObj, decErr := decodeJSONObject(body)
-	if decErr != nil || json.Unmarshal(body, &parsed) != nil || parsed.AccessToken == "" {
+	if decErr == nil {
+		decErr = decodeJSONStrict(body, &parsed)
+	}
+	if decErr != nil {
+		if !errors.Is(decErr, jsonx.ErrInvalidJSON) {
+			return TokenResponse{}, fmt.Errorf("%w: qq invalid token response: %w", ErrTokenExchangeFailed, decErr)
+		}
 		if vals, err2 := url.ParseQuery(string(body)); err2 == nil {
 			if parsed.AccessToken == "" {
 				parsed.AccessToken = vals.Get("access_token")
@@ -513,8 +540,11 @@ func (c *Client) exchangeQQ(ctx context.Context, p *Provider, code, redirectURI 
 			}
 		}
 	}
-	if parsed.Error != 0 || strings.TrimSpace(parsed.AccessToken) == "" {
-		return TokenResponse{}, fmt.Errorf("%w: qq access_token missing (%s)", ErrTokenExchangeFailed, parsed.ErrorDesc)
+	if parsed.Error != 0 {
+		return TokenResponse{}, fmt.Errorf("%w: qq error %d", ErrTokenExchangeFailed, parsed.Error)
+	}
+	if strings.TrimSpace(parsed.AccessToken) == "" {
+		return TokenResponse{}, fmt.Errorf("%w: qq access_token missing", ErrTokenExchangeFailed)
 	}
 	return TokenResponse{
 		AccessToken:  parsed.AccessToken,
@@ -530,7 +560,7 @@ func (c *Client) fetchStandardProfile(ctx context.Context, p *Provider, token To
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.userInfoURL, nil)
 	if err != nil {
-		return ExternalProfile{}, err
+		return ExternalProfile{}, safeRequestError(ErrUserInfoFailed, p.id, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token.AccessToken)
 	req.Header.Set("Accept", "application/json")
@@ -538,11 +568,11 @@ func (c *Client) fetchStandardProfile(ctx context.Context, p *Provider, token To
 
 	body, status, err := doHTTP(c.httpClient, req, c.allowPrivateIPs)
 	if err != nil {
-		return ExternalProfile{}, fmt.Errorf("%w (%s HTTP %d): %v", ErrUserInfoFailed, p.id, status, err)
+		return ExternalProfile{}, safeHTTPStageError(ErrUserInfoFailed, p.id, status, err)
 	}
 	raw, err := decodeJSONObject(body)
 	if err != nil {
-		return ExternalProfile{}, fmt.Errorf("%w: invalid JSON userinfo: %v", ErrUserInfoFailed, err)
+		return ExternalProfile{}, fmt.Errorf("%w: invalid JSON userinfo: %w", ErrUserInfoFailed, err)
 	}
 
 	profile := ExternalProfile{
@@ -616,7 +646,10 @@ func (c *Client) fetchGitHubPrimaryEmail(ctx context.Context, p *Provider, acces
 		Primary  bool   `json:"primary"`
 		Verified bool   `json:"verified"`
 	}
-	if err := json.Unmarshal(body, &emails); err != nil {
+	if err := jsonx.DecodeBytes(body, maxResponseBytes, &emails, jsonx.Options{
+		RejectNull:    true,
+		DuplicateKeys: jsonx.StructFold,
+	}); err != nil {
 		return ""
 	}
 	for _, e := range emails {
@@ -666,7 +699,7 @@ func (c *Client) fetchWeChatProfile(ctx context.Context, p *Provider, token Toke
 	}
 	u, err := url.Parse(p.userInfoURL)
 	if err != nil {
-		return ExternalProfile{}, err
+		return ExternalProfile{}, safeRequestError(ErrUserInfoFailed, "wechat", err)
 	}
 	q := u.Query()
 	q.Set("access_token", token.AccessToken)
@@ -676,14 +709,14 @@ func (c *Client) fetchWeChatProfile(ctx context.Context, p *Provider, token Toke
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return ExternalProfile{}, err
+		return ExternalProfile{}, safeRequestError(ErrUserInfoFailed, "wechat", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 
 	body, status, err := doHTTP(c.httpClient, req, c.allowPrivateIPs)
 	if err != nil {
-		return ExternalProfile{}, fmt.Errorf("%w (wechat HTTP %d): %v", ErrUserInfoFailed, status, err)
+		return ExternalProfile{}, safeHTTPStageError(ErrUserInfoFailed, "wechat", status, err)
 	}
 	var parsed struct {
 		OpenID     string `json:"openid"`
@@ -693,8 +726,11 @@ func (c *Client) fetchWeChatProfile(ctx context.Context, p *Provider, token Toke
 		ErrCode    int    `json:"errcode"`
 		ErrMsg     string `json:"errmsg"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil || parsed.ErrCode != 0 {
-		return ExternalProfile{}, fmt.Errorf("%w: wechat userinfo error %d: %s", ErrUserInfoFailed, parsed.ErrCode, parsed.ErrMsg)
+	if err := decodeJSONStrict(body, &parsed); err != nil {
+		return ExternalProfile{}, fmt.Errorf("%w: wechat invalid userinfo response: %w", ErrUserInfoFailed, err)
+	}
+	if parsed.ErrCode != 0 {
+		return ExternalProfile{}, fmt.Errorf("%w: wechat userinfo error %d", ErrUserInfoFailed, parsed.ErrCode)
 	}
 	raw, _ := decodeJSONObject(body)
 	subject := parsed.UnionID
@@ -726,7 +762,7 @@ func (c *Client) fetchQQProfile(ctx context.Context, p *Provider, token TokenRes
 	}
 	meURL, err := url.Parse(openIDEndpoint)
 	if err != nil {
-		return ExternalProfile{}, err
+		return ExternalProfile{}, safeRequestError(ErrUserInfoFailed, "qq openid", err)
 	}
 	mq := meURL.Query()
 	mq.Set("fmt", "json")
@@ -735,25 +771,25 @@ func (c *Client) fetchQQProfile(ctx context.Context, p *Provider, token TokenRes
 
 	meReq, err := http.NewRequestWithContext(ctx, http.MethodGet, meURL.String(), nil)
 	if err != nil {
-		return ExternalProfile{}, err
+		return ExternalProfile{}, safeRequestError(ErrUserInfoFailed, "qq openid", err)
 	}
 	meReq.Header.Set("User-Agent", userAgent)
 
 	meBody, status, err := doHTTP(c.httpClient, meReq, c.allowPrivateIPs)
 	if err != nil {
-		return ExternalProfile{}, fmt.Errorf("%w (qq openid HTTP %d): %v", ErrUserInfoFailed, status, err)
+		return ExternalProfile{}, safeHTTPStageError(ErrUserInfoFailed, "qq openid", status, err)
 	}
 	cleanMe := stripJSONP(string(meBody))
 	var me struct {
 		OpenID string `json:"openid"`
 	}
-	if err := json.Unmarshal([]byte(cleanMe), &me); err != nil || strings.TrimSpace(me.OpenID) == "" {
+	if err := decodeJSONStrict([]byte(cleanMe), &me); err != nil || strings.TrimSpace(me.OpenID) == "" {
 		return ExternalProfile{}, fmt.Errorf("%w: qq openid missing", ErrUserInfoFailed)
 	}
 
 	uURL, err := url.Parse(p.userInfoURL)
 	if err != nil {
-		return ExternalProfile{}, err
+		return ExternalProfile{}, safeRequestError(ErrUserInfoFailed, "qq userinfo", err)
 	}
 	uq := uURL.Query()
 	uq.Set("access_token", token.AccessToken)
@@ -763,22 +799,22 @@ func (c *Client) fetchQQProfile(ctx context.Context, p *Provider, token TokenRes
 
 	uReq, err := http.NewRequestWithContext(ctx, http.MethodGet, uURL.String(), nil)
 	if err != nil {
-		return ExternalProfile{}, err
+		return ExternalProfile{}, safeRequestError(ErrUserInfoFailed, "qq userinfo", err)
 	}
 	uReq.Header.Set("Accept", "application/json")
 	uReq.Header.Set("User-Agent", userAgent)
 
 	uBody, uStatus, err := doHTTP(c.httpClient, uReq, c.allowPrivateIPs)
 	if err != nil {
-		return ExternalProfile{}, fmt.Errorf("%w (qq userinfo HTTP %d): %v", ErrUserInfoFailed, uStatus, err)
+		return ExternalProfile{}, safeHTTPStageError(ErrUserInfoFailed, "qq userinfo", uStatus, err)
 	}
 	var parsed struct {
 		Nickname     string `json:"nickname"`
 		FigureURLQQ2 string `json:"figureurl_qq_2"`
 		FigureURLQQ1 string `json:"figureurl_qq_1"`
 	}
-	if err := json.Unmarshal(uBody, &parsed); err != nil {
-		return ExternalProfile{}, fmt.Errorf("%w: invalid qq userinfo JSON", ErrUserInfoFailed)
+	if err := decodeJSONStrict(uBody, &parsed); err != nil {
+		return ExternalProfile{}, fmt.Errorf("%w: invalid qq userinfo JSON: %w", ErrUserInfoFailed, err)
 	}
 	raw, _ := decodeJSONObject(uBody)
 	if raw == nil {
@@ -799,6 +835,13 @@ func (c *Client) fetchQQProfile(ctx context.Context, p *Provider, token TokenRes
 }
 
 func decodeJSONObject(body []byte) (map[string]any, error) {
+	if err := jsonx.DecodeBytes(body, maxResponseBytes, new(json.RawMessage), jsonx.Options{
+		RequireObject: true,
+		RejectNull:    true,
+		DuplicateKeys: jsonx.Exact,
+	}); err != nil {
+		return nil, err
+	}
 	var raw map[string]any
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()

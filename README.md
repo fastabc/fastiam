@@ -14,13 +14,13 @@ The root module (`github.com/fastabc/fastiam`, Go `1.25.0+`) has **zero third-pa
 - **Identity & Auth Primitives (`authkit/`)**:
   - `password`: `PBKDF2Hasher`, `CompositeHasher` (zero-reset multi-algorithm verification and optional login rehash), complexity `Policy`, and `DomainTokenPolicy` over `fastkit/cryptox.TokenRing`.
   - `totp`: RFC 6238 constant-time ±1 step verification with `matchedStep` replay protection (90s limiter window) and recovery codes.
-  - `oauth2`: Built-in provider presets, OIDC Discovery, JWKS verification (RSA/ECDSA/Ed25519), and PKCE S256 using `fastkit/netx/ssrf` outbound protection.
+  - `oauth2`: Built-in provider presets, OIDC Discovery, JWKS verification (RSA/ECDSA/Ed25519), and PKCE S256 using `fastkit/netx/ssrf` outbound protection, `fastkit/errx` secret-safe error wrapping, and `fastkit/iox` + `fastkit/jsonx` bounded single-value decoding.
   - `ldap`: Pure-stdlib LDAPv3 / Active Directory BER client with TLS and StartTLS.
   - `ipfilter`: Fail-closed CIDR/IP allowlist delegating interval matching to `fastkit/ruleset.IPSet`.
 - **Security-First Session & Account Flows (`iam/`)**: HTTPS `__Host-` session cookies with no fallback to unprefixed names, `LockAccountForLogin` TOCTOU guard, single-use atomic Step-Up proofs (`GetAndDelete`), per-realm OIDC IdP with PKCE S256 and `client_credentials`, invitation CAS transitions, and `fastkit/cryptox.SecretBox` encryption at rest.
 - **Fail-Closed PDP (`pdp/`)**: Transport-neutral `DecisionService` (`Check`, atomic `BatchCheck` 1..200, `AtLeastRevision`), single-snapshot `StoreTokenAuthenticator` (prevents single-connection SQLite deadlocks), and pure `net/http` mTLS handler (`/api/v1/pdp/{check,batch-check,forward}`) extracting SPIFFE URIs strictly from TLS 1.3 `VerifiedChains`.
 - **Clean Storage Ports (`store/`)**: 12 cohesive IAM ports (`TxManager`, `RealmStore`, `ClientStore`, `IdPStore`, `DirectoryStore`, `CredentialStore`, `SessionStore`, `AuthTokenStore`, `InvitationStore`, `ScopeStore`, `PolicyStore`, `AuditStore`) with configurable `TableOptions{Prefix}` (default `"iam_"`), transactional `store/memory`, versioned `store/kv` (with `Watch` invalidation), and a shared `store/storetest` conformance suite.
-- **Pure `net/http` Middleware & Handlers (`httpapi/`)**: `Authenticate`, `RequirePermission`, `RequireAny`, `CSRF` (`Sec-Fetch-Site` + `Origin` or token), `StepUp`, and mountable identity endpoints.
+- **Pure `net/http` Middleware & Handlers (`httpapi/`)**: `Authenticate`, `RequirePermission`, `RequireAny`, `CSRF` (`Sec-Fetch-Site` + strict `fastkit/httpx.ParseOrigin` / `fastkit/netx.ParseAuthority` or token), `StepUp`, and mountable identity endpoints.
 
 ## Module Layout
 

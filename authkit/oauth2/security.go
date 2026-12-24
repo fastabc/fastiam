@@ -3,10 +3,12 @@ package oauth2
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
+	"github.com/fastabc/fastkit/errx"
+	"github.com/fastabc/fastkit/iox"
+	"github.com/fastabc/fastkit/jsonx"
 	"github.com/fastabc/fastkit/netx/ssrf"
 )
 
@@ -51,14 +53,36 @@ func ValidateEndpointURLWithOptions(raw string, allowPrivateIPs bool) error {
 		return nil
 	}
 	if errors.Is(err, ssrf.ErrBlockedDestination) {
-		return fmt.Errorf("%w: %w", ErrSSRFBlocked, err)
+		return errx.SafeError(ErrSSRFBlocked.Error(), errors.Join(ErrSSRFBlocked, err))
 	}
-	return fmt.Errorf("%w: %w", ErrInvalidEndpointURL, err)
+	return errx.SafeError(ErrInvalidEndpointURL.Error(), errors.Join(ErrInvalidEndpointURL, err))
 }
 
 // NewSafeHTTPClient constructs an *http.Client that blocks redirects and uses fastkit/netx/ssrf.
 func NewSafeHTTPClient(timeout time.Duration, allowPrivateIPs bool) *http.Client {
 	return ssrf.NewHTTPClient(oauthSSRFPolicy(timeout, allowPrivateIPs))
+}
+
+func safeRequestError(sentinel error, label string, cause error) error {
+	return errx.SafeError(
+		fmt.Sprintf("%s (%s): invalid request URL", sentinel.Error(), label),
+		errors.Join(sentinel, cause),
+	)
+}
+
+func safeHTTPStageError(sentinel error, label string, status int, err error) error {
+	return errx.SafeError(
+		fmt.Sprintf("%s (%s HTTP %d): %s", sentinel.Error(), label, status, err.Error()),
+		errors.Join(sentinel, err),
+	)
+}
+
+func decodeJSONStrict(body []byte, dst any) error {
+	return jsonx.DecodeBytes(body, maxResponseBytes, dst, jsonx.Options{
+		RequireObject: true,
+		RejectNull:    true,
+		DuplicateKeys: jsonx.StructFold,
+	})
 }
 
 func doHTTP(client *http.Client, req *http.Request, allowPrivateIPs bool) ([]byte, int, error) {
@@ -83,12 +107,18 @@ func doHTTP(client *http.Client, req *http.Request, allowPrivateIPs bool) ([]byt
 			_ = resp.Body.Close()
 		}
 		if errors.Is(err, ssrf.ErrRedirectBlocked) {
-			return nil, status, fmt.Errorf("%w (HTTP %d): %w", ErrRedirectBlocked, status, err)
+			return nil, status, errx.SafeError(
+				fmt.Sprintf("%s (HTTP %d)", ErrRedirectBlocked.Error(), status),
+				errors.Join(ErrRedirectBlocked, err),
+			)
 		}
 		if errors.Is(err, ssrf.ErrBlockedDestination) {
-			return nil, status, fmt.Errorf("%w: %w", ErrSSRFBlocked, err)
+			return nil, status, errx.SafeError(ErrSSRFBlocked.Error(), errors.Join(ErrSSRFBlocked, err))
 		}
-		return nil, status, err
+		if status > 0 {
+			return nil, status, errx.SafeError(fmt.Sprintf("oauth2: provider request failed (HTTP %d)", status), err)
+		}
+		return nil, status, errx.SafeError("oauth2: provider request failed", err)
 	}
 	defer resp.Body.Close()
 
@@ -98,12 +128,12 @@ func doHTTP(client *http.Client, req *http.Request, allowPrivateIPs bool) ([]byt
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, resp.StatusCode, fmt.Errorf("oauth2: provider request failed (HTTP %d)", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	b, err := iox.ReadAllMax(resp.Body, maxResponseBytes)
 	if err != nil {
-		return nil, resp.StatusCode, err
-	}
-	if len(b) > maxResponseBytes {
-		return nil, resp.StatusCode, errors.New("oauth2: provider response too large")
+		if errors.Is(err, iox.ErrLimitExceeded) {
+			return nil, resp.StatusCode, errors.New("oauth2: provider response too large")
+		}
+		return nil, resp.StatusCode, errx.SafeError(fmt.Sprintf("oauth2: provider response read failed (HTTP %d)", resp.StatusCode), err)
 	}
 	return b, resp.StatusCode, nil
 }

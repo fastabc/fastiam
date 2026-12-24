@@ -13,6 +13,7 @@ import (
 	"github.com/fastabc/fastiam/policy"
 	"github.com/fastabc/fastkit/cryptox"
 	"github.com/fastabc/fastkit/httpx"
+	"github.com/fastabc/fastkit/netx"
 )
 
 // TargetResolver extracts a policy evaluation target from an HTTP request.
@@ -153,8 +154,8 @@ func CSRF(cfg CSRFConfig) func(http.Handler) http.Handler {
 	}
 	allowedOrigins := make(map[string]struct{}, len(cfg.AllowedOrigins))
 	for _, o := range cfg.AllowedOrigins {
-		if n := normalizeOrigin(o); n != "" {
-			allowedOrigins[n] = struct{}{}
+		if parsed, err := httpx.ParseOrigin(strings.TrimSpace(o), httpx.OriginOptions{}); err == nil {
+			allowedOrigins[parsed.Canonical] = struct{}{}
 		}
 	}
 	return func(next http.Handler) http.Handler {
@@ -183,7 +184,7 @@ func CSRF(cfg CSRFConfig) func(http.Handler) http.Handler {
 			origin := strings.TrimSpace(r.Header.Get("Origin"))
 			if origin == "" {
 				if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
-					if u, err := url.Parse(ref); err == nil && u.Scheme != "" && u.Host != "" {
+					if u, err := url.Parse(ref); err == nil && u.User == nil && u.Scheme != "" && u.Host != "" {
 						origin = u.Scheme + "://" + u.Host
 					}
 				}
@@ -192,21 +193,25 @@ func CSRF(cfg CSRFConfig) func(http.Handler) http.Handler {
 				writeError(w, http.StatusForbidden, "ERR_CSRF", "missing Origin header")
 				return
 			}
-			norm := normalizeOrigin(origin)
-			if norm == "" {
+			parsed, err := httpx.ParseOrigin(origin, httpx.OriginOptions{})
+			if err != nil {
 				writeError(w, http.StatusForbidden, "ERR_CSRF", "invalid Origin header")
 				return
 			}
 			if len(allowedOrigins) > 0 {
-				if _, ok := allowedOrigins[norm]; !ok {
+				if _, ok := allowedOrigins[parsed.Canonical]; !ok {
 					writeError(w, http.StatusForbidden, "ERR_CSRF", "origin not allowed")
 					return
 				}
 				next.ServeHTTP(w, r)
 				return
 			}
-			u, err := url.Parse(norm)
-			if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			defaultPort := uint16(80)
+			if parsed.Scheme == "https" {
+				defaultPort = 443
+			}
+			reqAuth, err := netx.ParseAuthority(strings.TrimSpace(r.Host), netx.AuthorityOptions{DefaultPort: defaultPort})
+			if err != nil || parsed.Authority.Canonical != reqAuth.Canonical {
 				writeError(w, http.StatusForbidden, "ERR_CSRF", "origin host mismatch")
 				return
 			}
@@ -260,14 +265,6 @@ func isNonCookieRequest(r *http.Request) bool {
 		return true
 	}
 	return r.TLS != nil && len(r.TLS.VerifiedChains) > 0
-}
-
-func normalizeOrigin(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return ""
-	}
-	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {

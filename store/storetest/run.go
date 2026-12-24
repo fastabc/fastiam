@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -22,6 +23,44 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("PolicyRevocation", func(t *testing.T) { checkPolicyRevocation(t, newStore(t)) })
 	t.Run("AccountDeletion", func(t *testing.T) { checkAccountDeletion(t, newStore(t)) })
 	t.Run("InvitationCAS", func(t *testing.T) { checkInvitationCAS(t, newStore(t)) })
+	t.Run("PaginationExtremes", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		seedAccount(t, st)
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		must(t, st.CreateAccount(ctx, domainid.Account{
+			ID: "bob", RealmID: "app", Kind: domainid.AccountKindHuman,
+			Username: "bob", Email: "bob@example.test", DisplayName: "Bob",
+			AdminState: domainid.AccountAdminEnabled, CreatedAt: now, UpdatedAt: now,
+		}))
+		for _, tc := range []struct {
+			name      string
+			limit     int
+			offset    int
+			wantItems int
+		}{
+			{"max_limit_zero_offset", math.MaxInt, 0, 2},
+			{"max_limit_nonzero_offset", math.MaxInt, 1, 1},
+			{"one_limit_max_offset", 1, math.MaxInt, 0},
+			{"max_limit_max_offset", math.MaxInt, math.MaxInt, 0},
+			{"negative_limit_and_offset", -1, -5, 2},
+			{"zero_limit_nonzero_offset", 0, 1, 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				page, err := st.PageAccounts(ctx, store.AccountFilter{
+					RealmID: "app",
+					Limit:   tc.limit,
+					Offset:  tc.offset,
+				})
+				if err != nil {
+					t.Fatalf("PageAccounts(limit=%d, offset=%d): %v", tc.limit, tc.offset, err)
+				}
+				if page.Total != 2 || len(page.Items) != tc.wantItems {
+					t.Fatalf("PageAccounts(limit=%d, offset=%d) = total %d len %d, want total 2 len %d",
+						tc.limit, tc.offset, page.Total, len(page.Items), tc.wantItems)
+				}
+			})
+		}
+	})
 	t.Run("ExpiredUsage", func(t *testing.T) {
 		ctx, st := t.Context(), newStore(t)
 		seedAccount(t, st)
