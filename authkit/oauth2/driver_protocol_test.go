@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-func TestPhase3OAuth2ProtocolFixesAndCaching(t *testing.T) {
+func TestOAuth2ProtocolAndDiscoveryCaching(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_760_000_000, 0).UTC()
 	clock := func() time.Time { return now }
