@@ -1,0 +1,39 @@
+name: Verify SDK Tags
+run-name: Verify SDK ${{ inputs.version }}
+
+# GitHub does not create push workflows when more than three tags are pushed
+# together. Verify existing immutable SDK tags without modifying any ref.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Existing SDK version (e.g. v0.2.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-sdk-tags:
+    name: Verify exact SDK tags and public consumers
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.0'
+          cache: false
+      - name: Check all SDK tag closures and actual independent consumers
+        shell: bash
+        env:
+          SDK_VERSION: ${{ inputs.version }}
+          GOTOOLCHAIN: local
+          GOWORK: 'off'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -B tools/iam.py candidate --target all --version "$SDK_VERSION" --published

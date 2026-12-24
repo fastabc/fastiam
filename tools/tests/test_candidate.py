@@ -31,10 +31,63 @@ class CandidateTest(unittest.TestCase):
         version="v0.2.0"
         commit="a"*40
         info={"Path":path,"Version":version,"Sum":HASH,"GoModSum":HASH,"Origin":{"Hash":commit}}
-        candidate.assert_published_origin(info,path,version,commit)
+        candidate.assert_published_origin(info,path,version,commit,proxy_result=info)
         for bad in ({**info,"Origin":{"Hash":"b"*40}},{**info,"Sum":""},{**info,"Version":"v0.3.0"}):
             with self.assertRaisesRegex(ValueError,"origin or checksum"):
                 candidate.assert_published_origin(bad,path,version,commit)
+        different={**info,"GoModSum":"h1:"+"B"*43+"="}
+        with self.assertRaisesRegex(ValueError,"proxy/direct checksum mismatch"):
+            candidate.assert_published_origin(info,path,version,commit,proxy_result=different)
+        with self.assertRaisesRegex(ValueError,"origin or checksum"):
+            candidate.assert_published_origin(info,path,version,commit,proxy_result={**info,"Sum":"h1:bad"})
+
+    def test_published_all_reads_root_tag_inventory_not_head(self):
+        records={".":{"path":BASE,"role":"sdk","requires":{}},
+                 "coord/redis":{"path":BASE+"/coord/redis","role":"sdk","requires":{BASE:"v0.2.0"}}}
+        with patch.object(candidate,"go_path",return_value="go"), \
+                patch.object(inventory,"resolve_ref",return_value="a"*40) as resolve, \
+                patch.object(inventory,"records",return_value=records) as discover, \
+                patch.object(candidate,"published") as published:
+            candidate.main(["--target","all","--version","v0.2.0","--published"],Path.cwd())
+        self.assertEqual(resolve.call_args.args[1],"refs/tags/v0.2.0")
+        self.assertEqual(discover.call_args.kwargs["ref"],"a"*40)
+        self.assertEqual([call.args[1] for call in published.call_args_list],[".","coord/redis"])
+
+    def test_published_consumer_proxy_and_direct_target_provenance_are_separate(self):
+        commit="a"*40
+        records={".":{"path":BASE,"role":"sdk","requires":{},"floor":"1.25.0"}}
+        downloaded={"Path":BASE,"Version":"v0.2.0","Sum":HASH,"GoModSum":HASH,"Origin":{"Hash":commit}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            def consume(*args, **kwargs):
+                self.assertEqual(kwargs["fixture_bytes"],b"package tagged")
+                env=args[7]
+                self.assertEqual(env["GOPROXY"],"https://proxy.golang.org")
+                self.assertEqual(env["GOSUMDB"],"sum.golang.org")
+                self.assertEqual(env["GOENV"],"off")
+                self.assertEqual(env["GONOSUMDB"],"none")
+                self.assertEqual(env["GONOPROXY"],"none")
+                self.assertEqual(env["GOINSECURE"],"none")
+                (args[1]/"consumer").mkdir()
+            with patch.dict(os.environ,{"GOPRIVATE":"*","GONOSUMDB":"*","GONOPROXY":"*","GOSUMDB":"off","GOENV":"custom"}), \
+                    patch.object(candidate,"go_path",return_value="go"), \
+                    patch.object(inventory,"resolve_ref",return_value=commit), \
+                    patch.object(inventory,"validate",return_value=records), \
+                    patch.object(candidate,"published_fixture",return_value=b"package tagged") as fixture, \
+                    patch.object(candidate,"consumer",side_effect=consume), \
+                    patch.object(candidate,"run",return_value=json.dumps(downloaded)) as command:
+                candidate.published(root,".","v0.2.0")
+            fixture.assert_called_once_with(root,".",commit)
+            proxy,direct=command.call_args_list
+            for call in (proxy,direct):
+                self.assertEqual(call.args,("go","mod","download","-json",BASE+"@v0.2.0"))
+                self.assertEqual(call.kwargs["env"]["GOSUMDB"],"sum.golang.org")
+                self.assertTrue(call.kwargs["capture"])
+            self.assertEqual(proxy.kwargs["env"]["GOPROXY"],"https://proxy.golang.org")
+            self.assertEqual(direct.kwargs["env"]["GOPROXY"],"direct")
+            self.assertNotEqual(proxy.kwargs["env"]["GOMODCACHE"],direct.kwargs["env"]["GOMODCACHE"])
+            self.assertEqual(proxy.kwargs["cwd"].name,"consumer")
+            self.assertEqual(direct.kwargs["cwd"].name,"provenance")
 
     def test_unknown_sdk_has_no_consumer_fixture(self):
         modules={"new":{"path":BASE+"/new","role":"sdk","requires":{}}}
@@ -89,6 +142,7 @@ class CandidateTest(unittest.TestCase):
             write("go.mod",f"module {BASE}\n\ngo 1.25.0\n")
             write("LICENSE","fixture license")
             write("root.go","package fastiam")
+            write("tools/testdata/root_test.go","package original")
             write("child/go.mod",f"module {BASE}/child\n\ngo 1.25.0\n")
             write("child/child.go","package child")
             write("child/internal/tests/go.mod",f"module {BASE}/child/internal/tests\n\ngo 1.25.0\n")
@@ -98,10 +152,14 @@ class CandidateTest(unittest.TestCase):
             subprocess.run(["git","-C",str(repo),"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
                             "-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","fixture"],check=True)
             write("root.go","package changed")
+            write("tools/testdata/root_test.go","package changed")
             write("untracked.go","package local")
             source=root/"source";source.mkdir()
             sha=candidate.snapshot(repo,source,"HEAD")
             self.assertEqual(len(sha),40)
+            self.assertEqual(candidate.published_fixture(repo,".",sha),b"package original")
+            with self.assertRaisesRegex(ValueError,"missing regular tagged consumer fixture"):
+                candidate.published_fixture(repo,"coord/redis",sha)
             self.assertEqual((source/"root.go").read_text(),"package fastiam")
             self.assertFalse((source/"untracked.go").exists())
             records=inventory.records(repo,ref=sha)

@@ -396,13 +396,16 @@ def tidy_check(source, target, original, trusted, paths, version, go, env):
         raise ValueError("module checksum tidy drift: " + target)
 
 
-def consumer(root, temp, target, dirs, records, version, go, env, trusted=None):
-    fixture = root / "tools/testdata" / FIXTURES[target]
-    if not fixture.is_file() or fixture.is_symlink():
-        raise ValueError("missing independent consumer fixture: " + target)
+def consumer(root, temp, target, dirs, records, version, go, env, trusted=None, *, fixture_bytes=None):
     directory = temp / "consumer"
     directory.mkdir()
-    shutil.copyfile(fixture, directory/"consumer_test.go")
+    if fixture_bytes is None:
+        fixture = root / "tools/testdata" / FIXTURES[target]
+        if not fixture.is_file() or fixture.is_symlink():
+            raise ValueError("missing independent consumer fixture: " + target)
+        shutil.copyfile(fixture, directory/"consumer_test.go")
+    else:
+        (directory/"consumer_test.go").write_bytes(fixture_bytes)
     run(go,"mod","init","example.test/fastiam-consumer",cwd=directory,env=env)
     record = records[target]
     run(go,"mod","edit","-go="+record["floor"],f'-require={record["path"]}@{version}',cwd=directory,env=env)
@@ -458,13 +461,34 @@ def candidate(root, target, version, *, ref="HEAD", go=None):
         consumer(root,temp,target,dirs,records,version,go,env,trusted)
 
 
-def assert_published_origin(result, path, version, expected_commit):
-    """Direct, fresh module downloads must identify the exact tagged commit."""
-    if (result.get("Path")!=path or result.get("Version")!=version
-            or result.get("Error") or not str(result.get("Sum","")).startswith("h1:")
-            or not str(result.get("GoModSum","")).startswith("h1:")
-            or (result.get("Origin") or {}).get("Hash")!=expected_commit):
-        raise ValueError("published source origin or checksum mismatch: "+path)
+def published_fixture(root, target, commit):
+    """Use the regular test fixture committed with the exact SDK tag, not HEAD."""
+    name = "tools/testdata/" + FIXTURES[target]
+    entry = inventory.git(root, "ls-tree", "-z", commit, "--", name)
+    header, _, path = entry.partition(b"\t")
+    fields = header.split()
+    if (len(fields) != 3 or fields[0] not in (b"100644", b"100755")
+            or fields[1] != b"blob" or path != name.encode("utf-8") + b"\0"):
+        raise ValueError("missing regular tagged consumer fixture: " + target)
+    return inventory.git(root, "show", f"{commit}:{name}")
+
+
+def assert_published_checksums(result, path, version):
+    if (result.get("Path") != path or result.get("Version") != version or result.get("Error")
+            or any(not re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=", str(result.get(key, "")))
+                   for key in ("Sum", "GoModSum"))):
+        raise ValueError("published source origin or checksum mismatch: " + path)
+
+
+def assert_published_origin(result, path, version, expected_commit, *, proxy_result=None):
+    """Fresh direct source must identify the exact tag and match public proxy sums."""
+    assert_published_checksums(result, path, version)
+    if (result.get("Origin") or {}).get("Hash") != expected_commit:
+        raise ValueError("published source origin or checksum mismatch: " + path)
+    if proxy_result is not None:
+        assert_published_checksums(proxy_result, path, version)
+        if any(result[key] != proxy_result[key] for key in ("Sum", "GoModSum")):
+            raise ValueError("published proxy/direct checksum mismatch: " + path)
 
 
 def published(root,target,version,*,ref=None,go=None):
@@ -476,25 +500,35 @@ def published(root,target,version,*,ref=None,go=None):
     sha=inventory.resolve_ref(root,ref) if ref else tag_commit
     if sha!=tag_commit:
         raise ValueError("published validation ref differs from local source tag: "+tag)
-    ref=sha
-    records=inventory.validate(root,targets=(target,),strict=True,version=version,go=go,ref=ref)
+    records=inventory.validate(root,targets=(target,),strict=True,version=version,go=go,ref=sha)
     dirs=closure(records,target)
-    env=dict(os.environ,GOWORK="off",GOTOOLCHAIN="local",GOPROXY="direct")
+    fixture=published_fixture(root,target,sha)
+    # Verify actual public availability with the public proxy and checksum DB.
+    # Do not inherit private patterns, insecure overrides, or persistent GOENV.
+    env=dict(os.environ,GOWORK="off",GOTOOLCHAIN="local",GOENV="off",GO111MODULE="on",
+             GOPROXY="https://proxy.golang.org",GOPRIVATE="",GONOPROXY="none",
+             GONOSUMDB="none",GOINSECURE="none",GOSUMDB="sum.golang.org")
     env.pop("GOFLAGS",None)
-    if run(go,"env","GOSUMDB",env=env,capture=True).strip()=="off":
-        raise ValueError("published consumer requires normal checksum verification")
     with scratch() as temp:
-        env["GOMODCACHE"]=str(temp/"real-cache")
-        print(f"published {target} @ {sha}: fresh direct Go consumer",flush=True)
-        consumer(root,temp,target,dirs,records,version,go,env)
+        env["GOMODCACHE"]=str(temp/"public-cache")
+        print(f"published {target} @ {sha}: fresh public Go consumer",flush=True)
+        consumer(root,temp,target,dirs,records,version,go,env,fixture_bytes=fixture)
+        # Only the same-repository exact versions require direct VCS provenance.
+        # An empty directory and independent module cache keep direct downloads
+        # from resolving the consumer's external dependency graph a second time.
+        provenance=temp/"provenance"
+        provenance.mkdir()
+        direct=dict(env,GOPROXY="direct",GOMODCACHE=str(temp/"direct-cache"))
         for d in dirs:
             dependency_tag=version if d=="." else d+"/"+version
             expected=inventory.resolve_ref(root,"refs/tags/"+dependency_tag)
             path=records[d]["path"]
+            proxy_info=json.loads(run(go,"mod","download","-json",f"{path}@{version}",
+                                      cwd=temp/"consumer",env=env,capture=True))
             info=json.loads(run(go,"mod","download","-json",f"{path}@{version}",
-                                cwd=temp/"consumer",env=env,capture=True))
-            assert_published_origin(info,path,version,expected)
-            print(f"{path}@{version}: verified origin {expected}",flush=True)
+                                cwd=provenance,env=direct,capture=True))
+            assert_published_origin(info,path,version,expected,proxy_result=proxy_info)
+            print(f"{path}@{version}: verified origin {expected} and public checksums",flush=True)
 
 
 def main(argv, root):
@@ -511,12 +545,21 @@ def main(argv, root):
     version=release_version(args.version,published=args.published)
     root=Path(root).resolve()
     go=go_path()
+    if args.published:
+        # The root version tag defines the release inventory, even if master
+        # has since changed its module layout. Each lane uses its own exact tag.
+        if args.target == "all":
+            tag_ref=inventory.resolve_ref(root,"refs/tags/"+version)
+            records=inventory.records(root,go=go,ref=tag_ref)
+            targets=[d for d in inventory.topology(records) if records[d]["role"]=="sdk"]
+        else:
+            targets=[args.target]
+        for target in targets:
+            published(root,target,version,ref=args.ref,go=go)
+        return
     ref=None if args.worktree else inventory.resolve_ref(root,args.ref or "HEAD")
     records=inventory.records(root,go=go,ref=ref)
     targets=[d for d in inventory.topology(records) if records[d]["role"]=="sdk"] if args.target=="all" else [args.target]
     for target in targets:
         closure(records,target)
-        if args.published:
-            published(root,target,version,ref=args.ref,go=go)
-        else:
-            candidate(root,target,version,ref=ref,go=go)
+        candidate(root,target,version,ref=ref,go=go)

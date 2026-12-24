@@ -39,13 +39,22 @@ python3 -B tools/iam.py release v0.2.0 --dry-run --target . --ref HEAD --remote 
 Configure a verified remote first if none exists. Inspect the exact commit,
 signatures, existing references and CI evidence. Tag and push only with
 explicit approval, using signed annotated tags. Do not force-update an existing
-published version. Once a tag is available, validate real downstream use:
+published version. Push at most three tags per operation: GitHub does not
+trigger push workflows when more than three tags are pushed together. If the
+workflow was not triggered, use **Verify SDK Tags** with the existing version
+(read-only `workflow_dispatch`); never delete or move the tags to retrigger CI.
+Once a tag is available, validate real downstream use:
 
 ```sh
 python3 -B tools/iam.py candidate --target . --version v0.2.0 --published
 ```
 
 For a dependent module, replace `.` with its directory in the same commands.
+After all tags exist, `candidate --target all --version v0.2.0 --published`
+validates the exact tagged closures and real independent public consumers,
+using their committed fixtures and matching public-proxy and direct-source
+checksums; this is the same gate the manual workflow runs. Native and
+integration matrix evidence is still required for the tagged source commits.
 If any gate fails, stop the affected publication lane; do not report success
 from a skipped test. The planner is read-only, not an automatic publisher.
 

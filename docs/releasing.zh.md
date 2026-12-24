@@ -35,13 +35,19 @@ python3 -B tools/iam.py release v0.2.0 --dry-run --target . --ref HEAD --remote 
 
 若未配置远端，先经授权确认远端。检查候选提交、签名、现有引用与 CI 证据。
 只有明确授权才创建签名 annotated tag、推送。公开标签不可覆盖。
-发布后验证真实独立消费者：
+每次推送最多 3 个标签：GitHub 不会为一次超过 3 个标签的推送触发工作流。
+若未触发，使用 **Verify SDK Tags** 工作流手动输入现有版本（只读 `workflow_dispatch`）；
+不得删除或移动公开标签来重触发 CI。发布后验证真实独立消费者：
 
 ```sh
 python3 -B tools/iam.py candidate --target . --version v0.2.0 --published
 ```
 
-子模块将目标 `.` 替换为相应目录。任何门禁失败即停止对应发版步骤，
+子模块将目标 `.` 替换为相应目录。全部标签存在后，执行
+`candidate --target all --version v0.2.0 --published`，按根版本标签枚举 SDK，
+逐个验证准确的标签依赖闭包、标签内测试 fixture、公开代理独立消费及直连源码校验和一致性；
+这也是手动工作流执行的门禁。标签对应源代码提交的原生矩阵和集成测试证据仍必须具备。
+任何门禁失败即停止对应发版步骤，
 不能把跳过的测试当作通过。发布预览工具只读，不自动修改引用。
 
 ## 3. GitHub Release
