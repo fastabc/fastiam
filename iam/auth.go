@@ -202,7 +202,6 @@ func (s *AuthService) SetOAuthClient(cl *oauth2.Client) {
 func (s *AuthService) sessionPrefixBase() string { return s.tokenPolicy.SessionTokenPrefix }
 func (s *AuthService) patPrefixBase() string     { return s.tokenPolicy.PATTokenPrefix }
 func (s *AuthService) svcPrefixBase() string     { return s.tokenPolicy.ServiceKeyTokenPrefix }
-func (s *AuthService) resetPrefixBase() string   { return s.tokenPolicy.ResetTokenPrefix }
 func (s *AuthService) machinePrefixBase() string { return s.tokenPolicy.MachineTokenPrefix }
 
 func (s *AuthService) sessionTokenPrefix(realmID string) string {

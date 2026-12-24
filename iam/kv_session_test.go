@@ -16,7 +16,12 @@ func TestKVLoginAndRevocationAcrossReopen(t *testing.T) {
 	backend := kv.NewMemoryBackend()
 	open := func() *iam.AuthService {
 		t.Helper()
-		svc, err := iam.NewAuthService(kv.NewStore(backend), nil, fastTestAuthConfig(func() time.Time { return now }))
+		st, err := kv.Open(backend)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		svc, err := iam.NewAuthService(st, nil, fastTestAuthConfig(func() time.Time { return now }))
 		if err != nil {
 			t.Fatal(err)
 		}
