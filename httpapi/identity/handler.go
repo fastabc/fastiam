@@ -181,24 +181,6 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
-	p, _ := domainid.PrincipalFrom(r.Context())
-	// Only disclose enrollment status for an authenticated user's own session.
-	if p.Kind == domainid.AccountKindHuman && p.CredentialKind == domainid.AuthenticatedSession {
-		enabled, err := h.auth.HasActiveTOTP(r.Context(), p.RealmID, p.AccountID)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "ERR_INTERNAL", "failed to read enrollment")
-			return
-		}
-		_ = httpx.WriteJSON(w, http.StatusOK, struct {
-			domainid.Principal
-			TOTPEnabled bool `json:"totp_enabled"`
-		}{p, enabled})
-		return
-	}
-	_ = httpx.WriteJSON(w, http.StatusOK, p)
-}
-
 func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	p, _ := domainid.PrincipalFrom(r.Context())
 	list, err := h.auth.ListSessions(r.Context(), p.RealmID, p.AccountID)

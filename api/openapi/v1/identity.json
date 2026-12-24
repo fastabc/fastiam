@@ -93,18 +93,30 @@
       "PrincipalResponse": {
         "type": "object",
         "required": ["realm_id", "account_id", "kind", "credential_kind"],
+        "additionalProperties": false,
         "properties": {
           "realm_id": { "type": "string" },
           "account_id": { "type": "string" },
           "kind": { "type": "string", "enum": ["human", "service"] },
-          "credential_kind": { "type": "string", "enum": ["session", "pat", "service_key", "client_credentials", "oidc_token"] },
-          "credential_id": { "type": "string" },
+          "credential_kind": { "type": "string", "enum": ["session", "pat", "service_key", "oauth_client_credentials"], "description": "Verified credential family. oauth_client_credentials denotes a locally issued opaque machine credential; it is not the OAuth grant_type string or an external OIDC token." },
           "session_id": { "type": "string" },
           "client_id": { "type": "string" },
           "email": { "type": "string" },
-          "username": { "type": "string" },
           "display_name": { "type": "string" },
-          "totp_enabled": { "type": "boolean", "description": "Included only for authenticated human interactive sessions." }
+          "avatar_url": { "type": "string" },
+          "binding_key": { "type": "string", "description": "Existing session binding identifier, not the session bearer token." },
+          "ceiling": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional credential-specific restriction; does not grant additional permissions.",
+            "properties": {
+              "owner_id": { "type": "string" },
+              "scope_id": { "type": "string" },
+              "permissions": { "type": "array", "items": { "type": "string" } },
+              "exact_scope": { "type": "boolean" }
+            }
+          },
+          "totp_enabled": { "type": "boolean", "description": "Included only for authenticated human interactive sessions. Omitted for non-session credentials, not false." }
         }
       },
       "Credential": {
@@ -351,7 +363,7 @@
     "/auth/me": {
       "get": {
         "operationId": "getMe",
-        "summary": "Return the authenticated principal; interactive human sessions include their own totp_enabled status",
+        "summary": "Return the authenticated principal and verified credential family; human sessions include their own totp_enabled status",
         "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
         "responses": {
           "200": {
@@ -360,7 +372,7 @@
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "500": {
-            "description": "Failed to read MFA enrollment status",
+            "description": "Failed to project authenticated identity or read MFA enrollment status",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
           },
           "503": { "$ref": "#/components/responses/ServiceUnavailable" }
