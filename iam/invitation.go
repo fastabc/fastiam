@@ -117,9 +117,8 @@ func (s *InvitationService) issue(ctx context.Context, in domainid.InvitationSpe
 	var (
 		inv       domainid.Invitation
 		proof     string
-		committed domainaudit.Event
 	)
-	_, err = s.auth.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.auth.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		actor, err := actorFrom(ctx, tx)
 		if err != nil {
 			return err
@@ -224,7 +223,7 @@ func (s *InvitationService) issue(ctx context.Context, in domainid.InvitationSpe
 		if err := tx.CreateInvitation(ctx, inv); err != nil {
 			return err
 		}
-		committed, err = s.auth.audit.RecordOnTxEvent(ctx, tx, domainaudit.Input{
+		return s.auth.audit.RecordOnTx(ctx, tx, domainaudit.Input{
 			RealmID:      rm.ID,
 			ActorID:      actor.AccountID,
 			IP:           meta.IP,
@@ -239,13 +238,9 @@ func (s *InvitationService) issue(ctx context.Context, in domainid.InvitationSpe
 			After:        publicInvitation(inv),
 			OccurredAt:   now,
 		})
-		return err
 	})
 	if err != nil {
 		return domainid.Invitation{}, "", err
-	}
-	if committed.ID != "" {
-		s.auth.audit.NotifySinks(ctx, committed)
 	}
 	return publicInvitation(inv), proof, nil
 }
@@ -261,7 +256,7 @@ func (s *InvitationService) Revoke(ctx context.Context, realmID, id string) erro
 	if !realmIDPattern.MatchString(realmID) || !invitationIDPattern.MatchString(id) {
 		return ErrInvalidInvitation
 	}
-	_, err = s.auth.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.auth.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		rm, err := tx.GetRealm(ctx, realmID)
 		if errors.Is(err, domain.ErrNotFound) {
 			return ErrRealmNotFound
@@ -401,7 +396,7 @@ func (s *InvitationService) Register(ctx context.Context, realmID string, in Inv
 		acc     domainid.Account
 		binding *authz.PolicyBinding
 	)
-	_, err = s.auth.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.auth.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		latestRealm, err := tx.GetRealm(ctx, rm.ID)
 		if err != nil {
 			return err
@@ -480,7 +475,7 @@ func (s *InvitationService) Accept(ctx context.Context, proof string) (*authz.Po
 	now := s.auth.now().UTC()
 	var binding *authz.PolicyBinding
 
-	_, err = s.auth.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.auth.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		rm, err := tx.GetRealm(ctx, actor.RealmID)
 		if errors.Is(err, domain.ErrNotFound) {
 			return ErrRealmNotFound

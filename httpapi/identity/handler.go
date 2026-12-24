@@ -144,6 +144,19 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 	p, _ := domainid.PrincipalFrom(r.Context())
+	// Only disclose enrollment status for an authenticated user's own session.
+	if p.Kind == domainid.AccountKindHuman && p.CredentialKind == domainid.AuthenticatedSession {
+		enabled, err := h.auth.HasActiveTOTP(r.Context(), p.RealmID, p.AccountID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "ERR_INTERNAL", "failed to read enrollment")
+			return
+		}
+		_ = httpx.WriteJSON(w, http.StatusOK, struct {
+			domainid.Principal
+			TOTPEnabled bool `json:"totp_enabled"`
+		}{p, enabled})
+		return
+	}
 	_ = httpx.WriteJSON(w, http.StatusOK, p)
 }
 
@@ -293,10 +306,14 @@ func writeIAMError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", err.Error())
 	case errors.Is(err, iam.ErrRateLimited):
 		writeErr(w, http.StatusTooManyRequests, "ERR_RATE_LIMITED", err.Error())
+	case errors.Is(err, iam.ErrRegistrationDisabled):
+		writeErr(w, http.StatusForbidden, "ERR_REGISTRATION_DISABLED", "registration disabled")
 	case errors.Is(err, iam.ErrForbidden), errors.Is(err, iam.ErrAccountLocked), errors.Is(err, iam.ErrAccountInactive), errors.Is(err, iam.ErrAccountExpired), errors.Is(err, iam.ErrRealmDisabled):
 		writeErr(w, http.StatusForbidden, "ERR_FORBIDDEN", err.Error())
-	case errors.Is(err, iam.ErrTOTPRequired), errors.Is(err, iam.ErrInvalidTOTP), errors.Is(err, iam.ErrTOTPReplayed):
-		writeErr(w, http.StatusUnauthorized, "ERR_MFA_REQUIRED", err.Error())
+	case errors.Is(err, iam.ErrTOTPRequired):
+		writeErr(w, http.StatusUnauthorized, "ERR_TOTP_REQUIRED", "verification code required")
+	case errors.Is(err, iam.ErrInvalidTOTP), errors.Is(err, iam.ErrTOTPReplayed):
+		writeErr(w, http.StatusUnauthorized, "ERR_INVALID_TOTP", "verification code invalid or already used")
 	default:
 		writeErr(w, http.StatusBadRequest, "ERR_INVALID", err.Error())
 	}

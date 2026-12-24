@@ -112,7 +112,7 @@ func (s *OIDCServer) ExchangeClientCredentials(ctx context.Context, realmID, cli
 		}
 	}
 	var out OIDCTokenResponse
-	err := s.auth.store.WithTx(ctx, func(st storage.Store) error {
+	err := s.auth.withAuditTx(ctx, func(st storage.Store) error {
 		rm, err := st.GetRealm(ctx, realmID)
 		if errors.Is(err, domain.ErrNotFound) || (err == nil && !machineRealmEnabled(rm)) {
 			return ErrUnsupportedGrantType

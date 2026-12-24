@@ -802,14 +802,22 @@ func TestInvitationAuditSinkReadsCommittedSource(t *testing.T) {
 	admin := domainid.WithPrincipal(ctx, domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: owner.ID, SessionID: "sess_admin"})
 	svc := identity.NewInvitationService(f.svc)
 	var seen []string
+	var actions []string
 	f.svc.Audit().AddSink(invitationAuditSink(func(ctx context.Context, ev domainaudit.Event) {
-		if ev.ResourceType != "invitation" || (ev.Action != "iam:invitations.create" && ev.Action != "iam:invitations.reissue") {
+		if ev.ResourceType != "invitation" {
 			return
 		}
 		inv, err := f.st.GetInvitation(ctx, ev.RealmID, ev.ResourceID)
 		if err != nil || inv.ID != ev.ResourceID || ev.ID == "" || ev.Result != domainaudit.OutcomeSuccess {
 			t.Errorf("source was not committed at sink: %+v, %v", ev, err)
 		}
+		if ev.ActorID != owner.ID || ev.ScopeID != authz.RootScopeID || ev.RealmID != domainid.SystemRealmID {
+			t.Fatalf("unexpected scope/actor for %s", ev.Action)
+		}
+		if ev.Action == "iam:invitations.revoke" && inv.Status != domainid.InvitationRevoked {
+			t.Fatal("revoke observer saw uncommitted state")
+		}
+		actions = append(actions, ev.Action)
 		seen = append(seen, inv.ID)
 	}))
 	inv, _, err := svc.Create(admin, domainid.InvitationSpec{RealmID: domainid.SystemRealmID, ScopeID: authz.RootScopeID, Email: "invitee@example.test"})
@@ -820,7 +828,9 @@ func TestInvitationAuditSinkReadsCommittedSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(seen) != 2 || seen[0] != inv.ID || seen[1] != next.ID {
+	if err := svc.Revoke(admin, domainid.SystemRealmID, next.ID); err != nil { t.Fatal(err) }
+	if err := svc.Revoke(admin, domainid.SystemRealmID, next.ID); err == nil { t.Fatal("duplicate revoke unexpectedly accepted") }
+	if strings.Join(actions,",") != "iam:invitations.create,iam:invitations.reissue,iam:invitations.revoke" || len(seen) != 3 || seen[0] != inv.ID || seen[1] != next.ID || seen[2] != next.ID {
 		t.Fatalf("wrong commit notifications %v", seen)
 	}
 }

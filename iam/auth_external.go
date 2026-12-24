@@ -50,7 +50,7 @@ func (s *AuthService) lookupOrProvisionOAuthAccount(
 		email = accID + "@" + idp.ID + ".oauth.invalid"
 	}
 	now := s.now().UTC()
-	_, err = s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		acc := domainid.Account{
 			ID:          accID,
 			RealmID:     rm.ID,
@@ -207,7 +207,7 @@ func (s *AuthService) resolveOrProvisionLDAPAccount(
 		CreatedAt:   now,
 	}
 
-	_, err = s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		// Never auto-hijack an unbound local account that already owns this email.
 		if _, err := tx.GetAccountByEmail(ctx, rm.ID, email); err == nil {
 			return ErrInvalidCredentials

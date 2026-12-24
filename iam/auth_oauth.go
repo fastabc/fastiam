@@ -461,7 +461,7 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 	}
 
 	now := s.now().UTC()
-	_, err = s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		acc, err := tx.GetAccount(ctx, rm.ID, principal.AccountID)
 		if err != nil {
 			return ErrUnauthorized

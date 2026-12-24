@@ -179,7 +179,7 @@ func (s *AuthService) RevokeOwnCredential(ctx context.Context, kind domainid.Aut
 	if !ok || p.Kind != domainid.AccountKindHuman || p.CredentialKind != domainid.AuthenticatedSession || p.SessionID == "" || id == "" {
 		return ErrForbidden
 	}
-	return s.store.WithTx(ctx, func(tx storage.Store) error {
+	return s.withAuditTx(ctx, func(tx storage.Store) error {
 		actor, err := s.VerifyDeferredCredentialOnStore(ctx, tx, p, "")
 		if err != nil {
 			return err
@@ -359,7 +359,7 @@ func (s *AuthService) issueSessionTx(
 	}
 
 	var refreshed domainid.Account
-	err = s.store.WithTx(ctx, func(tx storage.Store) error {
+	err = s.withAuditTx(ctx, func(tx storage.Store) error {
 		current, err := lockAccountForLoginOnTx(ctx, tx, rm.ID, acc)
 		if err != nil {
 			return err

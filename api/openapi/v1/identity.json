@@ -18,7 +18,7 @@
     "/auth/login": {
       "post": {
         "summary": "Authenticate with local password or LDAP fallback",
-        "responses": { "200": { "description": "Authenticated session" }, "401": { "description": "Unauthorized" }, "429": { "description": "Rate limited" } }
+        "responses": { "200": { "description": "Authenticated session" }, "401": { "description": "ERR_TOTP_REQUIRED starts the TOTP challenge. ERR_INVALID_TOTP means the code was incorrect or already used. ERR_UNAUTHORIZED means credentials were not accepted."  }, "429": { "description": "Rate limited" } }
       }
     },
     "/auth/logout": {
@@ -29,13 +29,13 @@
     },
     "/auth/register": {
       "post": {
-        "summary": "Self-register an account when enabled by realm policy",
+        "summary": "Self-register with email, username, display_name and password when enabled by realm policy. Invitation redemption is a separate host flow.",
         "responses": { "201": { "description": "Account created" }, "403": { "description": "Disabled" } }
       }
     },
     "/auth/me": {
       "get": {
-        "summary": "Return the authenticated principal",
+        "summary": "Return the authenticated principal; interactive human sessions include their own totp_enabled status",
         "responses": { "200": { "description": "Principal with account_id" }, "401": { "description": "Unauthorized" } }
       }
     },

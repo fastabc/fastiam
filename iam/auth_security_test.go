@@ -274,6 +274,15 @@ func TestEncryptedTOTPTwoStepSetupReplayAndDisable(t *testing.T) {
 	ctx := f.ctx
 	owner := f.bootstrapOwner("admin@fastdash.local", "AdminPass-2026!", "Admin")
 
+	var actions []string
+	f.svc.Audit().AddSink(invitationAuditSink(func(ctx context.Context, ev domainaudit.Event) {
+		if ev.Action != "auth.totp.enable" && ev.Action != "auth.totp.disable" { return }
+		active, err := f.svc.HasActiveTOTP(ctx, ev.RealmID, ev.ActorID)
+		if err != nil || ev.ActorID != owner.ID || ev.RealmID != domainid.SystemRealmID || ev.ScopeID == "" || active != (ev.Action == "auth.totp.enable") {
+			t.Errorf("MFA observer must see a committed change: %s active=%v err=%v", ev.Action, active, err)
+		}
+		actions = append(actions,ev.Action)
+	}))
 	setup, err := f.svc.SetupTOTP(ctx, domainid.SystemRealmID, owner.ID)
 	if err != nil || setup.Secret == "" || !strings.HasPrefix(setup.OTPAuthURI, "otpauth://totp/") ||
 		strings.ReplaceAll(setup.SecretGrouped, " ", "") != setup.Secret ||
@@ -390,6 +399,9 @@ func TestEncryptedTOTPTwoStepSetupReplayAndDisable(t *testing.T) {
 	}
 	if rem, _ := f.svc.CountActiveRecoveryCodes(ctx, domainid.SystemRealmID, owner.ID); rem != 0 {
 		t.Fatalf("remaining recovery codes after disable: %d", rem)
+	}
+	if strings.Join(actions,",") != "auth.totp.enable,auth.totp.disable" {
+		t.Fatalf("MFA success exactly once and failures never: %v", actions)
 	}
 }
 

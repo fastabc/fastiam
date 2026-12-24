@@ -84,7 +84,7 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 	}
 	now := s.now().UTC()
 	var acc domainid.Account
-	_, err = s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		latestRealm, err := tx.GetRealm(ctx, rm.ID)
 		if err != nil {
 			return err
@@ -221,7 +221,7 @@ func (s *AuthService) CreatePasswordReset(ctx context.Context, realmID, accountI
 	if p, ok := domainid.PrincipalFrom(ctx); ok && p.AccountID != "" {
 		actorID = p.AccountID
 	}
-	err := s.store.WithTx(ctx, func(tx storage.Store) error {
+	err := s.withAuditTx(ctx, func(tx storage.Store) error {
 		var err error
 		raw, until, err = s.CreatePasswordResetOnTx(ctx, tx, realmID, accountID)
 		if err != nil {
@@ -269,7 +269,7 @@ func (s *AuthService) RedeemPasswordReset(ctx context.Context, realmID, rawToken
 		return err
 	}
 	now := s.now().UTC()
-	_, err = s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		accountID, err := tx.ConsumePasswordReset(ctx, rm.ID, digest, now)
 		if errors.Is(err, domain.ErrNotFound) {
 			return ErrTokenExpired
@@ -383,7 +383,7 @@ func (s *AuthService) ValidateRealmPassword(rm domainid.Realm, pw string) error 
 // UnlockAccount resets brute-force failure counts and restores a locked account to active status.
 func (s *AuthService) UnlockAccount(ctx context.Context, realmID, accountID string) (domainid.Account, error) {
 	var out domainid.Account
-	err := s.store.WithTx(ctx, func(tx storage.Store) error {
+	err := s.withAuditTx(ctx, func(tx storage.Store) error {
 		var err error
 		out, err = s.UnlockAccountOnTx(ctx, tx, realmID, accountID)
 		return err
@@ -474,7 +474,7 @@ func (s *AuthService) BootstrapSystemOwnerWithOptions(
 		out     domainid.Account
 		created bool
 	)
-	_, err = s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		if existing, found, err := findBootstrappedOwner(ctx, tx, normEmail); err != nil {
 			return err
 		} else if found {
@@ -564,7 +564,7 @@ func (s *AuthService) BootstrapSystemOwnerWithOptions(
 
 func (s *AuthService) applyPasswordChange(ctx context.Context, rm domainid.Realm, accountID, actorID, pwHash, action string, extraCheck func(tx storage.Store) error) error {
 	now := s.now().UTC()
-	_, err := s.store.WithPolicyTx(ctx, func(tx storage.Store) error {
+	_, err := s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		if extraCheck != nil {
 			if err := extraCheck(tx); err != nil {
 				return err

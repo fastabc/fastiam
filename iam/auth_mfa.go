@@ -154,7 +154,7 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 		})
 	}
 
-	err = s.store.WithTx(ctx, func(tx storage.Store) error {
+	err = s.withAuditTx(ctx, func(tx storage.Store) error {
 		acc, err := tx.GetAccount(ctx, rm.ID, accountID)
 		if errors.Is(err, dompkg.ErrNotFound) {
 			return ErrAccountInactive
@@ -235,7 +235,7 @@ func (s *AuthService) DisableTOTP(ctx context.Context, realmID, accountID, code 
 	accountID = strings.TrimSpace(accountID)
 	now := s.now().UTC()
 
-	return s.store.WithTx(ctx, func(tx storage.Store) error {
+	return s.withAuditTx(ctx, func(tx storage.Store) error {
 		acc, err := tx.GetAccount(ctx, rm.ID, accountID)
 		if errors.Is(err, dompkg.ErrNotFound) {
 			return ErrAccountInactive
@@ -295,7 +295,7 @@ func (s *AuthService) AdminResetAccountMFA(ctx context.Context, realmID, account
 	if !rm.Enabled {
 		return ErrRealmDisabled
 	}
-	return s.store.WithTx(ctx, func(tx storage.Store) error {
+	return s.withAuditTx(ctx, func(tx storage.Store) error {
 		return s.AdminResetAccountMFAOnTx(ctx, tx, rm, accountID, actorID)
 	})
 }
@@ -471,7 +471,7 @@ func (s *AuthService) redeemRecoveryCode(ctx context.Context, rm domainid.Realm,
 	payload := []byte(canonical)
 
 	var redeemed bool
-	err := s.store.WithTx(ctx, func(tx storage.Store) error {
+	err := s.withAuditTx(ctx, func(tx storage.Store) error {
 		current, err := lockAccountForLoginOnTx(ctx, tx, rm.ID, acc)
 		if err != nil {
 			return err
