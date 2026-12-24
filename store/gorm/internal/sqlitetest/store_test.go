@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/pdp"
 	"github.com/fastabc/fastiam/pdp/decision"
 	"github.com/fastabc/fastiam/store"
 	gormstore "github.com/fastabc/fastiam/store/gorm"
@@ -104,6 +106,11 @@ func TestGORMStorePrefixNormalizationSchemaRejectAndLegacyMigrations(t *testing.
 	if err != nil {
 		t.Fatalf("gormstore.New alt prefix: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := alt.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	altWant, _ := gormstore.TableNames(altOpts)
 	var altGot []string
 	if err := alt.DB().Raw(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'alt_%' ORDER BY name ASC`).Scan(&altGot).Error; err != nil {
@@ -185,7 +192,7 @@ func TestGORMStoreMultiConnSQLiteBeginImmediateNoBusySnapshot(t *testing.T) {
 }
 
 func TestGORMStore_R6_SQLiteSingleConnPDPNoDeadlock(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
 	st := openTestSQLite(t, store.TableOptions{}, 1)
@@ -275,9 +282,53 @@ func TestGORMStore_R6_SQLiteSingleConnPDPNoDeadlock(t *testing.T) {
 		{ScopeID: scopeID, Permission: writePerm},
 	}
 
+	valid := func(out []decision.CheckOutput) bool {
+		return len(out) == 2 && out[0].Decision == decision.Allow && out[1].Decision == decision.Deny &&
+			out[0].EvaluatedRevision == out[1].EvaluatedRevision
+	}
+	sqlDB, err := st.DB().DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !t.Run("QueuedDeadlineAndRecovery", func(t *testing.T) {
+		// Occupy the only connection. The production service must fail closed
+		// on a queued request whose caller deadline expires, then recover.
+		conn, err := sqlDB.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		requestCtx, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+		out, err := rt.PDP.BatchCheck(requestCtx, uri, loginRes.Token, checks)
+		stop()
+		if !errors.Is(err, context.DeadlineExceeded) || len(out) != 0 {
+			t.Fatalf("queued request: want deadline with no decisions, got %d decisions err=%v", len(out), err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		out, err = rt.PDP.BatchCheck(ctx, uri, loginRes.Token, checks)
+		if err != nil || !valid(out) {
+			t.Fatalf("PDP did not recover after queued cancellation: %v", err)
+		}
+	}) {
+		return
+	}
+
+	// This is a contention/deadlock regression, not a production latency
+	// SLO benchmark. A race-instrumented CI machine can queue 56 readers
+	// behind the only connection for longer than the normal 2s PDP budget.
+	// Keep the actual production service deadline unchanged.
+	stress, err := pdp.NewStoreService(st, rt.Policy, rt.IAM, pdp.WithTimeout(10*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
 	const totalGoroutines = 64
 	const writerGoroutines = 8
 	errs := make(chan error, totalGoroutines*10)
+	var reads, writes atomic.Uint64
+	start := make(chan struct{})
+	initialWaits := sqlDB.Stats().WaitCount
 	var wg sync.WaitGroup
 	wg.Add(totalGoroutines)
 
@@ -285,6 +336,7 @@ func TestGORMStore_R6_SQLiteSingleConnPDPNoDeadlock(t *testing.T) {
 		if i < writerGoroutines {
 			go func(id int) {
 				defer wg.Done()
+				<-start
 				for j := range 5 {
 					if _, err := st.WithPolicyTx(ctx, func(tx store.Store) error {
 						return tx.UpsertRole(ctx, authz.PolicyRole{
@@ -296,38 +348,74 @@ func TestGORMStore_R6_SQLiteSingleConnPDPNoDeadlock(t *testing.T) {
 						errs <- fmt.Errorf("writer %d/%d: %w", id, j, err)
 						return
 					}
+					writes.Add(1)
 				}
 			}(i)
 			continue
 		}
 		go func(id int) {
 			defer wg.Done()
+			<-start
 			for j := range 10 {
-				out, err := rt.PDP.BatchCheck(ctx, uri, loginRes.Token, checks)
+				out, err := stress.BatchCheck(ctx, uri, loginRes.Token, checks)
 				if err != nil {
 					errs <- fmt.Errorf("reader %d/%d: %w", id, j, err)
 					return
 				}
-				if len(out) != 2 || out[0].Decision != decision.Allow || out[1].Decision != decision.Deny || out[0].EvaluatedRevision != out[1].EvaluatedRevision {
+				if !valid(out) {
 					errs <- fmt.Errorf("reader %d/%d bad verdict: %+v", id, j, out)
 					return
 				}
+				reads.Add(1)
 			}
 		}(i)
 	}
 
+	close(start)
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
 		close(done)
 	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		t.Fatalf("R6 deadlock or timeout on single-connection SQLite: %v", ctx.Err())
+	stopWorkers := func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	lastProgress := time.Now()
+	var previous uint64
+waitForWorkers:
+	for {
+		select {
+		case <-done:
+			break waitForWorkers
+		case <-ctx.Done():
+			stopWorkers()
+			t.Fatalf("R6 timeout on single-connection SQLite: reads=%d writes=%d", reads.Load(), writes.Load())
+		case <-tick.C:
+			progress := reads.Load() + writes.Load()
+			if progress != previous {
+				previous, lastProgress = progress, time.Now()
+			} else if time.Since(lastProgress) >= 4*time.Second {
+				stopWorkers()
+				t.Fatalf("R6 no SQL progress for 4s: reads=%d writes=%d", reads.Load(), writes.Load())
+			}
+		}
 	}
 	close(errs)
 	for err := range errs {
 		t.Error(err)
 	}
+	if reads.Load() != (totalGoroutines-writerGoroutines)*10 || writes.Load() != writerGoroutines*5 {
+		t.Fatalf("incomplete R6 workload: reads=%d writes=%d", reads.Load(), writes.Load())
+	}
+	stats := sqlDB.Stats()
+	if stats.InUse != 0 || stats.WaitCount <= initialWaits {
+		t.Fatalf("single connection not released or contention not exercised: %+v", stats)
+	}
+	t.Logf("R6 completed %d reads and %d writes; queued SQL waits=%d", reads.Load(), writes.Load(), stats.WaitCount-initialWaits)
 }

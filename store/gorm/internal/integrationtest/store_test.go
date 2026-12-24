@@ -187,6 +187,14 @@ func (b backend) checkMigrations(t *testing.T) {
 	altOpts := store.TableOptions{Prefix: "app", Schema: base.Schema()}
 	alt, err := gormstore.New(base.DB(), gormstore.Options{Dialect: b.dialect, Table: altOpts})
 	must(t, err)
+	t.Cleanup(func() { must(t, alt.Close()) })
+	basePool, err := base.DB().DB()
+	must(t, err)
+	altPool, err := alt.DB().DB()
+	must(t, err)
+	if altPool != basePool {
+		t.Fatal("custom-prefix wrapper did not borrow the host SQL pool")
+	}
 	must(t, alt.AutoMigrate(ctx))
 	if alt.Prefix() != "app_" {
 		t.Fatal("custom prefix was not normalized")

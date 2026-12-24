@@ -64,3 +64,4 @@ All notable changes to `fastiam` are documented in this file.
 - Separate storage table options, KV mirror lifecycle and authenticated OAuth linking without removing public entry points.
 - Verify the seven SDK modules independently and require live PostgreSQL, MySQL and Redis conformance evidence. The internal SQL integration modules are not published.
 - Normalize test names by behavior and retain explicit release gates. Local candidate archives are not public releases.
+- Preserve the host SQL pool when wrapping an initialized GORM connection; release wrapper-owned prepared statements without closing borrowed resources, including failed migrations.

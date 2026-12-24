@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -40,12 +41,14 @@ type Store struct {
 	schema      string
 	prefix      string
 	owned       bool
+	prepared    *gorm.PreparedStmtDB // cache created by this Store, not a host's cache
 	transaction bool
 	fence       *policyFence
 	writeTx     bool // WithTx only: read-only snapshots must never issue FOR UPDATE.
 }
 
-// Open opens a Store using dialector. Close releases the underlying *sql.DB only when opts.Owned is true.
+// Open opens a Store using dialector. Close releases its own prepared cache and
+// releases the underlying *sql.DB only when opts.Owned is true.
 func Open(dialector gorm.Dialector, opts Options) (*Store, error) {
 	if dialector == nil {
 		return nil, errors.New("gormstore: nil dialector")
@@ -86,12 +89,13 @@ func Open(dialector gorm.Dialector, opts Options) (*Store, error) {
 		adapter = ResolveAdapter(dialect, db)
 	}
 	st := &Store{
-		db:      db,
-		dialect: dialect,
-		adapter: adapter,
-		schema:  resolved.Schema,
-		prefix:  resolved.Prefix,
-		owned:   opts.Owned,
+		db:       db,
+		dialect:  dialect,
+		adapter:  adapter,
+		schema:   resolved.Schema,
+		prefix:   resolved.Prefix,
+		owned:    opts.Owned,
+		prepared: ownPreparedCache(db, opts.PrepareStmt),
 	}
 	if opts.AutoMigrate {
 		if err := st.AutoMigrate(context.Background()); err != nil {
@@ -102,11 +106,14 @@ func Open(dialector gorm.Dialector, opts Options) (*Store, error) {
 	return st, nil
 }
 
-// New wraps an existing host-managed *gorm.DB while isolating prefixNamer and schema cache
-// on top of db.ConnPool. It never takes ownership of the underlying pool.
+// New wraps an initialized host-managed *gorm.DB with a separate naming and
+// schema cache. It borrows the host's SQL pool, dialect callbacks and any
+// existing prepared cache; it never takes ownership of the underlying pool.
+// Call Close to release a new prepared cache requested through opts.PrepareStmt.
+// As with a GORM Session, register host callbacks before constructing wrappers.
 func New(db *gorm.DB, opts Options) (*Store, error) {
-	if db == nil || db.Dialector == nil {
-		return nil, errors.New("gormstore: nil *gorm.DB")
+	if db == nil || db.Config == nil || db.Dialector == nil || db.ConnPool == nil || db.Callback() == nil {
+		return nil, errors.New("gormstore: invalid initialized *gorm.DB")
 	}
 	dialect := NormalizeDialect(string(opts.Dialect))
 	if dialect == "" {
@@ -126,6 +133,8 @@ func New(db *gorm.DB, opts Options) (*Store, error) {
 	gcfg := &gorm.Config{
 		ConnPool:             db.ConnPool,
 		NamingStrategy:       newPrefixNamer(resolved),
+		ClauseBuilders:       maps.Clone(db.ClauseBuilders),
+		NowFunc:              db.NowFunc,
 		Logger:               logger.Default.LogMode(lvl),
 		TranslateError:       true,
 		DisableAutomaticPing: true,
@@ -135,24 +144,32 @@ func New(db *gorm.DB, opts Options) (*Store, error) {
 		gcfg.PrepareStmtMaxSize = 128
 		gcfg.PrepareStmtTTL = 10 * 365 * 24 * time.Hour
 	}
-	gdb, err := gorm.Open(db.Dialector, gcfg)
+	// A new Config gives GORM a fresh schema cache. Do not initialize the
+	// host's dialector again: SQLite, MySQL and PostgreSQL Initialize can
+	// replace Config.ConnPool by opening another database connection pool.
+	// Borrow the already initialized dialect and callbacks, like a session,
+	// while retaining the new Config and its separate naming/schema cache.
+	gdb, err := gorm.Open(nil, gcfg)
 	if err != nil {
 		return nil, fmt.Errorf("gormstore: wrap *gorm.DB (%s): %w", dialect, err)
 	}
+	gdb.Config.Dialector = db.Dialector
+	*gdb.Callback() = *db.Callback()
 	adapter := opts.Adapter
 	if adapter == nil {
 		adapter = ResolveAdapter(dialect, gdb)
 	}
 	st := &Store{
-		db:      gdb,
-		dialect: dialect,
-		adapter: adapter,
-		schema:  resolved.Schema,
-		prefix:  resolved.Prefix,
-		owned:   false,
+		db:       gdb,
+		dialect:  dialect,
+		adapter:  adapter,
+		schema:   resolved.Schema,
+		prefix:   resolved.Prefix,
+		prepared: ownPreparedCache(gdb, opts.PrepareStmt),
 	}
 	if opts.AutoMigrate {
 		if err := st.AutoMigrate(context.Background()); err != nil {
+			_ = st.Close()
 			return nil, err
 		}
 	}
@@ -213,19 +230,52 @@ func (s *Store) AutoMigrate(ctx context.Context) error {
 	return nil
 }
 
-// Close closes the underlying *sql.DB only when this Store owns it.
-func (s *Store) Close() error {
-	if !s.owned || s.db == nil {
+func ownPreparedCache(db *gorm.DB, enabled bool) *gorm.PreparedStmtDB {
+	if !enabled {
 		return nil
 	}
-	sqlDB, err := s.db.DB()
-	if err != nil {
+	// gorm.Open creates a new outer cache only when PrepareStmt is enabled.
+	// A host's existing inner PreparedStmtDB is always borrowed.
+	cache, _ := db.ConnPool.(*gorm.PreparedStmtDB)
+	return cache
+}
+
+func closePreparedCache(cache *gorm.PreparedStmtDB) error {
+	if cache == nil {
+		return nil
+	}
+	cache.Mux.Lock()
+	defer cache.Mux.Unlock()
+
+	// GORM 1.31.2 deletes entries via an asynchronous eviction callback.
+	// Close the currently owned statements synchronously first so closing
+	// the SQL pool (especially a SQLite file on Windows) need not race it.
+	// sql.Stmt.Close is idempotent when GORM's subsequent eviction runs.
+	var err error
+	for _, key := range cache.Stmts.Keys() {
+		if stmt, ok := cache.Stmts.Get(key); ok && stmt != nil {
+			err = errors.Join(err, stmt.Close())
+		}
+		cache.Stmts.Delete(key)
+	}
+	return err
+}
+
+// Close releases this Store's own prepared cache and closes the underlying
+// *sql.DB only when this Store owns it. Stop using the Store before closing it.
+func (s *Store) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	err := closePreparedCache(s.prepared)
+	if !s.owned {
 		return err
 	}
-	if cache, ok := s.db.ConnPool.(*gorm.PreparedStmtDB); ok {
-		cache.Close()
+	sqlDB, dbErr := s.db.DB()
+	if dbErr != nil {
+		return errors.Join(err, dbErr)
 	}
-	return sqlDB.Close()
+	return errors.Join(err, sqlDB.Close())
 }
 
 type sqlStateError interface {
