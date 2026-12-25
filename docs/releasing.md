@@ -1,16 +1,19 @@
 # Releasing FastIAM
 
 FastIAM has seven publishable Go modules; internal integration-test modules
-are never tagged. Use the [maintenance tools](../tools/README.md) as the single
-entry point.
+are never tagged. Read-only manifest checks, independent candidate/published
+consumer verification, API compatibility checks, and release previews run via
+`fastrelease` using [tools/release-policy.json](../tools/release-policy.json)
+(see [tools/README.md](../tools/README.md)). Use **FastRelease v0.1.3** for these gates. In CI, both workflows pin the installer Action to its full commit SHA and supply an independent SHA-256 for the runner’s release archive. Locally, put that version on `PATH` or pass `FASTRELEASE=/absolute/path/to/fastrelease` to Make.
 
 ## 1. Qualify the candidate
 
 ```sh
-make test-tools test-all check-contracts check-release-manifests
-make test-release-dryrun VERSION=v0.2.0
-python3 -B tools/iam.py modules --role sdk --version v0.2.0
-python3 -B tools/iam.py release v0.2.0 --dry-run
+make test-tools test-all check-contracts
+make fastrelease-check fastrelease-plan fastrelease-status
+make fastrelease-prefetch GO=/path/to/go1.25.0
+make fastrelease-candidate GO=/path/to/go1.25.0
+make fastrelease-api-check FASTRELEASE_API_GO=/path/to/go1.27.5
 ```
 
 Freeze a signed commit, maintain a unique `## [vX.Y.Z]` CHANGELOG section,
@@ -27,13 +30,14 @@ they do not prove real published consumption.
    Verify the candidate and commit the manifest changes with a signature.
 3. Publish `hasher/argon2`, `coord/redis`, `store/gorm`,
    `sdk/pdpclient` and `pdp/grpcpdp` using their directory-prefixed tags.
-   The inventory is authoritative for ordering and dependency closures.
+   `fastrelease plan` is authoritative for ordering and dependency closures.
 
 For each target (example: root), before any authorized Git operation:
 
 ```sh
-python3 -B tools/iam.py check --target . --strict --version v0.2.0
-python3 -B tools/iam.py release v0.2.0 --dry-run --target . --ref HEAD --remote origin
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.2.0
+fastrelease status --repo . --policy-path tools/release-policy.json \
+  --version v0.2.0 --target . --remote-readback
 ```
 
 Configure a verified remote first if none exists. Inspect the exact commit,
@@ -46,25 +50,31 @@ workflow was not triggered, use **Verify SDK Tags** with the existing version
 Once a tag is available, validate real downstream use:
 
 ```sh
-python3 -B tools/iam.py candidate --target . --version v0.2.0 --published
+make fastrelease-verify RELEASE_TARGET=. VERSION=v0.2.0 GO=/path/to/go1.25.0
 ```
 
 For a dependent module, replace `.` with its directory in the same commands.
-After all tags exist, `candidate --target all --version v0.2.0 --published`
-validates the exact tagged closures and real independent public consumers,
-using their committed fixtures and matching public-proxy and direct-source
-checksums; this is the same gate the manual workflow runs. Native and
-integration matrix evidence is still required for the tagged source commits.
-If any gate fails, stop the affected publication lane; do not report success
-from a skipped test. The planner is read-only, not an automatic publisher.
+After all tags exist, `make fastrelease-check PUBLISHED=1 VERSION=v0.2.0` and
+`make fastrelease-verify VERSION=v0.2.0 GO=/path/to/go1.25.0` validate the
+exact tagged closures, ancestry, and real independent public consumers using
+their committed fixtures and matching public-proxy and direct-source checksums.
+For older tags such as `v0.2.0` that predate the policy file, run those two Make commands from a reviewed checkout with `FASTRELEASE_POLICY_REF=HEAD`. Only the policy is borrowed; module source and consumer fixtures still come from the original tags. Manual **Verify SDK Tags** applies this fallback if the policy file is absent. Do not retag historical modules.
+
+**Verify SDK Tags** runs `fastrelease` automatically on tag pushes
+(`v*`, `**/v*`) and manually for full published cohorts. Native and integration
+matrix evidence is still required for the tagged source commits. If any gate
+fails, stop the affected publication lane; do not report success from a skipped
+test. `fastrelease` is read-only and never modifies Git refs or releases.
 
 ## 3. GitHub release
 
-Use title `vX.Y.Z (SDK)` for the root release and notes extracted from the
-unique CHANGELOG section:
+Use title `vX.Y.Z (SDK)` for the root release and notes from the unique
+`## [vX.Y.Z]` section in [CHANGELOG.md](../CHANGELOG.md). Preview the release
+metadata read-only via:
 
 ```sh
-python3 -B tools/iam.py release-notes v0.2.0
+fastrelease publish --repo . --policy-path tools/release-policy.json \
+  --version v0.2.0 --remote-readback
 ```
 
 Create the release only after all intended tags, real consumers and exact-tag

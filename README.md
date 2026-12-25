@@ -207,9 +207,9 @@ includes credential kind and optional human-session MFA status.
 ## Development
 
 ```sh
-make test-all check-contracts
-make test-tools check-release-manifests
-make test-release-dryrun
+make test-all check-contracts test-tools
+# Offline read-only release gate via fastrelease (requires fastrelease; no tags or publication)
+make release-check GO=/path/to/go1.25.0
 ```
 
 See [maintenance tools](tools/README.md), [release workflow](docs/releasing.md)

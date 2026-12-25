@@ -2,16 +2,19 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
-    tags: ['v*', '**/v*']
+    branches: [master]
   pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
 
 env:
   GOWORK: "off"
@@ -24,30 +27,28 @@ env:
 jobs:
   verify-native:
     name: Native (${{ matrix.os }}, Go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         go: ['1.25.0', '1.27.5']
-    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: '**/go.sum'
-      - name: Verify root dependency purity and no reverse deps
-        shell: bash
-        run: make check-zero-deps check-no-reverse-deps check-release-manifests
       - name: Locate MinGW GCC for Windows race detector
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
-            foreach ($dir in @('C:\\msys64\\mingw64\\bin','C:\\mingw64\\bin')) {
-              if (Test-Path "$dir\\gcc.exe") {
+            foreach ($dir in @('C:\msys64\mingw64\bin','C:\mingw64\bin')) {
+              if (Test-Path "$dir\gcc.exe") {
                 $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
                 exit 0
               }
@@ -55,16 +56,15 @@ jobs:
             throw 'Windows race detector requires MinGW GCC'
           }
       - name: Vet and race-test root + all submodules
-        shell: bash
         run: make test-all
-      - name: Verify native Identity wire contract and OpenAPI
+      - name: Verify native Identity contract, OpenAPI, and maintenance tools
         if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
-        shell: bash
-        run: make check-contracts
+        run: make check-contracts test-tools
 
   integration-backends:
     name: Integration (Redis + Postgres + MySQL)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       redis:
         image: redis:7-alpine
@@ -87,23 +87,22 @@ jobs:
         ports: ['3306:3306']
         options: --health-cmd "mysqladmin ping -h localhost -pfastiam_test_password" --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.25.0'
           cache-dependency-path: '**/go.sum'
       - name: Require live Redis coordinator conformance suite
         env:
           FASTIAM_REDIS_ADDR: '127.0.0.1:6379'
-        shell: bash
         run: |
           set -euo pipefail
           : "${FASTIAM_REDIS_ADDR:?required}"
           log="$RUNNER_TEMP/fastiam-redis.json"
           go -C coord/redis test -mod=readonly -race -count=1 -json -run '^TestRedisCoordinatorLiveConformance$' ./... > "$log"
-          python3 -B tools/iam.py assert-tests "$log" TestRedisCoordinatorLiveConformance \
+          python3 -B tools/assert_tests.py "$log" TestRedisCoordinatorLiveConformance \
             TestRedisCoordinatorLiveConformance/EphemeralSingleUseAndValidation \
             TestRedisCoordinatorLiveConformance/LimiterAtomicAndConfigReset \
             TestRedisCoordinatorLiveConformance/RevisionsMonotonicAndSpecialChannels \
@@ -112,7 +111,6 @@ jobs:
         env:
           FASTIAM_POSTGRES_DSN: 'postgres://fastiam:fastiam_test_password@127.0.0.1:5432/fastiam_test?sslmode=disable'
           FASTIAM_MYSQL_DSN: 'root:fastiam_test_password@tcp(127.0.0.1:3306)/fastiam_test?parseTime=true&loc=UTC&multiStatements=false'
-        shell: bash
         run: |
           set -euo pipefail
           : "${FASTIAM_POSTGRES_DSN:?required}"
@@ -126,45 +124,38 @@ jobs:
               required+=("$backend/$prefix/PolicyRevocation" "$backend/$prefix/ParityMatrix" "$backend/$prefix/ExpiredUsage" "$backend/$prefix/NestedPolicyRollback" "$backend/$prefix/RealmsAndTxRollback" "$backend/$prefix/PolicyVersionAndFence")
             done
           done
-          python3 -B tools/iam.py assert-tests "$log" "${required[@]}"
+          python3 -B tools/assert_tests.py "$log" "${required[@]}"
 
-  release-dryrun:
-    name: Multi-Module Release Verification
+  fastrelease:
+    name: FastRelease Read-Only Gate (v0.1.3)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Save Go 1.27 toolchain path for api-check
+        run: printf 'FASTRELEASE_API_GO=%s\n' "$(command -v go)" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.25.0'
           cache-dependency-path: '**/go.sum'
-      - name: Verify tooling and frozen independent candidate source
-        shell: bash
-        run: make test-tools check-release-manifests test-release-dryrun CANDIDATE_SOURCE=
-      - name: Verify only the exact tagged module and its real dependency closure
-        if: github.ref_type == 'tag'
-        shell: bash
+      - name: Install fastrelease v0.1.3 (verified SHA-256)
+        uses: fastabc/fastrelease@bcd6d035296ed60a36f1e5d71151cefa520728c5
+        with:
+          version: v0.1.3
+          sha256: 93bcff7da96ea86989b27a24d23d0e8a5a9d37a4a9256e4e7d491bf5dc3f6e6b
+      - name: Run fastrelease read-only gates
         run: |
           set -euo pipefail
-          python3 -B tools/iam.py check --tag "$GITHUB_REF_NAME" --strict
-          python3 -B tools/iam.py tag --name "$GITHUB_REF_NAME" > "$RUNNER_TEMP/fastiam-release-target.json"
-          target="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dir"])' "$RUNNER_TEMP/fastiam-release-target.json")"
-          version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$RUNNER_TEMP/fastiam-release-target.json")"
-          python3 -B tools/iam.py candidate --target "$target" --version "$version" --published
-
-  lint-and-contracts:
-    name: Lint & Contracts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.25.0'
-          cache-dependency-path: '**/go.sum'
-      - name: Check contracts and module manifests
-        shell: bash
-        run: make check-zero-deps check-no-reverse-deps check-contracts vet-all check-release-manifests
+          "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json
+          "$FASTRELEASE" plan --repo . --policy-path tools/release-policy.json --version auto
+          "$FASTRELEASE" status --repo . --policy-path tools/release-policy.json --version auto
+          "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json --base latest --network --go "$(command -v go)"
+          "$FASTRELEASE" candidate --repo . --policy-path tools/release-policy.json --version auto --target all --trust-fixtures --go "$(command -v go)"
+          "$FASTRELEASE" api-check --repo . --policy-path tools/release-policy.json --base latest --version next-minor --trust-source --tool-network --go "$FASTRELEASE_API_GO"

@@ -1,30 +1,36 @@
-# FastIAM maintenance tools
+# FastIAM release policy and test evidence tools
 
-Use Python 3 and Go 1.25.0 or newer. Invoke commands from the repository root.
+Use Go 1.25.0 or newer, `fastrelease` v0.1.3 (for read-only release gates), and
+Python 3 (for Go test JSON evidence verification). Invoke commands from the
+repository root.
+
+## Contents
+
+- [release-policy.json](release-policy.json) — committed Go SDK/test roles,
+  fixture paths, and dependency constraints read via
+  `fastrelease check --policy-path tools/release-policy.json`.
+- `testdata/` — committed independent consumer fixtures for all seven publishable
+  SDK modules.
+- [assert_tests.py](assert_tests.py) — verifies `go test -json` logs to ensure
+  named suites and subtests actually ran and passed without skips (used by
+  `make check-contracts` and live Redis/PostgreSQL/MySQL CI gates).
+
+## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `python3 -B tools/iam.py modules --json` | Discover modules, roles and internal dependencies |
-| `python3 -B tools/iam.py check` | Check development manifests |
-| `python3 -B tools/iam.py check --target . --strict --version v0.2.0` | Check the exact release target and its dependency closure |
-| `python3 -B tools/iam.py tag --name pdp/grpcpdp/v0.2.0` | Resolve a tag to its module and version |
-| `python3 -B tools/iam.py candidate --target all --version v0.2.0 --worktree` | Verify independent local candidate consumers |
-| `python3 -B tools/iam.py candidate --target . --version v0.2.0 --published` | Verify a real published SDK against its local tag |
-| `python3 -B tools/iam.py candidate --target all --version v0.2.0 --published` | Verify all SDKs in the root version-tag inventory |
-| `python3 -B tools/iam.py release-notes v0.2.0` | Read the unique changelog section |
-| `python3 -B tools/iam.py release v0.2.0 --dry-run` | Preview the release graph without changing Git refs |
-| `python3 -B tools/iam.py assert-tests FILE SUITE [SUITE/CASE ...]` | Require named test execution and passing evidence from Go JSON |
-| `make test-tools` | Run maintenance tool regressions |
+| `make fastrelease-check` | Development check (`RELEASE_CHECK=1 VERSION=vX.Y.Z` for strict; `PUBLISHED=1 VERSION=vX.Y.Z` for published tag + ancestor check) |
+| `make fastrelease-plan` | Preview topological layers and `2+3+2` tag push batches (`FASTRELEASE_VERSION=auto` or `vX.Y.Z`) |
+| `make fastrelease-status` | Read-only tag/commit status preview |
+| `make fastrelease-prefetch GO=/path/to/go1.25.0` | Explicitly warm external + baseline module caches (`--network`) |
+| `make fastrelease-candidate GO=/path/to/go1.25.0` | Offline independent consumer verification across 7/7 SDK fixtures |
+| `make fastrelease-verify VERSION=vX.Y.Z GO=/path/to/go1.25.0` | Published proxy + SumDB + direct VCS provenance check |
+| `make fastrelease-api-check FASTRELEASE_API_GO=/path/to/go1.27.5` | Frozen public Go API compatibility check against `latest` (`next-minor` / `next-patch`, requires Go 1.26+) |
+| `make release-check GO=/path/to/go1.25.0` | Root dependency purity and reverse-dependency checks + `fastrelease-check` + `fastrelease-candidate` |
+| `make module-matrix` | Print module inventory JSON via `fastrelease modules` |
+| `python3 -B tools/assert_tests.py FILE SUITE [SUITE/CASE ...]` | Require named test execution and passing evidence from Go JSON |
+| `make test-tools` | Run unit tests for `assert_tests.py` |
 
-The candidate defaults to frozen HEAD; `--ref SHA` selects a different commit
-and `--worktree` explicitly selects local changes. Candidate archives and
-synthetic sums stay in temporary directories. Published verification uses real
-public Go proxy and checksum database downloads for the independent race test,
-then fresh direct downloads of the exact same-repository SDK versions for
-source provenance and matching checksums. Each SDK uses the fixture from its
-immutable tag; `--target all` discovers the SDK inventory from the root tag,
-not the current checkout. All exact version tags must be available locally.
+The [CI](../.github/workflows/ci.yml) and [tag verification](../.github/workflows/verify-sdk-tags.yml) workflows use the upstream installer Action. They pin its full commit SHA separately from the release version and platform archive SHA-256. The Action runs `get.sh` and exports the verified executable path as `FASTRELEASE`. To upgrade, update all three pins in both workflows. Do not copy the installer here.
 
-The release planner does not tag, push, or create GitHub Releases. Explicit
-`--remote origin` checks existing references on a configured remote. A missing
-remote or failed query is not proof of absence. See [release workflow](../docs/releasing.md).
+FastRelease owns the generic read-only release checks. The live Redis/PostgreSQL/MySQL tests, FastUI contract checks and their evidence stay in FastIAM. Keep the seven consumer fixtures at their committed paths: historical tags must be verified against their own fixtures. See the [release workflow](../docs/releasing.md) for the older-tag policy override.

@@ -1,9 +1,12 @@
 name: Verify SDK Tags
-run-name: Verify SDK ${{ inputs.version }}
+run-name: Verify SDK ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
 
-# GitHub does not create push workflows when more than three tags are pushed
-# together. Verify existing immutable SDK tags without modifying any ref.
+# Verify exact pushed SDK tags (`v*`, `**/v*`) and provide read-only manual
+# verification for full version cohorts (GitHub does not create push workflows
+# when more than three tags are pushed together).
 on:
+  push:
+    tags: ['v*', '**/v*']
   workflow_dispatch:
     inputs:
       version:
@@ -14,26 +17,60 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GOWORK: "off"
+  GOTOOLCHAIN: local
+
 jobs:
   verify-sdk-tags:
-    name: Verify exact SDK tags and public consumers
+    name: Verify exact SDK tags and public consumers (fastrelease v0.1.3)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.25.0'
           cache: false
-      - name: Check all SDK tag closures and actual independent consumers
-        shell: bash
+      - name: Install fastrelease v0.1.3 (verified SHA-256)
+        uses: fastabc/fastrelease@bcd6d035296ed60a36f1e5d71151cefa520728c5
+        with:
+          version: v0.1.3
+          sha256: 93bcff7da96ea86989b27a24d23d0e8a5a9d37a4a9256e4e7d491bf5dc3f6e6b
+      - name: Verify pushed SDK tag and published consumer closure
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify "refs/tags/${GITHUB_REF_NAME}^{commit}")" = "$GITHUB_SHA"
+          "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json --ref "refs/tags/$GITHUB_REF_NAME" --tag "$GITHUB_REF_NAME"
+          "$FASTRELEASE" verify --repo . --policy-path tools/release-policy.json --tag "$GITHUB_REF_NAME" --published --network --trust-fixtures --go "$(command -v go)"
+          "$FASTRELEASE" status --repo . --policy-path tools/release-policy.json --ref "refs/tags/$GITHUB_REF_NAME" --tag "$GITHUB_REF_NAME" --remote-readback
+      - name: Verify full published SDK tag cohort
+        if: github.event_name == 'workflow_dispatch'
         env:
           SDK_VERSION: ${{ inputs.version }}
-          GOTOOLCHAIN: local
-          GOWORK: 'off'
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: python3 -B tools/iam.py candidate --target all --version "$SDK_VERSION" --published
+        run: |
+          set -euo pipefail
+          if [[ ! "$SDK_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "invalid SDK version: $SDK_VERSION" >&2
+            exit 1
+          fi
+          policy_ref_args=()
+          if ! git cat-file -e "refs/tags/${SDK_VERSION}:tools/release-policy.json" 2>/dev/null; then
+            policy_ref_args=(--policy-ref HEAD)
+          fi
+          "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" --published --version "$SDK_VERSION"
+          "$FASTRELEASE" verify --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" --version "$SDK_VERSION" --published --network --trust-fixtures --go "$(command -v go)"
+          "$FASTRELEASE" status --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" --version "$SDK_VERSION" --remote-readback

@@ -206,9 +206,9 @@ SQL 适配器也支持 MariaDB、TiDB 方言，实际部署仍需对应环境验
 ## 开发与发版
 
 ```sh
-make test-all check-contracts
-make test-tools check-release-manifests
-make test-release-dryrun
+make test-all check-contracts test-tools
+# 通过 fastrelease 执行离线只读发版门禁（需安装 fastrelease，不创建标签或发布）
+make release-check GO=/path/to/go1.25.0
 ```
 
 详见 [维护工具](tools/README.md)、[发版流程](docs/releasing.zh.md)、

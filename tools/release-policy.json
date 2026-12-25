@@ -1,0 +1,51 @@
+{
+  "module": "github.com/fastabc/fastiam",
+  "roles": {
+    ".": "sdk",
+    "api/gen/authzv1": "sdk",
+    "coord/redis": "sdk",
+    "hasher/argon2": "sdk",
+    "pdp/grpcpdp": "sdk",
+    "sdk/pdpclient": "sdk",
+    "store/gorm": "sdk",
+    "store/gorm/internal/integrationtest": "test",
+    "store/gorm/internal/sqlitetest": "test"
+  },
+  "fixtures": {
+    ".": "tools/testdata/root_test.go",
+    "api/gen/authzv1": "tools/testdata/proto_test.go",
+    "coord/redis": "tools/testdata/redis_test.go",
+    "hasher/argon2": "tools/testdata/argon2_test.go",
+    "pdp/grpcpdp": "tools/testdata/grpcpdp_test.go",
+    "sdk/pdpclient": "tools/testdata/pdpclient_test.go",
+    "store/gorm": "tools/testdata/gorm_test.go"
+  },
+  "root_requires": [
+    "github.com/fastabc/fastkit"
+  ],
+  "exact_dependencies": {
+    "api/gen/authzv1": [],
+    "sdk/pdpclient": [
+      "api/gen/authzv1"
+    ]
+  },
+  "forbid_dependencies": {
+    "pdp/grpcpdp": [
+      "sdk/pdpclient"
+    ]
+  },
+  "forbid_requires": {
+    "store/gorm": [
+      "github.com/glebarez/go-sqlite",
+      "github.com/glebarez/sqlite",
+      "github.com/go-sql-driver/mysql",
+      "github.com/jackc/pgx/v5",
+      "github.com/lib/pq",
+      "github.com/mattn/go-sqlite3",
+      "gorm.io/driver/mysql",
+      "gorm.io/driver/postgres",
+      "gorm.io/driver/sqlite",
+      "modernc.org/sqlite"
+    ]
+  }
+}
