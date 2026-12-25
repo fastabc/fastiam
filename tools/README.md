@@ -1,8 +1,8 @@
-# FastIAM release policy and test evidence tools
+# FastIAM release policy and maintenance tools
 
-Use Go 1.25.0 or newer, `fastrelease` v0.1.3 (for read-only release gates), and
-Python 3 (for Go test JSON evidence verification). Invoke commands from the
-repository root.
+Use Go 1.25.0 or newer, `fastrelease` v0.1.5 (for read-only release gates), and
+Python 3 (for Go test JSON evidence and Markdown link checks). Invoke commands
+from the repository root.
 
 ## Contents
 
@@ -14,23 +14,56 @@ repository root.
 - [assert_tests.py](assert_tests.py) — verifies `go test -json` logs to ensure
   named suites and subtests actually ran and passed without skips (used by
   `make check-contracts` and live Redis/PostgreSQL/MySQL CI gates).
+- [check-imports.go](check-imports.go) — parses non-test Go files across all
+  platforms and build tags to reject cross-module `/internal/` imports and
+  verify module path prefixes.
+- [doc_links.py](doc_links.py) — validates local file links and GitHub-style
+  Markdown heading anchors across tracked and unignored Markdown files
+  (excluding `docs/archive/**`).
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
+| `make check` | Run `check-zero-deps`, `check-no-reverse-deps`, `check-imports`, `check-contracts`, `tidy-check`, `docs-check`, and `test-tools` |
+| `make check-imports` | Reject cross-module `/internal/` imports and module path mismatches across all build tags |
+| `make tidy-check` | Verify `go mod tidy -diff` across the root and all submodules without mutating manifests |
+| `make docs-check` | Validate local Markdown links and heading anchors via `tools/doc_links.py` |
+| `make tools-check` | Compile Python scripts in memory and lint GitHub workflows with `actionlint` |
+| `make test-tools` | Run unit tests for `assert_tests.py`, `doc_links.py`, and `check-imports.go` |
 | `make fastrelease-check` | Development check (`RELEASE_CHECK=1 VERSION=vX.Y.Z` for strict; `PUBLISHED=1 VERSION=vX.Y.Z` for published tag + ancestor check) |
 | `make fastrelease-plan` | Preview topological layers and `2+3+2` tag push batches (`FASTRELEASE_VERSION=auto` or `vX.Y.Z`) |
 | `make fastrelease-status` | Read-only tag/commit status preview |
-| `make fastrelease-prefetch GO=/path/to/go1.25.0` | Explicitly warm external + baseline module caches (`--network`) |
-| `make fastrelease-candidate GO=/path/to/go1.25.0` | Offline independent consumer verification across 7/7 SDK fixtures |
-| `make fastrelease-verify VERSION=vX.Y.Z GO=/path/to/go1.25.0` | Published proxy + SumDB + direct VCS provenance check |
-| `make fastrelease-api-check FASTRELEASE_API_GO=/path/to/go1.27.5` | Frozen public Go API compatibility check against `latest` (`next-minor` / `next-patch`, requires Go 1.26+) |
-| `make release-check GO=/path/to/go1.25.0` | Root dependency purity and reverse-dependency checks + `fastrelease-check` + `fastrelease-candidate` |
-| `make module-matrix` | Print module inventory JSON via `fastrelease modules` |
+| `make fastrelease-prefetch GO=/path/to/go1.25.0` | Warm external caches for SDKs matching `--go` (`--match-go`, or override via `RELEASE_TARGET`; set `FASTRELEASE_EVIDENCE` to record public SumDB evidence and `FASTRELEASE_BASE` to warm a baseline tag) |
+| `make fastrelease-candidate GO=/path/to/go1.25.0` | Offline independent consumer verification for matching SDKs (`--match-go`, or `RELEASE_TARGET=all`; pass `FASTRELEASE_EVIDENCE` + `FASTRELEASE_EVIDENCE_SHA256` to supply authenticated external checksum evidence) |
+| `make fastrelease-verify VERSION=vX.Y.Z GO=/path/to/go1.25.0` | Published proxy + SumDB + direct VCS provenance check (`--match-go`, or override via `RELEASE_TARGET`) |
+| `make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_API_GO=/path/to/go1.27.5` | Concurrent offline public Go API compatibility check against `latest` (`next-minor` / `next-patch`, requires Go 1.26+; optional `API_SKIP_PIN_ONLY=1`, `API_JOBS=N`, `FASTRELEASE_APIDIFF=/path/to/apidiff`) |
+| `make release-check GO=/path/to/go1.25.0` | Root dependency purity, reverse-dependency and import checks + `fastrelease-check` + `fastrelease-candidate` |
+| `make module-matrix` | Print module inventory and Go floors JSON via `fastrelease modules` |
 | `python3 -B tools/assert_tests.py FILE SUITE [SUITE/CASE ...]` | Require named test execution and passing evidence from Go JSON |
-| `make test-tools` | Run unit tests for `assert_tests.py` |
 
-The [CI](../.github/workflows/ci.yml) and [tag verification](../.github/workflows/verify-sdk-tags.yml) workflows use the upstream installer Action. They pin its full commit SHA separately from the release version and platform archive SHA-256. The Action runs `get.sh` and exports the verified executable path as `FASTRELEASE`. To upgrade, update all three pins in both workflows. Do not copy the installer here.
+## CI integration and external evidence
 
-FastRelease owns the generic read-only release checks. The live Redis/PostgreSQL/MySQL tests, FastUI contract checks and their evidence stay in FastIAM. Keep the seven consumer fixtures at their committed paths: historical tags must be verified against their own fixtures. See the [release workflow](../docs/releasing.md) for the older-tag policy override.
+The [CI](../.github/workflows/ci.yml) and
+[tag verification](../.github/workflows/verify-sdk-tags.yml) workflows use the
+upstream installer Action pinned to its full commit SHA alongside an
+independent platform archive SHA-256 (`v0.1.5`). The Action runs `get.sh` and
+exports the verified executable path as `FASTRELEASE`. To upgrade, update all
+three pins in both workflows. Do not copy the installer here.
+
+CI splits release gates into dedicated jobs:
+
+- `modules` discovers distinct SDK Go floors from `go.mod` via `fastrelease modules` without installing Go.
+- `release-gates` runs toolchain-free `fastrelease check`, `plan`, and `status`.
+- `checks` runs `make check` and `make tools-check` (`actionlint`).
+- `fastrelease` runs once per discovered SDK Go floor, acquiring authenticated external checksum evidence into a private directory (`make fastrelease-prefetch`) and passing its trusted `evidence_sha256` to the offline `make fastrelease-candidate` step.
+- `api-check` runs independently in parallel on Go 1.27.5 in full lossless mode (`make fastrelease-api-check API_PREFETCH=1`).
+- [verify-sdk-tags.yml](../.github/workflows/verify-sdk-tags.yml) checks pushed tags or manual cohorts toolchain-free first, discovers each target's exact Go floor at its tagged commit, and verifies published consumers per Go floor with `cache: false`.
+
+FastRelease owns the generic read-only release checks. FastIAM uses staged
+dependency-order publishing (not `same_commit`), so `prepare-checksums` is not
+used and historical staged tag cohorts are verified without candidate evidence.
+Live Redis/PostgreSQL/MySQL tests, FastUI contract checks, and repository checks
+stay in FastIAM. Keep the seven consumer fixtures at their committed paths:
+historical tags must be verified against their own fixtures. See the
+[release workflow](../docs/releasing.md) for the older-tag policy override.

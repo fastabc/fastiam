@@ -3,23 +3,43 @@
 FastIAM 有 7 个可发布的 Go 模块；内部集成测试模块不打标签。
 只读清单校验、独立候选/公开消费者验证、API 兼容性检查及发版预览统一通过
 `fastrelease` 与 [tools/release-policy.json](../tools/release-policy.json)
-执行（参见 [tools/README.md](../tools/README.md)）。门禁使用 **FastRelease v0.1.3**。两份 CI 工作流都用完整提交 SHA 锁定安装器 Action，并独立固定对应平台归档的 SHA-256。本地把该版本加入 `PATH`，或给 Make 传 `FASTRELEASE=/绝对路径/fastrelease`。
+执行（参见 [tools/README.md](../tools/README.md)）。门禁使用 **FastRelease v0.1.5**。两份 CI 工作流都用完整提交 SHA 锁定安装器 Action，并独立固定对应平台归档的 SHA-256。本地把该版本加入 `PATH`，或给 Make 传 `FASTRELEASE=/绝对路径/fastrelease`。
 
 ## 1. 候选验收
 
 ```sh
-make test-tools test-all check-contracts
+make test-all check tools-check
 make fastrelease-check fastrelease-plan fastrelease-status
-make fastrelease-prefetch GO=/path/to/go1.25.0
-make fastrelease-candidate GO=/path/to/go1.25.0
-make fastrelease-api-check FASTRELEASE_API_GO=/path/to/go1.27.5
 ```
+
+按 `make module-matrix` 输出的各 SDK 最低 Go 版本（当前为 Go 1.25.0），先预热外部缓存再执行离线独立消费者验收。如需携带经公开 SumDB 认证的外部依赖证据，将证据文件保存在私有临时目录，并将可信 `prefetch` 报告中的 `evidence_sha256` 传给同提交、同策略、同版本、同目标、同 Go 工具链的离线 `candidate`：
+
+```sh
+evidence_dir="$(mktemp -d)"
+export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
+report="$(make fastrelease-prefetch GO=/path/to/go1.25.0)"
+digest="$(printf '%s' "$report" | jq -er '.evidence_sha256')"
+make fastrelease-candidate GO=/path/to/go1.25.0 FASTRELEASE_EVIDENCE_SHA256="$digest"
+rm -rf "$evidence_dir"
+unset FASTRELEASE_EVIDENCE
+```
+
+使用 Go 1.26+（CI 独立并行作业使用 Go 1.27.5 无损全量模式）执行公开 API 兼容性检查：
+
+```sh
+make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_API_GO=/path/to/go1.27.5
+```
+
+仅当本地快速迭代且子模块只变更同仓依赖版本钉住时，可追加 `API_SKIP_PIN_ONLY=1`；CI 门禁始终运行无损全量比对。
 
 冻结签名候选提交，维护 CHANGELOG 唯一的 `## [vX.Y.Z]` 版本节。
 通过原生系统和 Go 版本矩阵，并确认 PostgreSQL、MySQL、Redis 真实集成测试。
 临时候选代理仅验证独立消费，不代表公开版本已可下载。
 
 ## 2. 按依赖拓扑发版
+
+FastIAM 按模块依赖 DAG 分阶段发版（不声明 `same_commit`），因此不适用
+`fastrelease prepare-checksums`，也不对历史分阶段标签集合套用候选 evidence。
 
 1. 先发布根模块 `vX.Y.Z` 和 wire 模块 `api/gen/authzv1/vX.Y.Z`，
    两者不依赖同仓其他模块，分别校验目标。
@@ -55,7 +75,7 @@ make fastrelease-verify RELEASE_TARGET=. VERSION=v0.2.0 GO=/path/to/go1.25.0
 对于 `v0.2.0` 这类早于策略文件的旧标签，在已审核的检出版本中执行上述两条 Make 命令时增加 `FASTRELEASE_POLICY_REF=HEAD`。只借用策略，模块源码与独立消费者 fixture 仍来自原标签。手动运行 **Verify SDK Tags** 时，仅在旧标签缺少策略文件时才这样处理，不需要重打旧标签。
 
 **Verify SDK Tags** 工作流会在标签推送（`v*`、`**/v*`）时自动执行单标签校验，
-并支持手动按版本号执行全量 `fastrelease` 复验。标签对应源代码提交的原生矩阵和集成测试证据仍必须具备。
+并支持手动按版本号执行全量 `fastrelease` 复验。该工作流先在无 Go 工具链作业中完成清单检查、远端回读与各标签精确 Go 基线发现，再按 Go 基线以 `cache: false` 独立验证公开消费者。标签对应源代码提交的原生矩阵和集成测试证据仍必须具备。
 任何门禁失败即停止对应发版步骤，不能把跳过的测试当作通过。`fastrelease` 为只读工具，不自动修改引用或发布。
 
 ## 3. GitHub Release

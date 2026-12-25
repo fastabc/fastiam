@@ -1,7 +1,9 @@
 .DEFAULT_GOAL := test-root
-.PHONY: check-zero-deps check-no-reverse-deps check-contracts release-check \
+.PHONY: help check check-zero-deps check-no-reverse-deps check-imports check-contracts \
+	docs-check tools-check tidy-check release-check \
 	vet-all test-root test-submodules test-all tidy test-tools module-matrix \
-	fastrelease-check fastrelease-plan fastrelease-status fastrelease-prefetch fastrelease-candidate fastrelease-verify fastrelease-api-check
+	fastrelease-check fastrelease-plan fastrelease-status fastrelease-prefetch \
+	fastrelease-candidate fastrelease-verify fastrelease-api-check
 
 GO ?= go
 PYTHON ?= python3
@@ -13,13 +15,23 @@ FASTRELEASE ?= fastrelease
 FASTRELEASE_POLICY_PATH ?= tools/release-policy.json
 FASTRELEASE_POLICY_REF ?=
 FASTRELEASE_VERSION ?= auto
+FASTRELEASE_BASE ?=
 FASTRELEASE_BASE_VERSION ?= latest
 FASTRELEASE_API_VERSION ?= next-minor
 FASTRELEASE_API_GO ?= $(GO)
+FASTRELEASE_APIDIFF ?=
+FASTRELEASE_EVIDENCE ?=
+FASTRELEASE_EVIDENCE_SHA256 ?=
+API_PREFETCH ?= 0
+API_SKIP_PIN_ONLY ?= 0
+API_JOBS ?= 0
 GOENV = GOWORK=off GOPRIVATE="$(GOPRIVATE)" GOPROXY="$(GOPROXY)" GOTOOLCHAIN=local
 GORUN = $(GOENV) "$(GO)"
 ASSERT_TESTS = PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B tools/assert_tests.py
 SUBMODULES := $(sort $(patsubst %/go.mod,%,$(wildcard */go.mod */*/go.mod */*/*/go.mod */*/*/*/go.mod)))
+
+help:
+	@cat tools/README.md
 
 check-zero-deps:
 	@set -eu; \
@@ -35,6 +47,9 @@ check-no-reverse-deps:
 	if printf '%s\n' "$$deps" | grep -E '^github\.com/fastabc/(fastmesh|fastworkq|fastui|fastcert|fastdash|fastgate)(/|$$)'; then \
 		echo "ERROR: forbidden reverse dependency" >&2; exit 1; fi
 
+check-imports:
+	$(GORUN) run tools/check-imports.go
+
 check-contracts:
 	$(GORUN) vet -mod=readonly ./httpapi/identity/testdata/fastui
 	$(GORUN) build -mod=readonly -o /dev/null ./httpapi/identity/testdata/fastui
@@ -45,8 +60,21 @@ check-contracts:
 	$(GORUN) test -mod=readonly -race -count=1 -json ./httpapi/identity -run '^TestMeResponseContract$$' > "$$log"; \
 	$(ASSERT_TESTS) "$$log" TestMeResponseContract
 
+docs-check:
+	PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B tools/doc_links.py
+
+tools-check:
+	PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B -c 'import pathlib; [compile(p.read_bytes(), str(p), "exec") for p in sorted(pathlib.Path("tools").glob("**/*.py"))]'
+	actionlint
+
+tidy-check:
+	@set -eu; test -n "$(SUBMODULES)"; \
+	for mod in . $(SUBMODULES); do echo "=== tidy-check $$mod ==="; $(GORUN) -C "$$mod" mod tidy -diff; done
+
+check: check-zero-deps check-no-reverse-deps check-imports check-contracts tidy-check docs-check test-tools
+
 # Read-only release gates via fastrelease (reads committed policy via --policy-path).
-release-check: check-zero-deps check-no-reverse-deps fastrelease-check fastrelease-candidate
+release-check: check-zero-deps check-no-reverse-deps check-imports fastrelease-check fastrelease-candidate
 
 fastrelease-check:
 	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
@@ -67,26 +95,44 @@ fastrelease-status:
 fastrelease-prefetch:
 	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" prefetch --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
 		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
-		--base "$(FASTRELEASE_BASE_VERSION)" --network --go "$(GO)"
+		$(if $(FASTRELEASE_EVIDENCE),--version "$(FASTRELEASE_VERSION)" --evidence-out "$(FASTRELEASE_EVIDENCE)") \
+		$(if $(FASTRELEASE_BASE),--base "$(FASTRELEASE_BASE)") \
+		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--match-go) --network --go "$(GO)"
 
 fastrelease-candidate:
 	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" candidate --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
 		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
-		--version "$(FASTRELEASE_VERSION)" --target "$(or $(RELEASE_TARGET),all)" --trust-fixtures --go "$(GO)"
+		--version "$(FASTRELEASE_VERSION)" \
+		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--match-go) \
+		$(if $(FASTRELEASE_EVIDENCE),--evidence "$(FASTRELEASE_EVIDENCE)" --evidence-sha256 "$(FASTRELEASE_EVIDENCE_SHA256)") \
+		--trust-fixtures --go "$(GO)"
 
 fastrelease-verify:
 	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" verify --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
 		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
-		--version "$(VERSION)" --target "$(or $(RELEASE_TARGET),all)" --published --network --trust-fixtures --go "$(GO)"
+		--version "$(VERSION)" \
+		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--match-go) \
+		--published --network --trust-fixtures --go "$(GO)"
 
 fastrelease-api-check:
-	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" api-check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
+	@set -eu; \
+	if [ "$(API_PREFETCH)" = "1" ]; then \
+		GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" prefetch --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
+			$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
+			--base "$(FASTRELEASE_BASE_VERSION)" $(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--target all) \
+			--network --go "$(FASTRELEASE_API_GO)"; \
+	fi; \
+	GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" api-check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
 		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
 		--base "$(FASTRELEASE_BASE_VERSION)" --version "$(FASTRELEASE_API_VERSION)" \
-		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)") --trust-source --tool-network --go "$(FASTRELEASE_API_GO)"
+		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)") \
+		$(if $(filter-out 0,$(API_JOBS)),--jobs "$(API_JOBS)") \
+		$(if $(filter 1,$(API_SKIP_PIN_ONLY)),--skip-pin-only) \
+		$(if $(FASTRELEASE_APIDIFF),--apidiff "$(FASTRELEASE_APIDIFF)",--tool-network) \
+		--trust-source --go "$(FASTRELEASE_API_GO)"
 
 test-tools:
-	PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B -m unittest discover -s tools/tests -v
+	GO="$(GO)" PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B -m unittest discover -s tools/tests -v
 
 module-matrix:
 	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" modules --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)"

@@ -4,17 +4,45 @@ FastIAM has seven publishable Go modules; internal integration-test modules
 are never tagged. Read-only manifest checks, independent candidate/published
 consumer verification, API compatibility checks, and release previews run via
 `fastrelease` using [tools/release-policy.json](../tools/release-policy.json)
-(see [tools/README.md](../tools/README.md)). Use **FastRelease v0.1.3** for these gates. In CI, both workflows pin the installer Action to its full commit SHA and supply an independent SHA-256 for the runner’s release archive. Locally, put that version on `PATH` or pass `FASTRELEASE=/absolute/path/to/fastrelease` to Make.
+(see [tools/README.md](../tools/README.md)). Use **FastRelease v0.1.5** for
+these gates. In CI, both workflows pin the installer Action to its full commit
+SHA and supply an independent SHA-256 for the runner’s release archive. Locally,
+put that version on `PATH` or pass `FASTRELEASE=/absolute/path/to/fastrelease`
+to Make.
 
 ## 1. Qualify the candidate
 
 ```sh
-make test-tools test-all check-contracts
+make test-all check tools-check
 make fastrelease-check fastrelease-plan fastrelease-status
-make fastrelease-prefetch GO=/path/to/go1.25.0
-make fastrelease-candidate GO=/path/to/go1.25.0
-make fastrelease-api-check FASTRELEASE_API_GO=/path/to/go1.27.5
 ```
+
+For each distinct SDK Go floor reported by `make module-matrix` (currently
+Go 1.25.0), warm external caches and run offline consumer qualification. When
+passing authenticated external dependency evidence, keep the evidence file in a
+private directory and pass the `evidence_sha256` returned by the trusted
+prefetch report to the offline candidate step with the same commit, policy,
+version, target selection, and Go binary:
+
+```sh
+evidence_dir="$(mktemp -d)"
+export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
+report="$(make fastrelease-prefetch GO=/path/to/go1.25.0)"
+digest="$(printf '%s' "$report" | jq -er '.evidence_sha256')"
+make fastrelease-candidate GO=/path/to/go1.25.0 FASTRELEASE_EVIDENCE_SHA256="$digest"
+rm -rf "$evidence_dir"
+unset FASTRELEASE_EVIDENCE
+```
+
+Run public Go API compatibility checks with Go 1.26+ (CI uses Go 1.27.5 in
+full lossless mode via a standalone parallel job):
+
+```sh
+make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_API_GO=/path/to/go1.27.5
+```
+
+Pass `API_SKIP_PIN_ONLY=1` only for fast local iteration when satellites only
+bumped same-repository version pins; CI always runs the full lossless diff.
 
 Freeze a signed commit, maintain a unique `## [vX.Y.Z]` CHANGELOG section,
 verify the native OS/Go matrix and mandatory PostgreSQL, MySQL and Redis
@@ -22,6 +50,10 @@ integration evidence. Synthetic consumer archives qualify the candidate;
 they do not prove real published consumption.
 
 ## 2. Publish in dependency order
+
+FastIAM publishes in staged dependency order (without `same_commit`), so
+`fastrelease prepare-checksums` does not apply and historical staged tag cohorts
+are verified without candidate evidence.
 
 1. Root `vX.Y.Z` and wire module `api/gen/authzv1/vX.Y.Z` have no
    same-repository module requirements. Check each exact target independently.
@@ -58,13 +90,20 @@ After all tags exist, `make fastrelease-check PUBLISHED=1 VERSION=v0.2.0` and
 `make fastrelease-verify VERSION=v0.2.0 GO=/path/to/go1.25.0` validate the
 exact tagged closures, ancestry, and real independent public consumers using
 their committed fixtures and matching public-proxy and direct-source checksums.
-For older tags such as `v0.2.0` that predate the policy file, run those two Make commands from a reviewed checkout with `FASTRELEASE_POLICY_REF=HEAD`. Only the policy is borrowed; module source and consumer fixtures still come from the original tags. Manual **Verify SDK Tags** applies this fallback if the policy file is absent. Do not retag historical modules.
+For older tags such as `v0.2.0` that predate the policy file, run those two Make
+commands from a reviewed checkout with `FASTRELEASE_POLICY_REF=HEAD`. Only the
+policy is borrowed; module source and consumer fixtures still come from the
+original tags. Manual **Verify SDK Tags** applies this fallback if the policy
+file is absent. Do not retag historical modules.
 
 **Verify SDK Tags** runs `fastrelease` automatically on tag pushes
-(`v*`, `**/v*`) and manually for full published cohorts. Native and integration
-matrix evidence is still required for the tagged source commits. If any gate
-fails, stop the affected publication lane; do not report success from a skipped
-test. `fastrelease` is read-only and never modifies Git refs or releases.
+(`v*`, `**/v*`) and manually for full published cohorts. It runs toolchain-free
+manifest checks and remote readback first, discovers each target's exact Go
+floor from its tagged commit, and verifies public consumers with `cache: false`.
+Native and integration matrix evidence is still required for the tagged source
+commits. If any gate fails, stop the affected publication lane; do not report
+success from a skipped test. `fastrelease` is read-only and never modifies Git
+refs or releases.
 
 ## 3. GitHub release
 

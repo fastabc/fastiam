@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [master]
-  pull_request:
+  pull_request: {}
 
 permissions:
   contents: read
@@ -25,6 +25,66 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  modules:
+    name: module discovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sdk-floors: ${{ steps.inventory.outputs.sdk-floors }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+        with:
+          version: v0.1.5
+          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - name: Discover SDK Go floors
+        id: inventory
+        run: |
+          set -euo pipefail
+          inventory="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json)"
+          sdk_floors="$(jq -c '[.modules[] | select(.role == "sdk") | .go] | unique' <<<"$inventory")"
+          echo "sdk-floors=$sdk_floors" >> "$GITHUB_OUTPUT"
+
+  # check, plan and status read the frozen commit and need no Go toolchain.
+  release-gates:
+    name: fastrelease check / plan / status
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+        with:
+          version: v0.1.5
+          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - name: Run fastrelease check, plan, and status preview
+        run: |
+          set -euo pipefail
+          make fastrelease-check fastrelease-plan fastrelease-status
+
+  checks:
+    name: Checks (contracts, imports, tidy, docs, tools)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: '**/go.sum'
+      - name: Run repository, contract, tidy, docs, and tool tests
+        run: make check
+      - name: Install workflow checker
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Run Python syntax and workflow lint checks
+        run: make tools-check
+
   verify-native:
     name: Native (${{ matrix.os }}, Go ${{ matrix.go }})
     runs-on: ${{ matrix.os }}
@@ -57,9 +117,6 @@ jobs:
           }
       - name: Vet and race-test root + all submodules
         run: make test-all
-      - name: Verify native Identity contract, OpenAPI, and maintenance tools
-        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
-        run: make check-contracts test-tools
 
   integration-backends:
     name: Integration (Redis + Postgres + MySQL)
@@ -126,10 +183,43 @@ jobs:
           done
           python3 -B tools/assert_tests.py "$log" "${required[@]}"
 
+  # Qualify isolated SDK candidates once per declared SDK Go floor.
   fastrelease:
-    name: FastRelease Read-Only Gate (v0.1.3)
+    name: fastrelease candidate / go ${{ matrix.go }}
+    needs: modules
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ${{ fromJSON(needs.modules.outputs.sdk-floors) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: '**/go.sum'
+      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+        with:
+          version: v0.1.5
+          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - name: Prefetch external cache and run fastrelease candidate
+        run: |
+          set -euo pipefail
+          evidence_dir="$(mktemp -d)"
+          trap 'rm -rf "$evidence_dir"' EXIT
+          export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
+          report="$(make fastrelease-prefetch)"
+          digest="$(jq -er '.evidence_sha256' <<<"$report")"
+          make fastrelease-candidate FASTRELEASE_EVIDENCE_SHA256="$digest"
+
+  api-check:
+    name: api-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -138,24 +228,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.5'
-          cache: false
-      - name: Save Go 1.27 toolchain path for api-check
-        run: printf 'FASTRELEASE_API_GO=%s\n' "$(command -v go)" >> "$GITHUB_ENV"
-      - uses: actions/setup-go@v7
-        with:
-          go-version: '1.25.0'
           cache-dependency-path: '**/go.sum'
-      - name: Install fastrelease v0.1.3 (verified SHA-256)
-        uses: fastabc/fastrelease@bcd6d035296ed60a36f1e5d71151cefa520728c5
+      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
         with:
-          version: v0.1.3
-          sha256: 93bcff7da96ea86989b27a24d23d0e8a5a9d37a4a9256e4e7d491bf5dc3f6e6b
-      - name: Run fastrelease read-only gates
-        run: |
-          set -euo pipefail
-          "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json
-          "$FASTRELEASE" plan --repo . --policy-path tools/release-policy.json --version auto
-          "$FASTRELEASE" status --repo . --policy-path tools/release-policy.json --version auto
-          "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json --base latest --network --go "$(command -v go)"
-          "$FASTRELEASE" candidate --repo . --policy-path tools/release-policy.json --version auto --target all --trust-fixtures --go "$(command -v go)"
-          "$FASTRELEASE" api-check --repo . --policy-path tools/release-policy.json --base latest --version next-minor --trust-source --tool-network --go "$FASTRELEASE_API_GO"
+          version: v0.1.5
+          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - name: Check released API compatibility
+        run: make fastrelease-api-check API_PREFETCH=1
