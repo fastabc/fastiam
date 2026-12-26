@@ -10,8 +10,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Existing SDK version (e.g. v0.2.0)
+        description: Existing SDK version (e.g. v0.3.0)
         required: true
+        type: string
+      targets:
+        description: Space-separated SDK directories (blank verifies the full cohort)
+        required: false
         type: string
 
 permissions:
@@ -52,6 +56,7 @@ jobs:
         id: inspect
         env:
           SDK_VERSION: ${{ inputs.version }}
+          SDK_TARGETS: ${{ inputs.targets }}
         run: |
           set -euo pipefail
           policy_ref=""
@@ -70,9 +75,14 @@ jobs:
               policy_ref="HEAD"
               policy_ref_args=(--policy-ref HEAD)
             fi
-            check_report="$("$FASTRELEASE" check --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" --published --version "$SDK_VERSION")"
+            target_args=()
+            read -r -a requested_dirs <<<"$SDK_TARGETS"
+            for dir in "${requested_dirs[@]}"; do
+              target_args+=(--target "$dir")
+            done
+            check_report="$("$FASTRELEASE" check --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" --published --version "$SDK_VERSION" "${target_args[@]}")"
             printf '%s\n' "$check_report"
-            "$FASTRELEASE" status --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" --version "$SDK_VERSION" --remote-readback
+            "$FASTRELEASE" status --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" --version "$SDK_VERSION" "${target_args[@]}" --remote-readback
           fi
 
           # Group verified targets by the exact Go floor declared at each target's tagged commit.
@@ -121,15 +131,32 @@ jobs:
           if [[ -n "$POLICY_REF" ]]; then
             policy_ref_args=(--policy-ref "$POLICY_REF")
           fi
+          # The independent verifier consumes external artifacts from the Go
+          # cache, even with --network for the published module itself.
+          # Explicitly warm each selected target at its immutable tag; the
+          # public Go proxy and SumDB validate the external dependency closure.
+          # Never enable an Actions cache or copy synthetic candidate sums.
+          export GOPROXY=https://proxy.golang.org
+          export GOSUMDB=sum.golang.org GOPRIVATE='' GONOPROXY=none GONOSUMDB=''
+          read -r -a dirs <<<"$TARGETS"
+          target_args=()
+          for dir in "${dirs[@]}"; do
+            target_args+=(--target "$dir")
+            if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+              tag="$GITHUB_REF_NAME"
+            elif [[ "$dir" == "." ]]; then
+              tag="$SDK_VERSION"
+            else
+              tag="$dir/$SDK_VERSION"
+            fi
+            git rev-parse --verify "refs/tags/$tag^{commit}" >/dev/null
+            "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
+              --ref "refs/tags/$tag" --target "$dir" --network --go "$(command -v go)"
+          done
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
             "$FASTRELEASE" verify --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
               --tag "$GITHUB_REF_NAME" --published --network --trust-fixtures --go "$(command -v go)"
           else
-            read -r -a dirs <<<"$TARGETS"
-            target_args=()
-            for dir in "${dirs[@]}"; do
-              target_args+=(--target "$dir")
-            done
             "$FASTRELEASE" verify --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
               --version "$SDK_VERSION" "${target_args[@]}" --published --network --trust-fixtures --go "$(command -v go)"
           fi
