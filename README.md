@@ -48,16 +48,16 @@ vocabulary. The host owns business objects and resource relationships.
 
 ## Getting started
 
-This guide describes the v0.3.0 SDK cohort. The root uses FastKit v0.3.2
+This guide describes the v0.3.1 SDK cohort. The root uses FastKit v0.3.2
 while keeping Go 1.25.0 as its minimum. Pin the core module in your Go
 application after its version tag is published:
 
 ```sh
-go get github.com/fastabc/fastiam@v0.3.0
+go get github.com/fastabc/fastiam@v0.3.1
 ```
 
 Optional modules use the same version independently, for example
-`go get github.com/fastabc/fastiam/store/gorm@v0.3.0`.
+`go get github.com/fastabc/fastiam/store/gorm@v0.3.1`.
 Check the [published tags](https://github.com/fastabc/fastiam/tags) for each
 module before installing it; the independent SDK tags are published in dependency
 order, not simultaneously. See the [changelog](CHANGELOG.md#v030) for this

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/fastabc/fastiam/domain/authz"
 	"github.com/fastabc/fastiam/store"
 )
 
@@ -97,6 +98,22 @@ func (s *Store) writeOp(ctx context.Context, mode writeMode, fn func(store.Store
 	}
 	if len(changes) == 0 {
 		return rev, nil
+	}
+	// New KV stores start with a logical platform root in memstate. Persist
+	// that immutable root alongside the first actual write, instead of
+	// generating its timestamps with each authoritative snapshot decode.
+	// The same CAS transaction protects both initial root and other records.
+	rootKey := "scopes/" + authz.RootScopeID
+	if full := s.prefix + rootKey; baseVersions[full] == 0 {
+		raw, exists, err := encodeDirtyKey(draft, rootKey)
+		if err != nil {
+			return 0, err
+		}
+		if !exists {
+			return 0, errors.New("kv: platform root missing from committed state")
+		}
+		expected[full] = 0
+		changes[full] = raw
 	}
 	if err := s.backend.CommitCAS(ctx, s.prefix, expected, changes); err != nil {
 		return 0, err

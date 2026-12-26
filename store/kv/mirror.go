@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fastabc/fastiam/domain/authz"
 	"github.com/fastabc/fastiam/store/internal/memstate"
 )
 
@@ -249,18 +248,10 @@ func (s *Store) fullResyncLocked(ctx context.Context) (*memstate.State, map[stri
 
 func (s *Store) decodeSnapshot(entries []Entry) (*memstate.State, map[string]int64, int64, error) {
 	next := memstate.New()
-	hasExplicitScopes := false
-	for _, e := range entries {
-		rel := strings.TrimPrefix(e.Key, s.prefix)
-		if isOwnedRelKey(rel) && strings.HasPrefix(rel, "scopes/") {
-			hasExplicitScopes = true
-			break
-		}
-	}
-	if hasExplicitScopes {
-		next.Scopes = make(map[string]authz.ScopeNode)
-		next.ScopeDeletedEpoch = make(map[string]int64)
-	}
+	// The platform root is an immutable invariant of memstate, not optional
+	// tenant data. An explicit persisted root (if present) replaces the
+	// initial default via applySnapshotRecord below. Child scope records
+	// alone must never erase that required parent.
 
 	versions := make(map[string]int64, len(entries))
 	var maxVer int64

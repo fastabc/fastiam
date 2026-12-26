@@ -2,6 +2,20 @@
 
 All notable changes to `fastiam` are documented in this file.
 
+## [v0.3.1]
+
+### SDK
+
+- Preserve the immutable platform root when rebuilding an authoritative KV
+  snapshot containing child scopes. Persist the root with the first actual
+  change in the same CAS transaction, maintaining scope-tree and revision
+  invariants across independent storage readers and reopen. Verified with
+  remote-backend contract tests and FastMesh's real isolated etcd integration.
+- Verify published SDK tags with an explicit immutable-tag external artifact
+  prefetch. Pin full public API checks to the previous complete v0.3.0 cohort
+  throughout staged v0.3.1 publication; never select partially published tags
+  as a comparison baseline.
+
 ## [v0.3.0]
 
 ### SDK
