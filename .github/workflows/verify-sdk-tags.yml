@@ -17,6 +17,14 @@ on:
         description: Space-separated SDK directories (blank verifies the full cohort)
         required: false
         type: string
+      api_candidate:
+        description: Exact signed master commit for full staged API verification (optional)
+        required: false
+        type: string
+      api_baseline:
+        description: Explicit complete published SDK baseline for staged API verification
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -36,6 +44,7 @@ env:
 
 jobs:
   discover:
+    if: ${{ github.event_name == 'push' || (inputs.api_candidate == '' && inputs.api_baseline == '') }}
     name: Check tags and discover SDK Go floors
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -99,6 +108,7 @@ jobs:
           echo "policy-ref=$policy_ref" >> "$GITHUB_OUTPUT"
 
   verify-sdk-tags:
+    if: ${{ github.event_name == 'push' || (inputs.api_candidate == '' && inputs.api_baseline == '') }}
     name: Verify public consumers / go ${{ matrix.go }}
     needs: discover
     runs-on: ubuntu-latest
@@ -160,3 +170,72 @@ jobs:
             "$FASTRELEASE" verify --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
               --version "$SDK_VERSION" "${target_args[@]}" --published --network --trust-fixtures --go "$(command -v go)"
           fi
+
+
+
+  verify-staged-api:
+    name: Verify full staged public API compatibility
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.api_candidate != '' || inputs.api_baseline != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify requested candidate identity
+        env:
+          CANDIDATE: ${{ inputs.api_candidate }}
+          API_BASE: ${{ inputs.api_baseline }}
+          SDK_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          [[ "$API_BASE" =~ $semver && "$SDK_VERSION" =~ $semver ]]
+          test "$API_BASE" != "$SDK_VERSION"
+          test "$(git cat-file -t "$CANDIDATE")" = commit
+          git merge-base --is-ancestor "$CANDIDATE" refs/remotes/origin/master
+          gh api "repos/$GITHUB_REPOSITORY/commits/$CANDIDATE" \
+            --jq '{sha,verified:.commit.verification.verified,reason:.commit.verification.reason}' \
+            | jq -e --arg sha "$CANDIDATE" '.sha == $sha and .verified == true and .reason == "valid"'
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+        with:
+          version: v0.1.5
+          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - name: Check all SDKs against the complete published baseline
+        env:
+          CANDIDATE: ${{ inputs.api_candidate }}
+          API_BASE: ${{ inputs.api_baseline }}
+          SDK_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          export GOPROXY=https://proxy.golang.org
+          export GOSUMDB=sum.golang.org GOPRIVATE='' GONOPROXY=none GONOSUMDB=''
+          # The root tag of an in-progress staged release is not a complete
+          # API baseline. Explicitly verify the entire previous cohort and
+          # compare every SDK from the exact signed master candidate.
+          "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json \
+            --policy-ref "$CANDIDATE" --published --version "$API_BASE" --target all
+          "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json \
+            --ref "$CANDIDATE" --strict --version "$SDK_VERSION" --target all
+          "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json \
+            --ref "$CANDIDATE" --base "$API_BASE" --target all --network --go "$(command -v go)"
+          "$FASTRELEASE" api-check --repo . --policy-path tools/release-policy.json \
+            --ref "$CANDIDATE" --base "$API_BASE" --version "$SDK_VERSION" --target all \
+            --tool-network --trust-source --go "$(command -v go)" | tee api-report.json
+          expected="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json --ref "$CANDIDATE" \
+            | jq -c '[.modules[] | select(.role == "sdk") | .dir] | sort')"
+          jq -e --arg sha "$CANDIDATE" --arg base "$API_BASE" --arg version "$SDK_VERSION" --argjson expected "$expected" '
+            .scope == "frozen-public-go-api-native"
+            and .base_version == $base and .candidate_version == $version
+            and ([.results[].directory] | sort) == $expected
+            and all(.results[]; .candidate_commit == $sha and .compatible == true
+              and (.status == "checked" or .status == "unchanged"))
+            ' api-report.json
