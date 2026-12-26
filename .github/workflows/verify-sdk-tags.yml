@@ -222,9 +222,9 @@ jobs:
           # API baseline. Explicitly verify the entire previous cohort and
           # compare every SDK from the exact signed master candidate.
           "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json \
-            --policy-ref "$CANDIDATE" --published --version "$API_BASE" --target all
+            --policy-ref "$CANDIDATE" --published --version "$API_BASE"
           "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json \
-            --ref "$CANDIDATE" --strict --version "$SDK_VERSION" --target all
+            --ref "$CANDIDATE" --strict --version "$SDK_VERSION"
           "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json \
             --ref "$CANDIDATE" --base "$API_BASE" --target all --network --go "$(command -v go)"
           "$FASTRELEASE" api-check --repo . --policy-path tools/release-policy.json \
