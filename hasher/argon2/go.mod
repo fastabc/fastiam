@@ -3,7 +3,7 @@ module github.com/fastabc/fastiam/hasher/argon2
 go 1.25.0
 
 require (
-	github.com/fastabc/fastiam v0.3.0
+	github.com/fastabc/fastiam v0.3.1
 	golang.org/x/crypto v0.55.0
 )
 

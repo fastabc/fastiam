@@ -1,5 +1,5 @@
-github.com/fastabc/fastiam v0.3.0 h1:ujqUOj1MnsvrL1X8+bXxURlxemGtKFYH8Hf4za2bxk8=
-github.com/fastabc/fastiam v0.3.0/go.mod h1:fI75ndtnp9L1AVBx33Muof/MKjPQWNZSqbO/kyxKYLI=
+github.com/fastabc/fastiam v0.3.1 h1:vU1fLvu92GoUsCwTfkXRfXinld1uVXvWZl/U85ZBLYE=
+github.com/fastabc/fastiam v0.3.1/go.mod h1:fI75ndtnp9L1AVBx33Muof/MKjPQWNZSqbO/kyxKYLI=
 golang.org/x/crypto v0.55.0 h1:+KWHjbgOaAQ66dh/YlkZKHlz9ZUlq61AFirAR9ntP8M=
 golang.org/x/crypto v0.55.0/go.mod h1:uq0V9dE/fzQuJtbnL+2EhWOE63vo164FY8xqEnV9xis=
 golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
