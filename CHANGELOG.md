@@ -2,6 +2,57 @@
 
 All notable changes to `fastiam` are documented in this file.
 
+## [v0.3.0]
+
+### SDK
+
+- Adopt FastKit v0.3.2 in the root SDK and participating adapters. The Go
+  minimum remains 1.25.0; the root still requires only the standard library
+  and FastKit. The independent PDP client reuses FastKit bearer extraction
+  and bounded reads without importing the IAM server or optional FastKit
+  submodules.
+- Harden OAuth/LDAP account provisioning under concurrent callbacks: recheck
+  external-subject ownership and email conflicts transactionally, keep
+  duplicate provisioning idempotent, and preserve explicit linking policy.
+  GORM external-identity claims no longer overwrite another account's owner.
+- Respect provider metadata cache directives for OIDC Discovery and JWKS:
+  default 10 minutes, cap positive lifetimes at one hour, do not reuse
+  non-cacheable responses, and retain bounded refresh behavior for cached
+  JWKS. Harden login error handling and fail startup on invalid hasher/CSRF
+  configuration.
+- Make KV authorization-critical reads, snapshots and write/fence operations
+  consult the authoritative backend rather than a potentially delayed watch
+  mirror. Preserve indexed ordinary management reads and affected-key CAS;
+  improve consistent-snapshot decoding and watch synchronization. Tighten SQL
+  transaction rollback and TiDB snapshot handling.
+- Correct policy scope expansion for overlapping exact/inherited grants and
+  preserve independent scope-schema ownership; make runtime shutdown
+  idempotent and safe under concurrent calls. Fix Redis revision subscriber
+  high-water notifications.
+- Align native identity HTTP responses with their OpenAPI schemas, including
+  account/session metadata, step-up and MFA fields, and administrative
+  binding/grant vocabularies. Return policy-denied MFA disablement as
+  forbidden; round Retry-After delays up; use the HTTPS OAuth-link cookie
+  names consistently. Prevent a PDP authority from mutating a shared
+  forwarding route template; bound client response reads.
+- Adopt FastRelease v0.1.5 and staged independent SDK qualification.
+  Preserve release-tag immutability, validate public Go API compatibility,
+  and require explicit passing identity response and permission vocabulary
+  contract tests. Maintain the optional Redis, GORM, Argon2, wire and gRPC
+  module boundaries; internal integration-test modules remain unpublished.
+
+### Integration
+
+- Hosts embedding FastIAM should retain trusted proxy, shared persistent
+  storage and realm isolation boundaries. Custom distributed KV implementations
+  must provide authoritative reads, consistent List snapshots and atomic
+  key-set CAS; asynchronous Watch notifications are not proof of authorization.
+- FastUI remains a separate repository: the IAM plugin and shared authentication
+  UI consume the corrected contract, and are not published by this SDK release.
+- The v0.3.0 SDK cohort publishes seven Go modules in dependency order.
+  Only install module versions whose tags are publicly available. See the
+  [release procedure](docs/releasing.md) for exact independent verification.
+
 ## [v0.2.0]
 
 ### Development API changes before v0.2.0

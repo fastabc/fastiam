@@ -43,18 +43,28 @@ FastIAM 按模块依赖 DAG 分阶段发版（不声明 `same_commit`），因�
 
 1. 先发布根模块 `vX.Y.Z` 和 wire 模块 `api/gen/authzv1/vX.Y.Z`，
    两者不依赖同仓其他模块，分别校验目标。
-2. 确认上游版本真实可下载后，更新依赖模块 go.mod，删除本地 replace，
-   使用实际版本执行 tidy，重新验收并签名提交。
+2. 确认上游版本真实可下载后，更新依赖模块 go.mod，使用实际版本执行 tidy。
+   发布 SDK 的清单不允许本地 replace；内部测试专用 fixture 保留其有意设置的
+   本地替换。重新验收并签名提交。
 3. 再发布 `hasher/argon2`、`coord/redis`、`store/gorm`、
    `sdk/pdpclient` 与 `pdp/grpcpdp` 的目录前缀标签。
    实际模块清单、依赖闭包及分批顺序以 `fastrelease plan` 为准。
 
+根标签发布前一次性冻结中英文 README、CHANGELOG、发版说明和候选版本默认值；
+在该候选提交上验收根与 wire。发布后，才更新卫星模块所需的上游版本及校验和，
+通过公开 Go Proxy/SumDB 与直连源码验证实际已发布归档。临时候选归档的校验和
+不能写入提交。准备卫星模块时保持根归档不变，严禁重打根标签。
+
+v0.3.0 实际 DAG 按 2+3+2 分三批推送：根 + wire；Redis + Argon2 + gRPC
+服务端；PDP 客户端 + GORM。后两批同属一个依赖层；每批最多三个标签，并须等
+对应冻结候选与 CI 验收通过后才推送。
+
 以根模块为例，执行严格检查和只读状态预览：
 
 ```sh
-make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.2.0
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.0
 fastrelease status --repo . --policy-path tools/release-policy.json \
-  --version v0.2.0 --target . --remote-readback
+  --version v0.3.0 --target . --remote-readback
 ```
 
 若未配置远端，先经授权确认远端。检查候选提交、签名、现有引用与 CI 证据。
@@ -64,12 +74,12 @@ fastrelease status --repo . --policy-path tools/release-policy.json \
 不得删除或移动公开标签来重触发 CI。发布后验证真实独立消费者：
 
 ```sh
-make fastrelease-verify RELEASE_TARGET=. VERSION=v0.2.0 GO=/path/to/go1.25.0
+make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.0 GO=/path/to/go1.25.0
 ```
 
 子模块将目标 `.` 替换为相应目录。全部标签存在后，执行
-`make fastrelease-check PUBLISHED=1 VERSION=v0.2.0` 与
-`make fastrelease-verify VERSION=v0.2.0 GO=/path/to/go1.25.0`，按根版本标签枚举 SDK，
+`make fastrelease-check PUBLISHED=1 VERSION=v0.3.0` 与
+`make fastrelease-verify VERSION=v0.3.0 GO=/path/to/go1.25.0`，按根版本标签枚举 SDK，
 逐个验证准确的标签依赖闭包、祖先关系、标签内测试 fixture、公开代理独立消费及直连源码校验和一致性。
 
 对于 `v0.2.0` 这类早于策略文件的旧标签，在已审核的检出版本中执行上述两条 Make 命令时增加 `FASTRELEASE_POLICY_REF=HEAD`。只借用策略，模块源码与独立消费者 fixture 仍来自原标签。手动运行 **Verify SDK Tags** 时，仅在旧标签缺少策略文件时才这样处理，不需要重打旧标签。
@@ -85,7 +95,7 @@ make fastrelease-verify RELEASE_TARGET=. VERSION=v0.2.0 GO=/path/to/go1.25.0
 
 ```sh
 fastrelease publish --repo . --policy-path tools/release-policy.json \
-  --version v0.2.0 --remote-readback
+  --version v0.3.0 --remote-readback
 ```
 
 只有全部目标标签、真实消费者及准确标签 CI 均验证通过后，再创建 Release。

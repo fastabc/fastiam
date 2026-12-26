@@ -58,18 +58,33 @@ are verified without candidate evidence.
 1. Root `vX.Y.Z` and wire module `api/gen/authzv1/vX.Y.Z` have no
    same-repository module requirements. Check each exact target independently.
 2. After those versions are actually available, pin each dependent manifest
-   to the real upstream version, remove local replaces and tidy using real sums.
-   Verify the candidate and commit the manifest changes with a signature.
+   to the real upstream version and tidy using real sums. Published SDK
+   manifests must not contain local replaces; internal test-only fixtures
+   retain their intentional local replacements. Verify the candidate and
+   commit the manifest changes with a signature.
 3. Publish `hasher/argon2`, `coord/redis`, `store/gorm`,
    `sdk/pdpclient` and `pdp/grpcpdp` using their directory-prefixed tags.
    `fastrelease plan` is authoritative for ordering and dependency closures.
 
+Finalize the root README (both languages), CHANGELOG, release instructions
+and candidate defaults before publishing the root tag. Check the root and
+wire modules against this frozen commit. Only then update the dependent
+satellites' published upstream pins and checksums. Verify those exact public
+tag archives via Go proxy/SumDB and direct origin; never copy synthetic
+candidate checksums into a committed manifest. Preserve the root's archive
+while preparing the satellites: do not rewrite the root tag.
+
+For v0.3.0 the actual dependency graph yields three tag-push batches:
+root + wire; Redis + Argon2 + gRPC server; PDP client + GORM.
+The last two batches share the same dependency layer. Publish only after
+the corresponding freeze and CI pass; each batch has at most three tags.
+
 For each target (example: root), before any authorized Git operation:
 
 ```sh
-make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.2.0
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.0
 fastrelease status --repo . --policy-path tools/release-policy.json \
-  --version v0.2.0 --target . --remote-readback
+  --version v0.3.0 --target . --remote-readback
 ```
 
 Configure a verified remote first if none exists. Inspect the exact commit,
@@ -82,12 +97,12 @@ workflow was not triggered, use **Verify SDK Tags** with the existing version
 Once a tag is available, validate real downstream use:
 
 ```sh
-make fastrelease-verify RELEASE_TARGET=. VERSION=v0.2.0 GO=/path/to/go1.25.0
+make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.0 GO=/path/to/go1.25.0
 ```
 
 For a dependent module, replace `.` with its directory in the same commands.
-After all tags exist, `make fastrelease-check PUBLISHED=1 VERSION=v0.2.0` and
-`make fastrelease-verify VERSION=v0.2.0 GO=/path/to/go1.25.0` validate the
+After all tags exist, `make fastrelease-check PUBLISHED=1 VERSION=v0.3.0` and
+`make fastrelease-verify VERSION=v0.3.0 GO=/path/to/go1.25.0` validate the
 exact tagged closures, ancestry, and real independent public consumers using
 their committed fixtures and matching public-proxy and direct-source checksums.
 For older tags such as `v0.2.0` that predate the policy file, run those two Make
@@ -113,7 +128,7 @@ metadata read-only via:
 
 ```sh
 fastrelease publish --repo . --policy-path tools/release-policy.json \
-  --version v0.2.0 --remote-readback
+  --version v0.3.0 --remote-readback
 ```
 
 Create the release only after all intended tags, real consumers and exact-tag

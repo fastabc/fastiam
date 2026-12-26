@@ -47,15 +47,18 @@ FastIAM 是可嵌入的库，而非完整的独立后台应用。业务资源、
 
 ## 快速接入
 
-本文以 v0.2.0 SDK 为基准。在宿主 Go 项目中固定核心版本：
+本文以 v0.3.0 SDK 发版批次为基准，核心依赖 FastKit v0.3.2，最低 Go
+版本仍为 1.25.0。根模块对应的标签发布后，可在宿主 Go 项目中固定版本：
 
 ```sh
-go get github.com/fastabc/fastiam@v0.2.0
+go get github.com/fastabc/fastiam@v0.3.0
 ```
 
 可选模块独立安装并使用相同版本，例如
-`go get github.com/fastabc/fastiam/store/gorm@v0.2.0`。
-版本化安装使用对应已发布的 SDK 标签。
+`go get github.com/fastabc/fastiam/store/gorm@v0.3.0`。
+各 SDK 标签按依赖顺序分阶段发布，请先核对对应模块的
+[公开标签](https://github.com/fastabc/fastiam/tags)。本批次认证、存储、策略和 API
+契约变更见 [CHANGELOG](CHANGELOG.md#v030)。
 
 ### 单 Realm 接入
 
