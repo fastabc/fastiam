@@ -3,7 +3,7 @@ module github.com/fastabc/fastiam/store/gorm
 go 1.25.0
 
 require (
-	github.com/fastabc/fastiam v0.2.0
+	github.com/fastabc/fastiam v0.3.0
 	gorm.io/gorm v1.31.2
 )
 
