@@ -335,15 +335,7 @@ func (c *Coordinator) SubscribeRevisions(ctx context.Context, channel coord.Revi
 		c.hubs[channel] = hub
 		go c.runChannelHub(hubCtx, channel, hub)
 	}
-	hub.mu.Lock()
-	if initial > hub.last {
-		hub.last = initial
-	}
-	if hub.last > 0 {
-		sub <- hub.last
-	}
-	hub.subs[sub] = struct{}{}
-	hub.mu.Unlock()
+	hub.subscribe(sub, initial)
 	c.hubMu.Unlock()
 
 	go func() {
@@ -372,12 +364,25 @@ func (c *Coordinator) unsubscribe(channel coord.RevisionChannel, hub *channelHub
 	}
 }
 
-func (c *Coordinator) broadcastHub(hub *channelHub, rev int64) {
-	if rev <= 0 {
-		return
-	}
+func (hub *channelHub) subscribe(sub chan int64, initial int64) {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
+	// A new subscriber's initial GET can beat both Pub/Sub and the poller.
+	// Notify existing subscribers before advancing their shared high-water mark.
+	hub.advanceLocked(initial)
+	if hub.last > 0 {
+		sub <- hub.last
+	}
+	hub.subs[sub] = struct{}{}
+}
+
+func (hub *channelHub) broadcast(rev int64) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	hub.advanceLocked(rev)
+}
+
+func (hub *channelHub) advanceLocked(rev int64) {
 	if rev <= hub.last {
 		return
 	}
@@ -421,7 +426,7 @@ func (c *Coordinator) runChannelHub(ctx context.Context, channel coord.RevisionC
 				continue
 			}
 			if n, err := parseRevision(msg.Payload); err == nil {
-				c.broadcastHub(hub, n)
+				hub.broadcast(n)
 			}
 		case <-timer.C:
 			n, err := c.revision(ctx, channel)
@@ -435,7 +440,7 @@ func (c *Coordinator) runChannelHub(ctx context.Context, channel coord.RevisionC
 				continue
 			}
 			backoff = c.poll
-			c.broadcastHub(hub, n)
+			hub.broadcast(n)
 			timer.Reset(c.poll)
 		}
 	}

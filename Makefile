@@ -57,8 +57,8 @@ check-contracts:
 	$(PYTHON) -m json.tool api/openapi/v1/pdp.json > /dev/null
 	$(PYTHON) -m json.tool api/openapi/v1/admin.json > /dev/null
 	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
-	$(GORUN) test -mod=readonly -race -count=1 -json ./httpapi/identity -run '^TestMeResponseContract$$' > "$$log"; \
-	$(ASSERT_TESTS) "$$log" TestMeResponseContract
+	$(GORUN) test -mod=readonly -race -count=1 -json ./httpapi/identity > "$$log" || { cat "$$log" >&2; exit 1; }; \
+	$(ASSERT_TESTS) "$$log" TestMeResponseContract TestIdentityResponseSchemasMatchWireFields TestAdminBFFPolicyVocabulary
 
 docs-check:
 	PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B tools/doc_links.py

@@ -347,3 +347,25 @@ func TestGRPCClientCheckAndBatchCheck(t *testing.T) {
 		t.Fatalf("stale gRPC revision expected ErrUnavailable, got %v", err)
 	}
 }
+
+func TestHTTPResponseRequiresExplicitRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		suffix string
+		want   bool
+	}{
+		{"zero", `,"evaluated_revision":0`, true},
+		{"absent", "", false},
+		{"null", `,"evaluated_revision":null`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw httpCheckResponse
+			if err := json.Unmarshal([]byte(`{"decision":"DECISION_DENY","decision_id":"d1"`+tc.suffix+"}"), &raw); err != nil {
+				t.Fatal(err)
+			}
+			if got := verified(fromHTTPCheckResponse(raw), 0); got != tc.want {
+				t.Fatalf("verified=%v want=%v", got, tc.want)
+			}
+		})
+	}
+}

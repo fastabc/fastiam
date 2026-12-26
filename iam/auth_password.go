@@ -102,9 +102,7 @@ func (s *AuthService) Login(ctx context.Context, in domainid.LoginInput) (Sessio
 			_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, ident, ip, ua, "ldap", "invalid_credentials")
 			return SessionResult{}, ErrInvalidCredentials
 		}
-		if s.dummyPasswordHash != "" {
-			_ = s.hasher.Verify(in.Password, s.dummyPasswordHash)
-		}
+		_ = s.hasher.Verify(in.Password, s.dummyPasswordHash)
 		_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, ident, ip, ua, "password", "invalid_credentials")
 		return SessionResult{}, ErrInvalidCredentials
 	}

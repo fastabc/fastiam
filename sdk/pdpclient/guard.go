@@ -8,6 +8,7 @@ import (
 	"time"
 
 	pb "github.com/fastabc/fastiam/api/gen/authzv1"
+	"github.com/fastabc/fastkit/httpx"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -136,16 +137,7 @@ func fail(w http.ResponseWriter, err error) {
 }
 
 func query(o GuardOptions, r *http.Request) (*pb.CheckRequest, string, error) {
-	hs := r.Header.Values("Authorization")
-	if len(hs) != 1 {
-		return nil, "", ErrUnauthorized
-	}
-	raw := strings.TrimSpace(hs[0])
-	scheme, tok, ok := strings.Cut(raw, " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return nil, "", ErrUnauthorized
-	}
-	tok = strings.TrimSpace(tok)
+	tok := httpx.ExtractBearerToken(r)
 	if !validToken(tok) {
 		return nil, "", ErrUnauthorized
 	}

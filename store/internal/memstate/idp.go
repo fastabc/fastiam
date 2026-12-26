@@ -63,6 +63,12 @@ func (st *State) UpsertExternalIdentity(ext domainid.ExternalIdentity) error {
 		ext.CreatedAt = time.Now().UTC()
 	}
 	key := ExtIDHash(ext.RealmID, ext.ProviderID, ext.Issuer, ext.Subject)
+	if current, ok := st.ExtIDs[key]; ok {
+		if current.RealmID != ext.RealmID || current.ProviderID != ext.ProviderID || current.Issuer != ext.Issuer || current.Subject != ext.Subject || current.AccountID != ext.AccountID {
+			return domain.ErrConflict
+		}
+		ext.CreatedAt = current.CreatedAt
+	}
 	st.cowExtIDs()
 	st.ExtIDs[key] = ext
 	st.emit("ext_ids", key, false)

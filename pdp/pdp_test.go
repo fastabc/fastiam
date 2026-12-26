@@ -169,3 +169,45 @@ func TestPDPRealmIsolationRevisionLagAndForwardRoute(t *testing.T) {
 		t.Fatalf("expired cert expected 401, got %d", recExp.Code)
 	}
 }
+
+type recordingRouteAuthority struct{ values []string }
+
+func (a *recordingRouteAuthority) Evaluate(_ context.Context, _, _ string, checks []decision.CheckInput) ([]decision.Decision, int64, error) {
+	attrs := checks[0].ResourceAttributes
+	a.values = append(a.values, attrs["department"])
+	attrs["department"] = "request-local"
+	return []decision.Decision{decision.Allow}, 1, nil
+}
+
+func TestForwardRouteOwnsConfiguredAttributes(t *testing.T) {
+	const uri = "spiffe://example.test/ns/gw/sa/edge"
+	a := &recordingRouteAuthority{}
+	svc, err := pdp.New(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attributes := map[string]string{"department": "engineering"}
+	h, err := svc.Handler(decision.ForwardRoute{URI: uri, Method: "GET", Path: "/report", Target: decision.CheckInput{
+		ScopeID: "root", Permission: "app:doc.read", ResourceID: "report", ResourceType: "document", ResourceAttributes: attributes,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attributes["department"] = "next-config"
+	state := makeSPIFFEState(t, uri, time.Now().Add(time.Hour))
+	for range 2 {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/pdp/forward", nil)
+		req.TLS = state
+		req.Header.Set("Authorization", "Bearer subject")
+		req.Header.Set("X-Forwarded-Method", "GET")
+		req.Header.Set("X-Forwarded-Uri", "/report")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("forward status %d", rec.Code)
+		}
+	}
+	if len(a.values) != 2 || a.values[0] != "engineering" || a.values[1] != "engineering" {
+		t.Fatalf("configured attributes changed across evaluations: %v", a.values)
+	}
+}

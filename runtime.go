@@ -17,6 +17,7 @@ import (
 	"github.com/fastabc/fastiam/scope"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/lifecycle"
 )
 
 // Runtime bundles Store, Scope, Policy, Audit, Realms, IAM, Invitations, OIDC, and PDP services under one facade.
@@ -34,6 +35,7 @@ type Runtime struct {
 	scopeFn     func(context.Context) string
 	stopSync    context.CancelFunc
 	syncDone    <-chan struct{}
+	shutdown    lifecycle.Shutdown
 }
 
 // NewMultiRealm constructs a full multi-realm Runtime with optional host SPIs.
@@ -174,18 +176,18 @@ func NewSingleRealm(st store.Store, cfg SingleRealmConfig) (*Runtime, error) {
 		binding = fixedCookieBinding{name: cn}
 	}
 	rt, err := NewMultiRealm(st, MultiRealmConfig{
-		SigningKeyID:     cfg.SigningKeyID,
-		SigningSecret:    cfg.SigningSecret,
-		SecretBox:        cfg.SecretBox,
-		TokenPolicy:      cfg.TokenPolicy,
-		Hasher:           cfg.Hasher,
-		TOTPIssuer:       cfg.TOTPIssuer,
-		ScopeSchema:      schema,
-		SessionBinding:   binding,
-		ScopeFromContext: cfg.ScopeFromContext,
-		Tracer:           cfg.Tracer,
-		Constraints:      cfg.Constraints,
-		Permissions:      cfg.Permissions,
+		SigningKeyID:        cfg.SigningKeyID,
+		SigningSecret:       cfg.SigningSecret,
+		SecretBox:           cfg.SecretBox,
+		TokenPolicy:         cfg.TokenPolicy,
+		Hasher:              cfg.Hasher,
+		TOTPIssuer:          cfg.TOTPIssuer,
+		ScopeSchema:         schema,
+		SessionBinding:      binding,
+		ScopeFromContext:    cfg.ScopeFromContext,
+		Tracer:              cfg.Tracer,
+		Constraints:         cfg.Constraints,
+		Permissions:         cfg.Permissions,
 		Ephemeral:           cfg.Ephemeral,
 		Limiter:             cfg.Limiter,
 		RevisionBroadcaster: cfg.RevisionBroadcaster,
@@ -278,19 +280,24 @@ func (r *Runtime) RecordAudit(ctx context.Context, action, target string, p doma
 	})
 }
 
-// Close stops background revision synchronization and releases underlying store resources.
+// Close stops background revision synchronization before closing the underlying
+// store. Concurrent and repeated callers share the same cleanup and its result.
 func (r *Runtime) Close() error {
 	if r == nil {
 		return nil
 	}
-	if r.stopSync != nil {
-		r.stopSync()
-		if r.syncDone != nil {
-			<-r.syncDone
+	return r.shutdown.Wait(context.Background(), func(progress func(string)) error {
+		if r.stopSync != nil {
+			progress("revision sync")
+			r.stopSync()
+			if r.syncDone != nil {
+				<-r.syncDone
+			}
 		}
-	}
-	if r.Store == nil {
-		return nil
-	}
-	return r.Store.Close()
+		if r.Store == nil {
+			return nil
+		}
+		progress("store")
+		return r.Store.Close()
+	})
 }

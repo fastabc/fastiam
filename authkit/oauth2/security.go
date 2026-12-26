@@ -18,7 +18,6 @@ const (
 	defaultHTTPTimeout = 15 * time.Second
 	maxResponseBytes   = 1 << 20 // 1 MiB
 
-	minMetadataCacheTTL = 1 * time.Minute
 	maxMetadataCacheTTL = 1 * time.Hour
 	defaultMetadataTTL  = 10 * time.Minute
 	jwksRefreshCooldown = 10 * time.Second
@@ -147,27 +146,32 @@ func decodeJSONStrict(body []byte, dst any) error {
 }
 
 func cacheTTLFromHeaders(h http.Header) time.Duration {
-	cc := h.Get("Cache-Control")
-	if cc == "" {
-		return defaultMetadataTTL
-	}
-	for _, part := range strings.Split(cc, ",") {
-		part = strings.TrimSpace(part)
-		if strings.EqualFold(part, "no-store") || strings.EqualFold(part, "no-cache") {
-			return minMetadataCacheTTL
-		}
-		if k, v, ok := strings.Cut(part, "="); ok && strings.EqualFold(strings.TrimSpace(k), "max-age") {
-			if secs, err := strconv.ParseInt(strings.Trim(strings.TrimSpace(v), `"`), 10, 64); err == nil {
-				d := time.Duration(secs) * time.Second
-				if d < minMetadataCacheTTL {
-					return minMetadataCacheTTL
+	// A provider can request a lifetime shorter than our default, or forbid
+	// reuse entirely. Inspect every field line before deciding the lifetime.
+	ttl := maxMetadataCacheTTL
+	hasMaxAge := false
+	for _, line := range h.Values("Cache-Control") {
+		for part := range strings.SplitSeq(line, ",") {
+			key, val, _ := strings.Cut(part, "=")
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "no-store", "no-cache":
+				return 0
+			case "max-age":
+				v := strings.Trim(strings.TrimSpace(val), `"`)
+				secs, err := strconv.ParseUint(v, 10, 64)
+				if err != nil && !errors.Is(err, strconv.ErrRange) {
+					continue
 				}
-				if d > maxMetadataCacheTTL {
-					return maxMetadataCacheTTL
+				hasMaxAge = true
+				// Clamp in seconds first, avoiding time.Duration overflow.
+				if secs < uint64(ttl/time.Second) {
+					ttl = time.Duration(secs) * time.Second
 				}
-				return d
 			}
 		}
+	}
+	if hasMaxAge {
+		return ttl
 	}
 	return defaultMetadataTTL
 }

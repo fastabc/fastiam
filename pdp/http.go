@@ -2,6 +2,7 @@ package pdp
 
 import (
 	"errors"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
@@ -36,6 +37,7 @@ func (s *DecisionService) Handler(routes ...decision.ForwardRoute) (http.Handler
 		if _, found := forward[k]; found {
 			return nil, decision.ErrInvalid
 		}
+		r.Target.ResourceAttributes = maps.Clone(r.Target.ResourceAttributes)
 		forward[k] = r.Target
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +68,8 @@ func (s *DecisionService) Handler(routes ...decision.ForwardRoute) (http.Handler
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
+			// Each authority invocation owns its input; keep the route template immutable.
+			q.ResourceAttributes = maps.Clone(q.ResourceAttributes)
 			out, err := s.Check(r.Context(), uri, token, q)
 			if err != nil {
 				w.WriteHeader(statusFor(err))

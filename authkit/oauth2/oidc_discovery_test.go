@@ -9,8 +9,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -107,5 +109,53 @@ func TestDiscoverOIDCAndMultiAlgIDToken(t *testing.T) {
 	})
 	if prof, err := verifyIDTokenWithPolicy(context.Background(), nil, doc.JWKSURI, srv.URL, "client-1", "", edToken, now, false, true); err != nil || prof.Email != "u@example.test" || !prof.EmailVerified {
 		t.Fatalf("EdDSA VerifyIDToken: %+v err=%v", prof, err)
+	}
+}
+
+func TestMetadataCacheLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		parts []string
+		want  time.Duration
+	}{
+		{nil, defaultMetadataTTL},
+		{[]string{"max-age=0"}, 0},
+		{[]string{"max-age=30"}, 30 * time.Second},
+		{[]string{"max-age=3600, no-cache"}, 0},
+		{[]string{"max-age=3600", "NO-STORE"}, 0},
+		{[]string{"max-age=300", "max-age=60"}, time.Minute},
+		{[]string{"max-age=18446744073709551615"}, maxMetadataCacheTTL},
+	} {
+		h := http.Header{}
+		for _, part := range tc.parts {
+			h.Add("Cache-Control", part)
+		}
+		if got := cacheTTLFromHeaders(h); got != tc.want {
+			t.Errorf("%v: got %v, want %v", tc.parts, got, tc.want)
+		}
+	}
+}
+
+func TestMetadataNoStoreNotRetained(t *testing.T) {
+	const issuer = "https://oidc.example.test"
+	count := map[string]int{}
+	client := NewClient(WithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		p := r.URL.Path
+		count[p]++
+		body := `{"issuer":"https://oidc.example.test","authorization_endpoint":"https://oidc.example.test/auth","token_endpoint":"https://oidc.example.test/token","jwks_uri":"https://oidc.example.test/jwks"}`
+		if p == "/jwks" {
+			body = `{"keys":[]}`
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Cache-Control": {"max-age=600", "no-store"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}))
+	for range 2 {
+		if _, err := client.DiscoverOIDC(t.Context(), issuer); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, cached, err := client.getJWKSKeys(t.Context(), issuer+"/jwks", false); err != nil || cached {
+			t.Fatalf("jwks: cached=%v err=%v", cached, err)
+		}
+	}
+	if count["/.well-known/openid-configuration"] != 2 || count["/jwks"] != 2 || len(client.discoveryCache) != 0 || len(client.jwksCache) != 0 {
+		t.Fatalf("requests %v, cache entries discovery=%d jwks=%d", count, len(client.discoveryCache), len(client.jwksCache))
 	}
 }

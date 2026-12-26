@@ -70,6 +70,11 @@ type Store struct {
 
 	writeMu sync.Mutex
 
+	// Frozen, version-verified decode cache for authoritative backend Lists.
+	viewMu       sync.Mutex
+	view         *memstate.State
+	viewVersions map[string]int64
+
 	mirrorMu       sync.Mutex
 	mirror         *memstate.State
 	mirrorVersions map[string]int64
@@ -138,126 +143,6 @@ func (s *Store) readOp(ctx context.Context, fn func(store.Store) error) error {
 		return err
 	}
 	return fn(&kvTx{st: snap, readOnly: true})
-}
-
-type writeMode uint8
-
-const (
-	writeRegular writeMode = iota
-	writePolicyTx
-	writePolicyFence
-)
-
-func (s *Store) writeOp(ctx context.Context, mode writeMode, fn func(store.Store) error) (int64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if s.initErr != nil {
-		return 0, s.initErr
-	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	baseState, baseVersions, err := s.syncMirror(ctx)
-	if err != nil {
-		return 0, err
-	}
-
-	draft := baseState.CloneShallow()
-	dirty := make(map[string]bool)
-	hook := func(col, key string, deleted bool) {
-		dirty[col+"/"+key] = deleted
-	}
-	draft.SetChangeHook(hook)
-
-	var (
-		fenceDirty bool
-		txStore    *kvTx
-		rev        int64
-	)
-	switch mode {
-	case writePolicyTx:
-		base := draft.PolicyVersion
-		draft.PolicyVersion++
-		rev = draft.PolicyVersion
-		txStore = &kvTx{st: draft, fenceDirty: &fenceDirty, fenceBase: base, hasFence: true, onChange: hook}
-	case writePolicyFence:
-		base := draft.PolicyVersion
-		txStore = &kvTx{st: draft, fenceDirty: &fenceDirty, fenceBase: base, hasFence: true, onChange: hook}
-	default: // WithTx / single write
-		txStore = &kvTx{st: draft, onChange: hook}
-	}
-
-	if err := fn(txStore); err != nil {
-		return 0, err
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if mode == writePolicyFence && fenceDirty {
-		draft.PolicyVersion++
-		rev = draft.PolicyVersion
-	}
-	if draft.PolicyVersion < baseState.PolicyVersion {
-		return 0, errors.New("kv: policy revision decreased")
-	}
-
-	changes := make(map[string][]byte, len(dirty)+1)
-	expected := make(map[string]int64, len(dirty)+1)
-	for relKey := range dirty {
-		fullKey := s.prefix + relKey
-		expected[fullKey] = baseVersions[fullKey]
-		raw, exists, err := encodeDirtyKey(draft, relKey)
-		if err != nil {
-			return 0, err
-		}
-		if exists {
-			changes[fullKey] = raw
-		} else if baseVersions[fullKey] != 0 {
-			changes[fullKey] = nil
-		} else {
-			// Created and deleted within the same tx: nothing to commit.
-			delete(expected, fullKey)
-		}
-	}
-	if mode != writeRegular || draft.PolicyVersion != baseState.PolicyVersion {
-		if mode == writePolicyTx || draft.PolicyVersion != baseState.PolicyVersion || len(changes) > 0 {
-			expected[s.revKey()] = baseVersions[s.revKey()]
-		}
-		if draft.PolicyVersion != baseState.PolicyVersion {
-			changes[s.revKey()] = encodeRevision(draft.PolicyVersion)
-		}
-	}
-	if len(changes) == 0 {
-		return rev, nil
-	}
-	if err := s.backend.CommitCAS(ctx, s.prefix, expected, changes); err != nil {
-		return 0, err
-	}
-	// Drain our own committed Watch events immediately so the local mirror is fresh.
-	s.mirrorMu.Lock()
-	if s.mirrorSynced && s.mirrorWatch != nil {
-		_ = s.drainWatchLocked()
-	}
-	s.mirrorMu.Unlock()
-	return rev, nil
-}
-
-func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
-	_, err := s.writeOp(ctx, writeRegular, fn)
-	return err
-}
-
-func (s *Store) WithSnapshot(ctx context.Context, fn func(store.Store) error) error {
-	return s.readOp(ctx, fn)
-}
-
-func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (int64, error) {
-	return s.writeOp(ctx, writePolicyTx, fn)
-}
-
-func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error) (int64, error) {
-	return s.writeOp(ctx, writePolicyFence, fn)
 }
 
 func (s *Store) readRevision(ctx context.Context) (revision, cursor int64, err error) {
@@ -441,10 +326,6 @@ func (s *Store) CreateRealm(ctx context.Context, r domainid.Realm) error {
 	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateRealm(ctx, r) })
 	return err
 }
-func (s *Store) GetRealm(ctx context.Context, id string) (out domainid.Realm, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetRealm(ctx, id); return err })
-	return
-}
 func (s *Store) ListRealms(ctx context.Context) (out []domainid.Realm, err error) {
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.ListRealms(ctx); return err })
 	return
@@ -463,11 +344,11 @@ func (s *Store) CreateClient(ctx context.Context, c domainid.Client) error {
 	return err
 }
 func (s *Store) GetClient(ctx context.Context, realmID, id string) (out domainid.Client, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetClient(ctx, realmID, id); return err })
+	err = s.readAuthRecord(ctx, "clients/"+realmID+"/"+id, func(m store.Store) error { out, err = m.GetClient(ctx, realmID, id); return err })
 	return
 }
 func (s *Store) GetClientBySPIFFEURI(ctx context.Context, uri string) (out domainid.Client, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetClientBySPIFFEURI(ctx, uri); return err })
+	err = s.readAuthCollection(ctx, "clients", func(m store.Store) error { out, err = m.GetClientBySPIFFEURI(ctx, uri); return err })
 	return
 }
 func (s *Store) ListClients(ctx context.Context, realmID string) (out []domainid.Client, err error) {
@@ -496,7 +377,7 @@ func (s *Store) CreateOAuthAccessToken(ctx context.Context, t domainid.OAuthAcce
 	return err
 }
 func (s *Store) GetOAuthAccessToken(ctx context.Context, h string) (out domainid.OAuthAccessToken, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetOAuthAccessToken(ctx, h); return err })
+	err = s.readAuthRecord(ctx, "access_tokens/"+h, func(m store.Store) error { out, err = m.GetOAuthAccessToken(ctx, h); return err })
 	return
 }
 func (s *Store) RevokeOAuthAccessToken(ctx context.Context, h string) error {
@@ -509,11 +390,11 @@ func (s *Store) UpsertIdentityProvider(ctx context.Context, p domainid.IdentityP
 	return err
 }
 func (s *Store) GetIdentityProvider(ctx context.Context, realmID, id string) (out domainid.IdentityProvider, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetIdentityProvider(ctx, realmID, id); return err })
+	err = s.readAuthRecord(ctx, "idps/"+realmID+"/"+id, func(m store.Store) error { out, err = m.GetIdentityProvider(ctx, realmID, id); return err })
 	return
 }
 func (s *Store) ListIdentityProviders(ctx context.Context, realmID string) (out []domainid.IdentityProvider, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.ListIdentityProviders(ctx, realmID); return err })
+	err = s.readAuthCollection(ctx, "idps", func(m store.Store) error { out, err = m.ListIdentityProviders(ctx, realmID); return err })
 	return
 }
 func (s *Store) DeleteIdentityProvider(ctx context.Context, realmID, id string) error {
@@ -525,7 +406,7 @@ func (s *Store) UpsertExternalIdentity(ctx context.Context, ext domainid.Externa
 	return err
 }
 func (s *Store) GetExternalIdentity(ctx context.Context, r, p, i, sub string) (out domainid.ExternalIdentity, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetExternalIdentity(ctx, r, p, i, sub); return err })
+	err = s.readAuthRecord(ctx, "ext_ids/"+memstate.ExtIDHash(r, p, i, sub), func(m store.Store) error { out, err = m.GetExternalIdentity(ctx, r, p, i, sub); return err })
 	return
 }
 func (s *Store) ListExternalIdentitiesByAccount(ctx context.Context, r, accountID string) (out []domainid.ExternalIdentity, err error) {
@@ -541,25 +422,17 @@ func (s *Store) CreateAccount(ctx context.Context, a domainid.Account) error {
 	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.CreateAccount(ctx, a) })
 	return err
 }
-func (s *Store) GetAccount(ctx context.Context, realmID, id string) (out domainid.Account, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetAccount(ctx, realmID, id); return err })
-	return
-}
-func (s *Store) GetAccountByID(ctx context.Context, id string) (out domainid.Account, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetAccountByID(ctx, id); return err })
-	return
-}
 func (s *Store) GetAccountByEmail(ctx context.Context, r, e string) (out domainid.Account, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetAccountByEmail(ctx, r, e); return err })
+	err = s.readAuthCollection(ctx, "accounts", func(m store.Store) error { out, err = m.GetAccountByEmail(ctx, r, e); return err })
 	return
 }
 func (s *Store) GetAccountByUsername(ctx context.Context, r, u string) (out domainid.Account, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetAccountByUsername(ctx, r, u); return err })
+	err = s.readAuthCollection(ctx, "accounts", func(m store.Store) error { out, err = m.GetAccountByUsername(ctx, r, u); return err })
 	return
 }
 func (s *Store) LockAccountForLogin(ctx context.Context, r, id string) (out domainid.Account, err error) {
-	err = s.readOp(ctx, func(m store.Store) error {
-		// Top-level LockAccountForLogin runs outside WithSnapshot; delegate directly to mirror.
+	err = s.readAuthCollection(ctx, "accounts", func(m store.Store) error {
+		// Top-level LockAccountForLogin reads the current accounts collection.
 		out, err = m.(*kvTx).st.LockAccountForLogin(r, id)
 		return err
 	})
@@ -639,11 +512,11 @@ func (s *Store) UpsertCredential(ctx context.Context, c domainid.Credential) err
 	return err
 }
 func (s *Store) GetCredential(ctx context.Context, r, id string) (out domainid.Credential, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetCredential(ctx, r, id); return err })
+	err = s.readAuthRecord(ctx, "credentials/"+id, func(m store.Store) error { out, err = m.GetCredential(ctx, r, id); return err })
 	return
 }
 func (s *Store) ListCredentials(ctx context.Context, r, a string, t domainid.CredentialType) (out []domainid.Credential, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.ListCredentials(ctx, r, a, t); return err })
+	err = s.readAuthCollection(ctx, "credentials", func(m store.Store) error { out, err = m.ListCredentials(ctx, r, a, t); return err })
 	return
 }
 func (s *Store) UpdateCredential(ctx context.Context, c domainid.Credential) error {
@@ -668,7 +541,7 @@ func (s *Store) CreateSession(ctx context.Context, sess domainid.Session) error 
 	return err
 }
 func (s *Store) GetSession(ctx context.Context, r, id string) (out domainid.Session, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetSession(ctx, r, id); return err })
+	err = s.readAuthRecord(ctx, "sessions/"+id, func(m store.Store) error { out, err = m.GetSession(ctx, r, id); return err })
 	return
 }
 func (s *Store) ListAccountSessions(ctx context.Context, r, a string) (out []domainid.Session, err error) {
@@ -702,11 +575,11 @@ func (s *Store) CreateInvitation(ctx context.Context, inv domainid.Invitation) e
 	return err
 }
 func (s *Store) GetInvitation(ctx context.Context, r, id string) (out domainid.Invitation, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetInvitation(ctx, r, id); return err })
+	err = s.readAuthRecord(ctx, "invitations/"+id, func(m store.Store) error { out, err = m.GetInvitation(ctx, r, id); return err })
 	return
 }
 func (s *Store) GetInvitationByTokenHash(ctx context.Context, h string) (out domainid.Invitation, err error) {
-	err = s.readOp(ctx, func(m store.Store) error { out, err = m.GetInvitationByTokenHash(ctx, h); return err })
+	err = s.readAuthCollection(ctx, "invitations", func(m store.Store) error { out, err = m.GetInvitationByTokenHash(ctx, h); return err })
 	return
 }
 func (s *Store) PageInvitations(ctx context.Context, f store.InvitationFilter, now time.Time) (out domain.Page[domainid.Invitation], err error) {

@@ -4,20 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/fastabc/fastiam"
 	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/memory"
 )
 
 type testConstraint struct{}
 type testRule struct{ ns string }
 
-func (testRule) ResourceType() string     { return "cfg" }
-func (r testRule) Covers(target any) bool { s, ok := target.(string); return ok && s == r.ns }
+func (testRule) ResourceType() string       { return "cfg" }
+func (r testRule) Covers(target any) bool   { s, ok := target.(string); return ok && s == r.ns }
 func (testConstraint) ResourceType() string { return "cfg" }
 func (testConstraint) ParseGrant(raw json.RawMessage, _ []string) (fastiam.ResourceGrantRule, error) {
 	var v struct {
@@ -84,5 +87,37 @@ func TestSingleRealmAndMultiRealmFacades(t *testing.T) {
 		ID: "org_1", ParentID: authz.RootScopeID, Kind: "org", Slug: "org1", Name: "Org 1",
 	}); err != nil {
 		t.Fatalf("multi-realm create org: %v", err)
+	}
+}
+
+type closeCountingStore struct {
+	store.Store
+	calls  atomic.Int32
+	result error
+}
+
+func (s *closeCountingStore) Close() error { s.calls.Add(1); return s.result }
+
+func TestRuntimeCloseSharesStoreResult(t *testing.T) {
+	want := errors.New("store close result")
+	st := &closeCountingStore{Store: memory.New(), result: want}
+	rt, err := fastiam.NewMultiRealm(st, fastiam.MultiRealmConfig{
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
+		Hasher:        password.PBKDF2Hasher{Iterations: password.MinPBKDF2Iterations},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if err := rt.Close(); !errors.Is(err, want) {
+				t.Errorf("Close: got %v, want %v", err, want)
+			}
+		})
+	}
+	wg.Wait()
+	if got := st.calls.Load(); got != 1 {
+		t.Fatalf("underlying close calls = %d, want 1", got)
 	}
 }

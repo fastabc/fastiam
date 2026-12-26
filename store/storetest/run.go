@@ -51,6 +51,22 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 			AccountID: "alice", Email: "alice@other.test", EmailVerified: true, CreatedAt: now,
 		}))
 
+		linked, err := st.GetExternalIdentity(ctx, "app", "github", "https://github.com", "gh_alice")
+		must(t, err)
+		refresh := linked
+		refresh.Email = "updated@github.test"
+		refresh.CreatedAt = now.Add(time.Hour)
+		must(t, st.UpsertExternalIdentity(ctx, refresh))
+		refresh.AccountID = "bob"
+		if err := st.UpsertExternalIdentity(ctx, refresh); !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("implicit owner change = %v, want ErrConflict", err)
+		}
+		got, err := st.GetExternalIdentity(ctx, "app", "github", "https://github.com", "gh_alice")
+		must(t, err)
+		if got.AccountID != "alice" || got.Email != refresh.Email || !got.CreatedAt.Equal(linked.CreatedAt) {
+			t.Fatalf("unexpected owner, profile, or creation time after refresh: %+v", got)
+		}
+
 		aliceExts, err := st.ListExternalIdentitiesByAccount(ctx, "app", "alice")
 		if err != nil || len(aliceExts) != 2 || aliceExts[0].ProviderID != "github" || aliceExts[1].ProviderID != "google" {
 			t.Fatalf("ListExternalIdentitiesByAccount(app, alice) = %+v, err=%v", aliceExts, err)

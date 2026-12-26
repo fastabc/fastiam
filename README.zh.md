@@ -164,7 +164,9 @@ func main() {
 | `pdp/grpcpdp` | gRPC 授权决策服务端 |
 | `sdk/pdpclient` | HTTP/gRPC 远端决策客户端及 Guard |
 
-客户端不依赖 IAM 服务端，双方共享生成的协议类型。
+客户端共享生成的协议类型，但不引入 IAM 服务端。当前源码只复用 FastKit 的
+`httpx` 和 `iox` 处理 Bearer 凭据与有上限的 HTTP 响应读取，无需任何
+FastKit 可选子模块。具体依赖版本见 [SDK 模块清单](sdk/pdpclient/go.mod)。
 
 ### 认证与服务间授权
 
@@ -182,7 +184,11 @@ enforce 在不能取得远端授权决策时默认拒绝。
 
 - **Memory**：本地开发、临时测试。
 - **KV**：由宿主提供 `kv.Backend`，通过 `kv.Open` 校验并隔离命名空间，
-  使用监听同步的镜像与原子条件写入。
+  普通管理查询可使用 Watch 同步的本地镜像，允许存在同步延迟；认证关键读取
+  查询权威后端，快照、事务及策略版本围栏使用后端一致性视图，不依赖异步
+  镜像判定权限。提交使用受影响键及适用的策略版本进行原子 CAS。分布式
+  Backend 必须提供权威读取、一致的 List 快照及原子键集 CAS；仅凭 Watch
+  通知不能判定当前授权。
 - **SQL**：由宿主注入 GORM 数据库驱动，通过 `gormstore.New` 初始化。
   可用 `store.TableOptions` 配置表前缀或 PostgreSQL Schema。
   多实例部署可选 SQL 持久化及 Redis 协调。

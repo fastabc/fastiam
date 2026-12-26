@@ -11,9 +11,12 @@ import (
 	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
-	"github.com/fastabc/fastkit/cryptox"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
+
+// An idempotent duplicate must not advance the policy revision or emit an audit event.
+var errExternalAccountProvisioned = errors.New("iam: external account already provisioned")
 
 func (s *AuthService) lookupOrProvisionOAuthAccount(
 	ctx context.Context,
@@ -29,14 +32,12 @@ func (s *AuthService) lookupOrProvisionOAuthAccount(
 		return "", err
 	}
 
-	// Never auto-authenticate or auto-link an existing account by email alone.
-	if existing, err := s.store.GetAccountByEmail(ctx, rm.ID, profile.Email); err == nil {
-		return existing.ID, ErrEmailLinkConfirmationRequired
-	} else if !errors.Is(err, domain.ErrNotFound) {
-		return "", err
-	}
-
 	if !idp.AutoRegister {
+		if existing, err := s.store.GetAccountByEmail(ctx, rm.ID, profile.Email); err == nil {
+			return existing.ID, ErrEmailLinkConfirmationRequired
+		} else if !errors.Is(err, domain.ErrNotFound) {
+			return "", err
+		}
 		return "", ErrOAuthUserNotFound
 	}
 
@@ -50,7 +51,23 @@ func (s *AuthService) lookupOrProvisionOAuthAccount(
 		email = accID + "@" + idp.ID + ".oauth.invalid"
 	}
 	now := s.now().UTC()
+	var existingID string
 	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
+		// Recheck after entering the serialized policy transaction; another
+		// callback may have committed since the fast-path lookup.
+		if ext, err := tx.GetExternalIdentity(ctx, rm.ID, idp.ID, profile.Issuer, profile.Subject); err == nil {
+			existingID = ext.AccountID
+			return errExternalAccountProvisioned
+		} else if !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
+		// Never auto-authenticate or auto-link an account by email alone.
+		if existing, err := tx.GetAccountByEmail(ctx, rm.ID, profile.Email); err == nil {
+			existingID = existing.ID
+			return ErrEmailLinkConfirmationRequired
+		} else if !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
 		acc := domainid.Account{
 			ID:          accID,
 			RealmID:     rm.ID,
@@ -91,9 +108,15 @@ func (s *AuthService) lookupOrProvisionOAuthAccount(
 			Action:       domainaudit.ActionOAuthProvision,
 			Target:       idp.ID,
 			Result:       domainaudit.OutcomeSuccess,
-			OccurredAt:         now,
+			OccurredAt:   now,
 		})
 	})
+	if errors.Is(err, errExternalAccountProvisioned) {
+		return existingID, nil
+	}
+	if errors.Is(err, ErrEmailLinkConfirmationRequired) {
+		return existingID, err
+	}
 	if err != nil {
 		return "", err
 	}
@@ -171,14 +194,7 @@ func (s *AuthService) resolveOrProvisionLDAPAccount(
 	}
 	ext, err := s.store.GetExternalIdentity(ctx, rm.ID, idp.ID, issuer, info.Subject)
 	if err == nil {
-		acc, err := s.store.GetAccount(ctx, rm.ID, ext.AccountID)
-		if err != nil {
-			return domainid.Account{}, ErrInvalidCredentials
-		}
-		if acc.Kind != domainid.AccountKindHuman {
-			return domainid.Account{}, ErrInvalidCredentials
-		}
-		return acc, nil
+		return s.ldapLinkedAccount(ctx, rm.ID, ext.AccountID)
 	}
 	if !errors.Is(err, domain.ErrNotFound) {
 		return domainid.Account{}, err
@@ -208,7 +224,14 @@ func (s *AuthService) resolveOrProvisionLDAPAccount(
 		CreatedAt:   now,
 	}
 
+	var existingID string
 	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
+		if ext, err := tx.GetExternalIdentity(ctx, rm.ID, idp.ID, issuer, info.Subject); err == nil {
+			existingID = ext.AccountID
+			return errExternalAccountProvisioned
+		} else if !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
 		// Never auto-hijack an unbound local account that already owns this email.
 		if _, err := tx.GetAccountByEmail(ctx, rm.ID, email); err == nil {
 			return ErrInvalidCredentials
@@ -245,11 +268,22 @@ func (s *AuthService) resolveOrProvisionLDAPAccount(
 			Action:       domainaudit.ActionLDAPProvision,
 			Target:       acc.ID,
 			Result:       domainaudit.OutcomeSuccess,
-			OccurredAt:         now,
+			OccurredAt:   now,
 		})
 	})
+	if errors.Is(err, errExternalAccountProvisioned) {
+		return s.ldapLinkedAccount(ctx, rm.ID, existingID)
+	}
 	if err != nil {
 		return domainid.Account{}, err
 	}
 	return s.store.GetAccount(ctx, rm.ID, acc.ID)
+}
+
+func (s *AuthService) ldapLinkedAccount(ctx context.Context, realmID, accountID string) (domainid.Account, error) {
+	acc, err := s.store.GetAccount(ctx, realmID, accountID)
+	if err != nil || acc.Kind != domainid.AccountKindHuman {
+		return domainid.Account{}, ErrInvalidCredentials
+	}
+	return acc, nil
 }

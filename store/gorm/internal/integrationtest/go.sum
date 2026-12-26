@@ -3,8 +3,8 @@ filippo.io/edwards25519 v1.1.0/go.mod h1:BxyFTGdWcka3PhytdK4V28tE5sGfRvvvRV7EaN4
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/fastabc/fastkit v0.2.0 h1:i3pkNS7gCsezY1vpruF4NpZHf4Y66HI92GSJ3WwMdsk=
-github.com/fastabc/fastkit v0.2.0/go.mod h1:F1nXxo0kLKY2A9J5jXUOxckqTHCZkh8J1WG9mSzOkr4=
+github.com/fastabc/fastkit v0.3.2 h1:q6evrxlXb6uazAhZmIece8hWXxy1OQZwhL0QWFZIOQ8=
+github.com/fastabc/fastkit v0.3.2/go.mod h1:F1nXxo0kLKY2A9J5jXUOxckqTHCZkh8J1WG9mSzOkr4=
 github.com/go-sql-driver/mysql v1.9.2 h1:4cNKDYQ1I84SXslGddlsrMhc8k4LeDVj6Ad6WRjiHuU=
 github.com/go-sql-driver/mysql v1.9.2/go.mod h1:qn46aNg1333BRMNU69Lq93t8du/dwxI64Gl8i5p1WMU=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=

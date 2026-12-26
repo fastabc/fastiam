@@ -95,7 +95,7 @@ func (s *Store) syncMirror(ctx context.Context) (*memstate.State, map[string]int
 	defer s.mirrorMu.Unlock()
 
 	if s.mirrorSynced && s.mirrorWatch != nil {
-		if err := s.drainWatchLocked(); err != nil {
+		if err := s.drainCommittedWatchLocked(); err != nil {
 			s.resetMirrorLocked()
 			return nil, nil, err
 		}
@@ -105,6 +105,61 @@ func (s *Store) syncMirror(ctx context.Context) (*memstate.State, map[string]int
 	}
 
 	return s.fullResyncLocked(ctx)
+}
+
+// consistentState is used where Store promises a single committed transaction view.
+// Remote Watch events describe individual keys, not atomic batches, so draining a
+// temporarily empty channel cannot establish either completeness or freshness.
+func (s *Store) consistentState(ctx context.Context) (*memstate.State, map[string]int64, error) {
+	if _, ok := s.backend.(*MemoryBackend); ok {
+		return s.syncMirror(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if s.initErr != nil {
+		return nil, nil, s.initErr
+	}
+	entries, err := s.backend.List(ctx, s.prefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.viewMu.Lock()
+	defer s.viewMu.Unlock()
+	// The complete, consistent List (including missing keys) is authoritative;
+	// a matching set of key versions lets us reuse its immutable decoded data.
+	if s.view != nil {
+		same := true
+		count := 0
+		for _, entry := range entries {
+			if !isOwnedRelKey(strings.TrimPrefix(entry.Key, s.prefix)) {
+				continue
+			}
+			count++
+			if entry.Version != s.viewVersions[entry.Key] {
+				same = false
+				break
+			}
+		}
+		if same && count == len(s.viewVersions) {
+			return s.view, s.viewVersions, nil
+		}
+	}
+	next, versions, _, err := s.decodeSnapshot(entries)
+	if err == nil {
+		s.view, s.viewVersions = next, versions
+	}
+	return next, versions, err
+}
+
+// MemoryBackend publishes the complete batch synchronously while holding its write
+// lock. Acquire the matching read lock before draining so we cannot stop mid-batch.
+func (s *Store) drainCommittedWatchLocked() error {
+	if b, ok := s.backend.(*MemoryBackend); ok {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+	}
+	return s.drainWatchLocked()
 }
 
 func (s *Store) resetMirrorLocked() {
@@ -161,6 +216,38 @@ func (s *Store) fullResyncLocked(ctx context.Context) (*memstate.State, map[stri
 		return nil, nil, err
 	}
 
+	next, versions, maxVer, err := s.decodeSnapshot(entries)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if !s.closed {
+		wctx, cancel := context.WithCancel(context.Background())
+		ch, err := s.backend.Watch(wctx, s.prefix, maxVer)
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		s.mirror = next
+		s.mirrorVersions = maps.Clone(versions)
+		s.mirrorWatch = ch
+		s.mirrorCancel = cancel
+		s.mirrorSynced = true
+		// Drain any concurrent events committed between List and Watch.
+		if err := s.drainCommittedWatchLocked(); err != nil {
+			s.resetMirrorLocked()
+			return nil, nil, err
+		}
+		if s.mirrorSynced {
+			return s.mirror, maps.Clone(s.mirrorVersions), nil
+		}
+		// Compaction/overflow between List and Watch invalidates the mirror,
+		// not the atomic view returned by List inside this call.
+	}
+	return next, versions, nil
+}
+
+func (s *Store) decodeSnapshot(entries []Entry) (*memstate.State, map[string]int64, int64, error) {
 	next := memstate.New()
 	hasExplicitScopes := false
 	for _, e := range entries {
@@ -187,30 +274,10 @@ func (s *Store) fullResyncLocked(ctx context.Context) (*memstate.State, map[stri
 			continue
 		}
 		versions[e.Key] = e.Version
-		if err := applyKVRecord(next, rel, e.Value, false); err != nil {
-			return nil, nil, err
+		if err := applySnapshotRecord(next, rel, e.Value); err != nil {
+			return nil, nil, 0, err
 		}
 	}
 	next.Freeze()
-
-	if !s.closed {
-		wctx, cancel := context.WithCancel(context.Background())
-		ch, err := s.backend.Watch(wctx, s.prefix, maxVer)
-		if err != nil {
-			cancel()
-			return nil, nil, err
-		}
-		s.mirror = next
-		s.mirrorVersions = versions
-		s.mirrorWatch = ch
-		s.mirrorCancel = cancel
-		s.mirrorSynced = true
-		// Drain any concurrent events committed between List and Watch.
-		if err := s.drainWatchLocked(); err != nil {
-			s.resetMirrorLocked()
-			return nil, nil, err
-		}
-		return s.mirror, maps.Clone(s.mirrorVersions), nil
-	}
-	return next, versions, nil
+	return next, versions, maxVer, nil
 }

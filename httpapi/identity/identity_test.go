@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fastabc/fastiam/authkit/password"
+	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/identity"
 	httpid "github.com/fastabc/fastiam/httpapi/identity"
 	"github.com/fastabc/fastiam/iam"
@@ -284,6 +285,8 @@ func TestIdentityHandlerOAuthLinkingAndRejectionPaths(t *testing.T) {
 
 	// Callback WITH matching state cookie succeeds and redirects with single-use fragment ticket.
 	cbReq := httptest.NewRequest(http.MethodGet, "https://iam.example.test/auth/oauth/links/github/callback?code=owner_code&state="+url.QueryEscape(state), nil)
+	// A host may attach only a request ID; direct TLS still determines cookie transport.
+	cbReq = cbReq.WithContext(domain.WithRequestMeta(cbReq.Context(), domain.RequestMeta{RequestID: "callback-1"}))
 	for _, c := range startRec.Result().Cookies() {
 		cbReq.AddCookie(c)
 	}

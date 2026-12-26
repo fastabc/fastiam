@@ -169,10 +169,14 @@ func (c *Client) getJWKSKeys(ctx context.Context, jwksURL string, forceRefresh b
 		fetched := c.now().UTC()
 		res := cachedJWKS{keys: keys, fetchedAt: fetched, expiresAt: fetched.Add(ttl)}
 		c.jwksMu.Lock()
-		if c.jwksCache == nil {
-			c.jwksCache = make(map[string]cachedJWKS)
+		if ttl == 0 {
+			delete(c.jwksCache, jwksURL)
+		} else {
+			if c.jwksCache == nil {
+				c.jwksCache = make(map[string]cachedJWKS)
+			}
+			c.jwksCache[jwksURL] = res
 		}
-		c.jwksCache[jwksURL] = res
 		c.jwksMu.Unlock()
 		return res, nil
 	})

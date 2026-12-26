@@ -22,14 +22,20 @@ func (s *Store) tidbSnapshot(ctx context.Context, fn func(store.Store) error) (e
 			err = rb
 		}
 	}()
-	db := tx.Session(&gorm.Session{NewDB: true, Initialized: true})
-	pool := selectOnlyPool{tx.Statement.ConnPool}
-	db.ConnPool = pool
-	db.Statement.ConnPool = pool
-	if err := fn(s.cloneTx(db, false, nil)); err != nil {
+	if err := fn(s.snapshotView(ctx, tx)); err != nil {
 		return err
 	}
 	return ctx.Err()
+}
+
+// snapshotView keeps the transaction's read visibility but narrows its SQL port.
+// Some drivers ignore ReadOnly; nested views may share a writable outer transaction.
+func (s *Store) snapshotView(ctx context.Context, tx *gorm.DB) *Store {
+	db := tx.Session(&gorm.Session{NewDB: true, Initialized: true, Context: ctx})
+	pool := selectOnlyPool{tx.Statement.ConnPool}
+	db.ConnPool = pool
+	db.Statement.ConnPool = pool
+	return s.cloneTx(db, false, nil)
 }
 
 type selectOnlyPool struct{ source gorm.ConnPool }

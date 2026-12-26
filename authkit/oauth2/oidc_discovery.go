@@ -27,7 +27,7 @@ type cachedDiscovery struct {
 }
 
 // DiscoverOIDC fetches and validates `<issuer>/.well-known/openid-configuration` via fastkit/netx/ssrf,
-// coalescing concurrent requests with singleflight and caching responses within [1m, 1h].
+// coalescing concurrent requests and respecting provider cache lifetimes up to one hour.
 func (c *Client) DiscoverOIDC(ctx context.Context, issuerURL string) (OIDCDiscovery, error) {
 	rawIss := strings.TrimSpace(issuerURL)
 	if u, err := url.Parse(rawIss); err != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.User != nil {
@@ -78,12 +78,13 @@ func (c *Client) DiscoverOIDC(ctx context.Context, issuerURL string) (OIDCDiscov
 		}
 		ttl := cacheTTLFromHeaders(hdrs)
 		c.discoveryMu.Lock()
-		if c.discoveryCache == nil {
-			c.discoveryCache = make(map[string]cachedDiscovery)
-		}
-		c.discoveryCache[rawIss] = cachedDiscovery{
-			doc:       doc,
-			expiresAt: c.now().UTC().Add(ttl),
+		if ttl == 0 {
+			delete(c.discoveryCache, rawIss)
+		} else {
+			if c.discoveryCache == nil {
+				c.discoveryCache = make(map[string]cachedDiscovery)
+			}
+			c.discoveryCache[rawIss] = cachedDiscovery{doc: doc, expiresAt: c.now().UTC().Add(ttl)}
 		}
 		c.discoveryMu.Unlock()
 		return doc, nil

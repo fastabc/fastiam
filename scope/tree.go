@@ -9,8 +9,8 @@ import (
 
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
-	"github.com/fastabc/fastkit/cryptox"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 // Service manages the Typed Scope Tree with schema enforcement, depth bounds, and materialized paths.
@@ -24,7 +24,7 @@ type Service struct {
 
 // NewService constructs a scope tree service.
 func NewService(store storage.Store, schema authz.ScopeSchema) *Service {
-	return &Service{store: store, schema: schema}
+	return &Service{store: store, schema: schema.Clone()}
 }
 
 // SetOnPurge registers a post-commit hook invoked with all purged scope IDs when Purge succeeds.
@@ -81,8 +81,8 @@ func collectSubtreeIDs(target authz.ScopeNode, subtree []authz.ScopeNode) []stri
 	return out
 }
 
-// Schema returns the active authz.ScopeSchema.
-func (s *Service) Schema() authz.ScopeSchema { return s.schema }
+// Schema returns an independent copy of the active authz.ScopeSchema.
+func (s *Service) Schema() authz.ScopeSchema { return s.schema.Clone() }
 
 // EnsureRoot idempotently creates the root scope node ("root").
 func (s *Service) EnsureRoot(ctx context.Context, name string) (authz.ScopeNode, error) {
@@ -114,6 +114,21 @@ func (s *Service) EnsureRoot(ctx context.Context, name string) (authz.ScopeNode,
 }
 
 const maxScopePathBytes = 700
+
+func normalizeScopeBoundary(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	clean := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		p := strings.TrimSpace(entry)
+		if err := domain.ValidatePermissionRule(p); err != nil {
+			return nil, fmt.Errorf("%w: invalid scope boundary %q: %w", domain.ErrInvalid, entry, err)
+		}
+		clean = append(clean, p)
+	}
+	return clean, nil
+}
 
 // CreateNodeOnTx validates authz.ScopeSchema, custom ID/Path invariants, and authz.MaxScopeDepth, then creates a new child node on tx.
 func (s *Service) CreateNodeOnTx(ctx context.Context, tx storage.Store, n authz.ScopeNode) (authz.ScopeNode, error) {
@@ -185,6 +200,11 @@ func (s *Service) CreateNodeOnTx(ctx context.Context, tx storage.Store, n authz.
 			return authz.ScopeNode{}, fmt.Errorf("%w: root path %q must equal %q", authz.ErrInvalidScopePath, n.Path, "/"+n.ID)
 		}
 	}
+	boundary, err := normalizeScopeBoundary(n.Boundary)
+	if err != nil {
+		return authz.ScopeNode{}, err
+	}
+	n.Boundary = boundary
 	if err := tx.CreateScopeNode(ctx, n); err != nil {
 		return authz.ScopeNode{}, err
 	}
@@ -208,16 +228,9 @@ func (s *Service) UpdateNodeOnTx(ctx context.Context, tx storage.Store, n authz.
 	if err != nil {
 		return authz.ScopeNode{}, authz.ScopeNode{}, err
 	}
-	var cleanBoundary []string
-	if len(n.Boundary) > 0 {
-		cleanBoundary = make([]string, 0, len(n.Boundary))
-		for _, raw := range n.Boundary {
-			p := strings.TrimSpace(raw)
-			if err := domain.ValidatePermissionRule(p); err != nil {
-				return authz.ScopeNode{}, authz.ScopeNode{}, fmt.Errorf("%w: invalid scope boundary %q: %w", domain.ErrInvalid, raw, err)
-			}
-			cleanBoundary = append(cleanBoundary, p)
-		}
+	cleanBoundary, err := normalizeScopeBoundary(n.Boundary)
+	if err != nil {
+		return authz.ScopeNode{}, authz.ScopeNode{}, err
 	}
 	before := existing.Clone()
 	// Keep structural hierarchy fields immutable via UpdateNode (use MoveSubtree to relocate).

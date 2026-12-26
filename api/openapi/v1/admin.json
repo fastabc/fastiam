@@ -26,6 +26,19 @@
         "required": ["code", "error"],
         "properties": { "code": { "type": "string" }, "error": { "type": "string" } }
       },
+      "CreateUserRequest": {
+        "type": "object",
+        "required": ["email", "display_name"],
+        "properties": {
+          "email": { "type": "string" },
+          "display_name": { "type": "string" },
+          "username": { "type": "string" },
+          "kind": { "type": "string", "enum": ["human", "service"] },
+          "group_ids": { "type": "array", "items": { "type": "string" } },
+          "role_id": { "type": "string" },
+          "scope_id": { "type": "string" }
+        }
+      },
       "IAMUser": {
         "type": "object",
         "required": ["id", "email", "display_name", "admin_state"],
@@ -102,7 +115,7 @@
         "properties": {
           "id": { "type": "string" },
           "scope_id": { "type": "string" },
-          "subject_type": { "type": "string" },
+          "subject_type": { "type": "string", "enum": ["account", "group"] },
           "subject_id": { "type": "string" },
           "role_id": { "type": "string" },
           "inheritable": { "type": "boolean" },
@@ -119,10 +132,10 @@
           "scope_id": { "type": "string" },
           "resource_type": { "type": "string" },
           "resource_id": { "type": "string" },
-          "subject_type": { "type": "string" },
+          "subject_type": { "type": "string", "enum": ["account", "group"] },
           "subject_id": { "type": "string" },
           "action": { "type": "string" },
-          "effect": { "type": "string" },
+          "effect": { "type": "string", "enum": ["ALLOW", "DENY"] },
           "expires_at": { "type": "string", "format": "date-time" },
           "reason": { "type": "string" },
           "condition": { "type": "string" }
@@ -290,7 +303,16 @@
   "paths": {
     "/api/v1/users": {
       "get": { "operationId": "listUsers", "summary": "Page accounts in realm", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }, { "$ref": "#/components/parameters/Query" }], "responses": { "200": { "description": "Paged users" } } },
-      "post": { "operationId": "createUser", "summary": "Create human or service account", "responses": { "201": { "description": "Created user" } } }
+      "post": {
+        "operationId": "createUser",
+        "summary": "Create human or service account with any requested initial assignments",
+        "description": "The plugin submits a single host BFF request. When assignments are supplied the host must authorize them in the target realm and scope; account-create permission alone is not authority to grant membership or roles.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateUserRequest" } } }
+        },
+        "responses": { "201": { "description": "Created user", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMUser" } } } } }
+      }
     },
     "/api/v1/users/{id}": {
       "patch": { "operationId": "updateUser", "summary": "Update account profile, admin state, or attributes", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated user" } } }

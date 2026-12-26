@@ -165,7 +165,10 @@ Import paths are relative to `github.com/fastabc/fastiam`.
 | `pdp/grpcpdp` | gRPC policy decision server |
 | `sdk/pdpclient` | Remote HTTP/gRPC decision client and guard |
 
-The client does not import the IAM server; generated wire types are shared.
+The client shares generated wire types, but does not import the IAM server.
+In the current source it uses only FastKit’s `httpx` and `iox` packages for
+bearer credentials and bounded HTTP response reads; no optional FastKit
+submodule is required. See the [SDK manifest](sdk/pdpclient/go.mod) for the exact pin.
 
 ### Authentication and service authorization
 
@@ -183,7 +186,14 @@ are unavailable).
 
 - **Memory:** local development or ephemeral tests.
 - **KV:** host-supplied `kv.Backend`, using `kv.Open` with a validated
-  namespace. The store uses a watched mirror plus atomic conditional writes.
+  namespace. Ordinary management queries can use a Watch-synchronized local
+  mirror, which may lag behind the authority. Authentication-critical reads
+  consult the authoritative backend; snapshots and transaction/fence checks
+  use a consistent backend view, not the asynchronous mirror. Commits use
+  atomic compare-and-set (CAS) on affected keys and the policy revision
+  where applicable. A distributed backend must supply authoritative reads,
+  consistent List snapshots and atomic key-set CAS; Watch notifications alone
+  do not establish current authorization.
 - **SQL:** supply your own GORM dialector and use `gormstore.New`.
   Set `store.TableOptions` for table prefix or PostgreSQL schema isolation.
   Use SQL persistence and optional Redis coordination for multi-instance hosts.

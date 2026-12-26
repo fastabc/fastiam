@@ -17,6 +17,7 @@ import (
 	"github.com/fastabc/fastiam/coord"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	httpid "github.com/fastabc/fastiam/httpapi/identity"
+	"github.com/fastabc/fastiam/httpapi/middleware"
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/memory"
@@ -68,6 +69,13 @@ func TestIdentityHandlerRegisterLogoutMFAStepUpAndErrorRedaction(t *testing.T) {
 	}
 	if _, err := httpid.NewHandler(httpid.Config{RealmID: domainid.SystemRealmID, Auth: auth, OAuthLinkReturnURL: "https://evil.test"}); err == nil {
 		t.Fatal("expected error for absolute OAuthLinkReturnURL")
+	}
+
+	if _, err := httpid.NewHandler(httpid.Config{
+		RealmID: domainid.SystemRealmID, Auth: auth,
+		CSRF: middleware.CSRFConfig{AllowedOrigins: []string{"https://iam.example.test", "not an origin"}},
+	}); err == nil {
+		t.Fatal("expected malformed CSRF origin to fail at mount time")
 	}
 
 	// 1. /auth/register disabled -> 403 ERR_REGISTRATION_DISABLED.
@@ -139,12 +147,23 @@ func TestIdentityHandlerRegisterLogoutMFAStepUpAndErrorRedaction(t *testing.T) {
 		t.Fatalf("list sessions failed: code=%d body=%s", recSess.Code, recSess.Body.String())
 	}
 
-	reqToks := httptest.NewRequest(http.MethodGet, "https://iam.example.test/auth/tokens", nil)
+	// Exercise the public listener, real authentication and empty in-memory store.
+	server := httptest.NewServer(h)
+	defer server.Close()
+	reqToks, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/auth/tokens", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	reqToks.Header.Set("Authorization", "Bearer "+regResp.Token)
-	recToks := httptest.NewRecorder()
-	h.ServeHTTP(recToks, reqToks)
-	if recToks.Code != http.StatusOK {
-		t.Fatalf("list tokens failed: code=%d body=%s", recToks.Code, recToks.Body.String())
+	respToks, err := server.Client().Do(reqToks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respToks.Body.Close()
+	var tokenPage struct{ Items []domainid.Credential }
+	if err := json.NewDecoder(respToks.Body).Decode(&tokenPage); err != nil ||
+		respToks.StatusCode != http.StatusOK || tokenPage.Items == nil || len(tokenPage.Items) != 0 {
+		t.Fatalf("fresh account tokens: expected 200 with an empty array, got status=%d items=%#v err=%v", respToks.StatusCode, tokenPage.Items, err)
 	}
 
 	st.failListSessions = true
@@ -219,6 +238,23 @@ func TestIdentityHandlerRegisterLogoutMFAStepUpAndErrorRedaction(t *testing.T) {
 	h.ServeHTTP(recStepTOTP, reqStepTOTP)
 	if recStepTOTP.Code != http.StatusOK || !strings.Contains(recStepTOTP.Body.String(), `"proof"`) {
 		t.Fatalf("step-up totp failed: %d %s", recStepTOTP.Code, recStepTOTP.Body.String())
+	}
+
+	// A required-MFA realm rejects disabling MFA as policy denial, not service failure.
+	rm.AuthPolicy.MFAMode = domainid.MFAModeRequired
+	if _, err := auth.Realms().UpdateRealm(ctx, rm); err != nil {
+		t.Fatal(err)
+	}
+	reqRequired := httptest.NewRequest(http.MethodPost, "https://iam.example.test/auth/mfa/disable", strings.NewReader(`{"code":"000000"}`))
+	reqRequired.Header.Set("Authorization", "Bearer "+regResp.Token)
+	recRequired := httptest.NewRecorder()
+	h.ServeHTTP(recRequired, reqRequired)
+	if recRequired.Code != http.StatusForbidden || !strings.Contains(recRequired.Body.String(), "ERR_FORBIDDEN") {
+		t.Fatalf("mandatory MFA policy returned %d, want 403 ERR_FORBIDDEN", recRequired.Code)
+	}
+	rm.AuthPolicy.MFAMode = domainid.MFAModeOptional
+	if _, err := auth.Realms().UpdateRealm(ctx, rm); err != nil {
+		t.Fatal(err)
 	}
 
 	// Disable MFA with fresh TOTP code.

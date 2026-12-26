@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastabc/fastiam/scope"
-	"github.com/fastabc/fastiam/store/memory"
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
+	"github.com/fastabc/fastiam/scope"
+	"github.com/fastabc/fastiam/store/memory"
 )
 
 func TestScopeServiceSchemaMoveUpdateAndPurge(t *testing.T) {
@@ -185,5 +185,25 @@ func TestCreateNodeCustomIDAndPath(t *testing.T) {
 		}); !errors.Is(err, authz.ErrInvalidScopeID) {
 			t.Fatalf("id %q expected ErrInvalidScopeID, got %v", badID, err)
 		}
+	}
+}
+
+func TestServiceOwnsSchemaAndNormalizesBoundaries(t *testing.T) {
+	ctx := t.Context()
+	schema := authz.EnterpriseScopeSchema()
+	svc := scope.NewService(memory.New(), schema)
+	schema.AllowedChildren["platform"][0] = "project"
+	delete(svc.Schema().AllowedChildren, "platform")
+	if _, err := svc.EnsureRoot(ctx, "Root"); err != nil {
+		t.Fatal(err)
+	}
+	node := authz.ScopeNode{ID: "org", ParentID: authz.RootScopeID, Kind: "org", Slug: "org", Name: "Org", Boundary: []string{"invalid"}}
+	if _, err := svc.CreateNode(ctx, node); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("creating malformed boundary: got %v", err)
+	}
+	node.Boundary = []string{" orders:items.read "}
+	got, err := svc.CreateNode(ctx, node)
+	if err != nil || len(got.Boundary) != 1 || got.Boundary[0] != "orders:items.read" {
+		t.Fatalf("original schema / canonical create boundary: got %#v, err %v", got.Boundary, err)
 	}
 }

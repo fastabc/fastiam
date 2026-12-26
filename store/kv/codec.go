@@ -307,6 +307,35 @@ func encodeDirtyKey(st *memstate.State, relKey string) ([]byte, bool, error) {
 }
 
 // applyKVRecord incrementally applies one KV Put or Delete to a writable memstate.State.
+// A consistent List contains each key once. Append immutable history directly
+// during a full load rather than searching the growing slice for every record.
+func applySnapshotRecord(st *memstate.State, relKey string, raw []byte) error {
+	col, id, _ := strings.Cut(relKey, "/")
+	switch col {
+	case "audits":
+		var v domainaudit.Event
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("kv: decode %s: %w", relKey, err)
+		}
+		if v.ID != id {
+			return fmt.Errorf("kv: invalid audit ID for %s", relKey)
+		}
+		st.Audits = append(st.Audits, v)
+	case "login_events":
+		var v domainaudit.LoginEvent
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("kv: decode %s: %w", relKey, err)
+		}
+		if v.ID != id {
+			return fmt.Errorf("kv: invalid login event ID for %s", relKey)
+		}
+		st.LoginEvents = append(st.LoginEvents, v)
+	default:
+		return applyKVRecord(st, relKey, raw, false)
+	}
+	return nil
+}
+
 func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) error {
 	if relKey == policyVersionSuffix {
 		if deleted {

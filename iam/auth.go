@@ -3,6 +3,7 @@ package iam
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -110,7 +111,13 @@ func NewAuthService(store storage.Store, realms *RealmRegistry, cfg AuthConfig) 
 	if hasher == nil {
 		hasher = password.DefaultHasher()
 	}
-	dummyHash, _ := hasher.Hash("fastiam-dummy-timing-guard-2026!")
+	dummyHash, err := hasher.Hash("fastiam-dummy-timing-guard-2026!")
+	if err != nil {
+		return nil, fmt.Errorf("iam: initialize password hasher: %w", err)
+	}
+	if dummyHash == "" {
+		return nil, errors.New("iam: password hasher returned an empty hash")
+	}
 	oauthCl := cfg.OAuthClient
 	if oauthCl == nil {
 		oauthCl = oauth2.NewClient(
@@ -170,16 +177,16 @@ func NewAuthService(store storage.Store, realms *RealmRegistry, cfg AuthConfig) 
 	}, nil
 }
 
-func (s *AuthService) Realms() *RealmRegistry                { return s.realms }
-func (s *AuthService) Clients() *ClientService               { return s.clients }
-func (s *AuthService) IdPs() *IdPService                     { return s.idps }
-func (s *AuthService) Audit() *audit.Recorder                { return s.audit }
-func (s *AuthService) SecretBox() *cryptox.SecretBox         { return s.secretBox }
-func (s *AuthService) TokenRing() *cryptox.TokenRing         { return s.tokens }
-func (s *AuthService) TokenPolicy() TokenPolicy              { return s.tokenPolicy }
-func (s *AuthService) Hasher() password.Hasher               { return s.hasher }
-func (s *AuthService) Ephemeral() coord.EphemeralStore       { return s.ephemeral }
-func (s *AuthService) Limiter() coord.Limiter                { return s.limiter }
+func (s *AuthService) Realms() *RealmRegistry                 { return s.realms }
+func (s *AuthService) Clients() *ClientService                { return s.clients }
+func (s *AuthService) IdPs() *IdPService                      { return s.idps }
+func (s *AuthService) Audit() *audit.Recorder                 { return s.audit }
+func (s *AuthService) SecretBox() *cryptox.SecretBox          { return s.secretBox }
+func (s *AuthService) TokenRing() *cryptox.TokenRing          { return s.tokens }
+func (s *AuthService) TokenPolicy() TokenPolicy               { return s.tokenPolicy }
+func (s *AuthService) Hasher() password.Hasher                { return s.hasher }
+func (s *AuthService) Ephemeral() coord.EphemeralStore        { return s.ephemeral }
+func (s *AuthService) Limiter() coord.Limiter                 { return s.limiter }
 func (s *AuthService) TOTPIssuer() string                     { return s.totpIssuer }
 func (s *AuthService) SessionBinding() SessionBindingResolver { return s.sessionBinding }
 

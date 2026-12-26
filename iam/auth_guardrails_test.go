@@ -5,10 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	identity "github.com/fastabc/fastiam/iam"
+	"github.com/fastabc/fastiam/store/memory"
 )
 
 func TestStepUpRateLimitedAndIdleExpiredRejected(t *testing.T) {
@@ -133,5 +135,21 @@ func TestInvitationRejectsPATPrincipalAndSelfRegisterRateLimited(t *testing.T) {
 	}
 	if _, err := f.svc.SelfRegister(ctx, "pub", identity.SelfRegisterInput{Email: "u2@example.test", Password: "StrongPass-2026!"}, meta); !errors.Is(err, identity.ErrRateLimited) {
 		t.Fatalf("3rd registration attempt expected ErrRateLimited, got %v", err)
+	}
+}
+
+type emptySetupHasher struct{ password.PBKDF2Hasher }
+
+func (emptySetupHasher) Hash(string) (string, error) { return "", nil }
+
+func TestNewAuthServiceRejectsUnusableHasher(t *testing.T) {
+	cfg := testAuthConfig()
+	cfg.Hasher = password.PBKDF2Hasher{Iterations: 1}
+	if svc, err := identity.NewAuthService(memory.New(), nil, cfg); svc != nil || !errors.Is(err, password.ErrInvalidIterations) {
+		t.Fatalf("invalid hasher: svc non-nil=%v, err=%v", svc != nil, err)
+	}
+	cfg.Hasher = emptySetupHasher{}
+	if svc, err := identity.NewAuthService(memory.New(), nil, cfg); svc != nil || err == nil {
+		t.Fatalf("empty hash: svc non-nil=%v, err=%v", svc != nil, err)
 	}
 }

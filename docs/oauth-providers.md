@@ -106,7 +106,7 @@ FastIAM 在 `authkit/oauth2` 中内置了 **52 个主流第三方 OAuth 2.0 / OI
 | `bitbucket_emails_url` | `FASTIAM_OAUTH_BITBUCKET_BITBUCKET_EMAILS_URL` | `url` | 否 | `bitbucket`（可选覆盖） | Bitbucket 已确认主邮箱辅助端点（默认 `https://api.bitbucket.org/2.0/user/emails`） |
 | `qq_openid_url` | `FASTIAM_OAUTH_QQ_QQ_OPENID_URL` | `url` | 否 | `qq`（可选覆盖） | QQ OpenID 交换辅助端点（默认 `https://graph.qq.com/oauth2.0/me`） |
 
-> **安全保护**：服务端外呼默认禁用回环地址（`AllowLoopback: false`，本地联调需显式开启 `WithAllowLoopback(true)`）；JWKS 与 OIDC Discovery 内置基于 `fastkit/syncx.Singleflight` 的 TTL 缓存与 10 秒未知 `kid` 冷却防刷。修改 `client_id`、`tenant`、`domain`、`policy`、`host`、`issuer`、`pkce` 或任意端点（含辅助端点）时，FastIAM 强制要求显式重新提交 `client_secret` / `api_key`，禁止静默复用旧密钥指向新端点。
+> **安全保护**：服务端外呼默认禁用回环地址（`AllowLoopback: false`，本地联调需显式开启 `WithAllowLoopback(true)`）；JWKS 与 OIDC Discovery 会合并并发读取；响应无缓存指令时默认缓存 10 分钟，`max-age` 最长 1 小时，遇到 `no-store`、`no-cache` 或 `max-age=0` 不复用缓存。仅 JWKS 对已缓存密钥集中的未知 `kid` 设 10 秒刷新冷却。修改 `client_id`、`tenant`、`domain`、`policy`、`host`、`issuer`、`pkce` 或任意端点（含辅助端点）时，FastIAM 强制要求显式重新提交 `client_secret` / `api_key`，禁止静默复用旧密钥指向新端点。
 
 ---
 

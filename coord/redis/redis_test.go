@@ -64,3 +64,21 @@ func TestRedisCoordinatorLiveConformance(t *testing.T) {
 		return live
 	})
 }
+
+func TestNewSubscriptionReconcilesExistingSubscribers(t *testing.T) {
+	h := channelHub{subs: make(map[chan int64]struct{})}
+	first, second := make(chan int64, 1), make(chan int64, 1)
+	h.subscribe(first, 1)
+	h.subscribe(second, 2)
+	h.broadcast(1) // An older push arriving later must not hide the reconciled revision.
+	for _, sub := range []chan int64{first, second} {
+		select {
+		case got := <-sub:
+			if got != 2 {
+				t.Fatalf("revision = %d, want 2", got)
+			}
+		default:
+			t.Fatal("missing reconciled revision")
+		}
+	}
+}

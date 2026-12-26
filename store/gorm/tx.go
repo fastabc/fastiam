@@ -141,9 +141,15 @@ func (s *Store) withRowUpdateLock(db *gorm.DB) *gorm.DB {
 }
 
 func (s *Store) WithSnapshot(ctx context.Context, fn func(store.Store) error) error {
-	// An existing transaction already holds a snapshot; avoid nested SQL savepoints.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Reuse the transaction's snapshot, not its ability to write.
 	if s.transaction {
-		return fn(s)
+		if !s.writeTx {
+			return fn(s)
+		}
+		return fn(s.snapshotView(ctx, s.db))
 	}
 	if s.dialect == TiDB {
 		return s.tidbSnapshot(ctx, fn)
@@ -157,7 +163,7 @@ func (s *Store) WithSnapshot(ctx context.Context, fn func(store.Store) error) er
 		txOpts = []*sql.TxOptions{BaseAdapter{}.SnapshotTxOptions()}
 	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		if err := fn(s.cloneTx(db, false, nil)); err != nil {
+		if err := fn(s.snapshotView(ctx, db)); err != nil {
 			return err
 		}
 		return ctx.Err()

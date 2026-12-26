@@ -67,3 +67,32 @@ func TestSubjectBindingIndexPreservesDecisionAndTraceOrder(t *testing.T) {
 		t.Fatal("binding validation lost explicit deny")
 	}
 }
+
+func TestCandidateScopesIncludesChildrenRegardlessOfBindingOrder(t *testing.T) {
+	for _, exactFirst := range []bool{true, false} {
+		tx := newFixedPolicyTx(3, true)
+		tx.scopes = append(tx.scopes,
+			authz.ScopeNode{ID: "org", ParentID: "root", Path: "/root/org", Depth: 1},
+			authz.ScopeNode{ID: "team", ParentID: "org", Path: "/root/org/team", Depth: 2},
+			authz.ScopeNode{ID: "project", ParentID: "team", Path: "/root/org/team/project", Depth: 3},
+		)
+		exact, inherited := tx.bindings[0], tx.bindings[0]
+		exact.ID, exact.ScopeID = "exact", "team"
+		inherited.ID, inherited.ScopeID, inherited.Inheritable = "inherited", "org", true
+		tx.bindings = []authz.PolicyBinding{inherited, exact}
+		if exactFirst {
+			slices.Reverse(tx.bindings)
+		}
+		engine := NewEngine(tx, nil)
+		req := strictPolicyReq()
+		req.Target.ScopeID = "project"
+		allowed, err := engine.Check(t.Context(), req)
+		if err != nil || !allowed {
+			t.Fatalf("direct check: allowed=%v err=%v", allowed, err)
+		}
+		all, candidates, _, err := engine.CandidateScopes(t.Context(), req.Principal, req.Now)
+		if _, ok := candidates["project"]; err != nil || all || !ok {
+			t.Fatalf("exactFirst=%v candidate scopes omitted authorized child: all=%v set=%v err=%v", exactFirst, all, candidates, err)
+		}
+	}
+}

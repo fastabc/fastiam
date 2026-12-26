@@ -189,7 +189,7 @@ func (b *MemoryBackend) Watch(ctx context.Context, prefix string, afterVersion i
 	}
 	// If history was compacted past afterVersion, close immediately so the caller
 	// knows to resync via List rather than silently skipping compacted mutations.
-	if afterVersion > 0 && len(b.history) > 0 && afterVersion < b.history[0].Entry.Version-1 {
+	if len(b.history) > 0 && afterVersion < b.history[0].Entry.Version-1 {
 		b.mu.Unlock()
 		ch := make(chan WatchEvent)
 		close(ch)

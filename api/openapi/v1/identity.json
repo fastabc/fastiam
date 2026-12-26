@@ -50,7 +50,7 @@
       },
       "Account": {
         "type": "object",
-        "required": ["id", "realm_id", "kind", "email", "display_name", "admin_state"],
+        "required": ["id", "realm_id", "kind", "email", "display_name", "admin_state", "created_at", "updated_at"],
         "properties": {
           "id": { "type": "string" },
           "realm_id": { "type": "string" },
@@ -60,6 +60,10 @@
           "display_name": { "type": "string" },
           "avatar_url": { "type": "string" },
           "admin_state": { "type": "string", "enum": ["enabled", "disabled", "locked_permanent"] },
+          "attributes": { "type": "object", "additionalProperties": { "type": "string" } },
+          "last_login_at": { "type": "string", "format": "date-time" },
+          "last_login_ip": { "type": "string" },
+          "last_login_method": { "type": "string" },
           "locked_until": { "type": "string", "format": "date-time" },
           "expires_at": { "type": "string", "format": "date-time" },
           "created_at": { "type": "string", "format": "date-time" },
@@ -73,6 +77,8 @@
           "id": { "type": "string" },
           "realm_id": { "type": "string" },
           "account_id": { "type": "string" },
+          "client_id": { "type": "string" },
+          "binding_key": { "type": "string" },
           "ip": { "type": "string" },
           "user_agent": { "type": "string" },
           "expires_at": { "type": "string", "format": "date-time" },
@@ -169,19 +175,25 @@
       },
       "StepUpResponse": {
         "type": "object",
-        "required": ["proof", "expires_at", "method"],
+        "required": ["proof", "expires_at", "action", "target_id", "method"],
         "properties": {
           "proof": { "type": "string" },
           "expires_at": { "type": "string", "format": "date-time" },
-          "method": { "type": "string" }
+          "action": { "type": "string" },
+          "target_id": { "type": "string" },
+          "method": { "type": "string" },
+          "totp_verified": { "type": "boolean" }
         }
       },
       "MFAEnrollResponse": {
         "type": "object",
-        "required": ["secret", "otpauth_uri"],
+        "required": ["secret", "secret_grouped", "otpauth_uri", "issuer", "account_label"],
         "properties": {
           "secret": { "type": "string" },
-          "otpauth_uri": { "type": "string" }
+          "secret_grouped": { "type": "string" },
+          "otpauth_uri": { "type": "string" },
+          "issuer": { "type": "string" },
+          "account_label": { "type": "string" }
         }
       },
       "MFAConfirmRequest": {
@@ -194,8 +206,9 @@
       },
       "MFAConfirmResponse": {
         "type": "object",
-        "required": ["recovery_codes"],
+        "required": ["enabled", "recovery_codes"],
         "properties": {
+          "enabled": { "type": "boolean" },
           "recovery_codes": { "type": "array", "items": { "type": "string" } }
         }
       },
@@ -483,6 +496,7 @@
       "post": {
         "operationId": "disableMFA",
         "summary": "Disable TOTP MFA with a live TOTP or recovery code",
+        "description": "A realm that requires MFA denies this operation with 403 ERR_FORBIDDEN; retrying does not override its policy.",
         "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
         "requestBody": {
           "required": true,

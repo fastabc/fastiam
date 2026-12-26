@@ -4,8 +4,8 @@ github.com/fastabc/fastiam v0.2.0 h1:qvnRlEkXQA4MMAbnpZ1qfxljsFdfifLHFen29ohHWMI
 github.com/fastabc/fastiam v0.2.0/go.mod h1:HxmIAtLMcYzB6kRUl6TeuGKVSs/YDvR1tBk+L1OzDYs=
 github.com/fastabc/fastiam/api/gen/authzv1 v0.2.0 h1:MhlujvhkSN1wJzcpw1W+y43ZYUXEytNY7TENBICG0DM=
 github.com/fastabc/fastiam/api/gen/authzv1 v0.2.0/go.mod h1:9OjzQsUNlW20joJL1+lDzFVR54bH2Hui9wpsUnTkXgE=
-github.com/fastabc/fastkit v0.2.0 h1:i3pkNS7gCsezY1vpruF4NpZHf4Y66HI92GSJ3WwMdsk=
-github.com/fastabc/fastkit v0.2.0/go.mod h1:F1nXxo0kLKY2A9J5jXUOxckqTHCZkh8J1WG9mSzOkr4=
+github.com/fastabc/fastkit v0.3.2 h1:q6evrxlXb6uazAhZmIece8hWXxy1OQZwhL0QWFZIOQ8=
+github.com/fastabc/fastkit v0.3.2/go.mod h1:F1nXxo0kLKY2A9J5jXUOxckqTHCZkh8J1WG9mSzOkr4=
 github.com/go-logr/logr v1.4.3 h1:CjnDlHq8ikf6E492q6eKboGOC0T8CDaOvkHCIg8idEI=
 github.com/go-logr/logr v1.4.3/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=
 github.com/go-logr/stdr v1.2.2 h1:hSWxHoqTgW2S2qGc0LTAI563KZ5YKYRhT3MFKZMbjag=

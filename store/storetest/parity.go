@@ -18,7 +18,7 @@ func checkParityMatrix(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("ReadOnlySnapshotRejectsWrites", func(t *testing.T) {
 		ctx, st := t.Context(), newStore(t)
 		seedAccount(t, st)
-		err := st.WithSnapshot(ctx, func(snap store.Store) error {
+		check := func(snap store.Store) error {
 			if err := snap.WithTx(ctx, func(store.Store) error { return nil }); !errors.Is(err, store.ErrReadOnlySnapshot) {
 				t.Errorf("WithTx in snapshot = %v, want ErrReadOnlySnapshot", err)
 			}
@@ -28,9 +28,24 @@ func checkParityMatrix(t *testing.T, newStore func(t *testing.T) store.Store) {
 			if _, err := snap.LockAccountForLogin(ctx, "app", "alice@example.test"); !errors.Is(err, store.ErrReadOnlySnapshot) {
 				t.Errorf("LockAccountForLogin in snapshot = %v, want ErrReadOnlySnapshot", err)
 			}
+			if err := snap.AppendAudit(ctx, domainaudit.Event{ID: "snapshot-write", RealmID: "app", OccurredAt: time.Now().UTC()}); !errors.Is(err, store.ErrReadOnlySnapshot) {
+				t.Errorf("AppendAudit in snapshot = %v, want ErrReadOnlySnapshot", err)
+			}
 			return nil
-		})
+		}
+		must(t, st.WithSnapshot(ctx, check))
+		must(t, st.WithTx(ctx, func(tx store.Store) error {
+			if err := tx.WithSnapshot(ctx, check); err != nil {
+				return err
+			}
+			// The read-only view must not downgrade the outer writer.
+			return tx.AppendAudit(ctx, domainaudit.Event{ID: "outer-write", RealmID: "app", OccurredAt: time.Now().UTC()})
+		}))
+		page, err := st.PageAudits(ctx, store.AuditEventFilter{RealmID: "app"})
 		must(t, err)
+		if len(page.Items) != 1 || page.Items[0].ID != "outer-write" {
+			t.Fatalf("unexpected persisted audit rows: %+v", page.Items)
+		}
 	})
 
 	t.Run("ClientDeleteCascadesAndPasswordResetSupersedes", func(t *testing.T) {

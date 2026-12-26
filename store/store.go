@@ -64,6 +64,8 @@ type IdPStore interface {
 	ListIdentityProviders(ctx context.Context, realmID string) ([]domainid.IdentityProvider, error)
 	DeleteIdentityProvider(ctx context.Context, realmID, id string) error
 
+	// UpsertExternalIdentity refreshes the current owner’s profile. Changing the owner
+	// returns domain.ErrConflict; rebinding requires an explicit unlink first.
 	UpsertExternalIdentity(ctx context.Context, ext domainid.ExternalIdentity) error
 	GetExternalIdentity(ctx context.Context, realmID, providerID, issuer, subject string) (domainid.ExternalIdentity, error)
 	ListExternalIdentitiesByAccount(ctx context.Context, realmID, accountID string) ([]domainid.ExternalIdentity, error)

@@ -9,7 +9,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	pb "github.com/fastabc/fastiam/api/gen/authzv1"
+	"github.com/fastabc/fastkit/iox"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -146,7 +146,7 @@ type httpBatchCheckRequest struct {
 type httpCheckResponse struct {
 	Decision          string `json:"decision"`
 	DecisionID        string `json:"decision_id"`
-	EvaluatedRevision int64  `json:"evaluated_revision"`
+	EvaluatedRevision *int64 `json:"evaluated_revision"`
 }
 
 type httpBatchCheckResponse struct {
@@ -165,6 +165,11 @@ func toHTTPCheckRequest(q *pb.CheckRequest) httpCheckRequest {
 }
 
 func fromHTTPCheckResponse(r httpCheckResponse) *pb.CheckResponse {
+	// Zero is a valid initial revision, but a missing or null required JSON
+	// field is not evidence that the authority evaluated revision zero.
+	if r.EvaluatedRevision == nil {
+		return nil
+	}
 	var dec pb.Decision
 	switch r.Decision {
 	case "DECISION_ALLOW":
@@ -177,7 +182,7 @@ func fromHTTPCheckResponse(r httpCheckResponse) *pb.CheckResponse {
 	return &pb.CheckResponse{
 		Decision:          dec,
 		DecisionId:        r.DecisionID,
-		EvaluatedRevision: r.EvaluatedRevision,
+		EvaluatedRevision: *r.EvaluatedRevision,
 	}
 }
 
@@ -210,8 +215,8 @@ func (c *Client) postJSON(ctx context.Context, route, token string, input, outpu
 	if typ != "application/json" {
 		return ErrUnavailable
 	}
-	data, err = io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil || len(data) > maxBytes || json.Unmarshal(data, output) != nil {
+	data, err = iox.ReadAllMax(resp.Body, maxBytes)
+	if err != nil || json.Unmarshal(data, output) != nil {
 		return ErrUnavailable
 	}
 	return nil

@@ -148,3 +148,96 @@ func TestKVSlowWatcherCanResume(t *testing.T) {
 		}
 	}
 }
+
+// independentWatch wraps a conforming remote backend whose notifications may
+// arrive after authoritative reads return.
+type independentWatch struct{ kv.Backend }
+
+func (independentWatch) Watch(ctx context.Context, _ string, _ int64) (<-chan kv.WatchEvent, error) {
+	ch := make(chan kv.WatchEvent)
+	context.AfterFunc(ctx, func() { close(ch) })
+	return ch, nil
+}
+
+func TestKVTransactionSnapshotIgnoresDelayedWatch(t *testing.T) {
+	ctx := t.Context()
+	b := kv.NewMemoryBackend()
+	defer b.Close()
+	reader := openTestStore(t, independentWatch{b})
+	defer reader.Close()
+	writer := openTestStore(t, b)
+	defer writer.Close()
+	r := domainid.Realm{ID: "sales", Name: "Before", Enabled: true}
+	if err := writer.CreateRealm(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ListRealms(ctx); err != nil { // arm stale replica watch
+		t.Fatal(err)
+	}
+	r.Name = "After"
+	rev, err := writer.WithPolicyTx(ctx, func(tx store.Store) error { return tx.UpdateRealm(ctx, r) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := domainid.OAuthAccessToken{TokenHash: "test-ref", RealmID: r.ID, AccountID: "staff", ClientID: "demo", ExpiresAt: time.Now().Add(time.Hour)}
+	if err := writer.CreateOAuthAccessToken(ctx, tok); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.GetOAuthAccessToken(ctx, tok.TokenHash); err != nil {
+		t.Fatalf("committed token not visible: %v", err)
+	}
+	if err := writer.RevokeOAuthAccessToken(ctx, tok.TokenHash); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := reader.GetOAuthAccessToken(ctx, tok.TokenHash); err != nil || current.RevokedAt == nil {
+		t.Fatalf("committed revocation not visible: %v", err)
+	}
+	got, err := reader.GetRealm(ctx, r.ID)
+	if err != nil || got.Name != "After" {
+		t.Fatalf("point read name=%q err=%v", got.Name, err)
+	}
+	check := func(tx store.Store) error {
+		got, err := tx.GetRealm(ctx, r.ID)
+		if err != nil || got.Name != "After" {
+			t.Fatalf("snapshot name=%q err=%v", got.Name, err)
+		}
+		gotRev, err := tx.PolicyVersion(ctx)
+		if err != nil || gotRev != rev {
+			t.Fatalf("snapshot revision=%d want=%d err=%v", gotRev, rev, err)
+		}
+		return nil
+	}
+	if err := reader.WithSnapshot(ctx, check); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.WithTx(ctx, check); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.WithPolicyFence(ctx, check); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKVZeroWatchCursorRejectsPartialHistory(t *testing.T) {
+	ctx := t.Context()
+	b := kv.NewMemoryBackend()
+	defer b.Close()
+	for i := range 1025 {
+		key := fmt.Sprintf("isolated/test_%d", i)
+		if err := b.CommitCAS(ctx, "isolated/", map[string]int64{key: 0}, map[string][]byte{key: []byte("value")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ch, err := b.Watch(ctx, "isolated/", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("watch from origin silently exposed a compacted suffix as complete history")
+		}
+	default:
+		t.Fatal("compacted watch cursor must close immediately")
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/fastabc/fastiam/httpapi/middleware"
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastkit/httpx"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 const defaultOAuthLinkReturnURL = "/account?tab=security"
@@ -66,7 +67,10 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 	allowed := domainid.NewRealmSet(h.realmID)
 	authn := middleware.Authenticate(h.auth, allowed, true)
-	csrf := middleware.CSRF(cfg.CSRF)
+	csrf, err := middleware.NewCSRF(cfg.CSRF)
+	if err != nil {
+		return nil, err
+	}
 	session := func(next http.HandlerFunc) http.Handler {
 		return authn(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p, ok := domainid.PrincipalFrom(r.Context())
@@ -188,7 +192,7 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeIAMError(w, err)
 		return
 	}
-	_ = httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": list})
+	_ = httpx.WriteJSON(w, http.StatusOK, pagex.NewPage(list))
 }
 
 func (h *Handler) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
@@ -306,7 +310,7 @@ func (h *Handler) handleListTokens(w http.ResponseWriter, r *http.Request) {
 		writeIAMError(w, err)
 		return
 	}
-	_ = httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": list})
+	_ = httpx.WriteJSON(w, http.StatusOK, pagex.NewPage(list))
 }
 
 func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
@@ -431,10 +435,10 @@ func (h *Handler) handleStartOAuthLink(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleOAuthLinkCallback(w http.ResponseWriter, r *http.Request) {
 	providerID := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
-	meta := middleware.RequestMetaForRequest(r)
+	https := middleware.RequestMetaForRequest(r).HTTPS || r.TLS != nil
 
 	returnTo := h.oauthLinkReturnURL
-	if c, err := r.Cookie(oauthLinkReturnCookieName(meta.HTTPS)); err == nil {
+	if c, err := r.Cookie(oauthLinkReturnCookieName(https)); err == nil {
 		if decoded, uerr := url.QueryUnescape(c.Value); uerr == nil {
 			if clean, serr := sanitizeRelativeReturnPath(decoded); serr == nil && clean != "" {
 				returnTo = clean
@@ -443,14 +447,14 @@ func (h *Handler) handleOAuthLinkCallback(w http.ResponseWriter, r *http.Request
 	}
 
 	// Always clear transient OAuth link cookies.
-	for _, name := range []string{oauthLinkStateCookieName(meta.HTTPS), oauthLinkReturnCookieName(meta.HTTPS)} {
+	for _, name := range []string{oauthLinkStateCookieName(https), oauthLinkReturnCookieName(https)} {
 		http.SetCookie(w, &http.Cookie{
 			Name:     name,
 			Value:    "",
 			Path:     "/",
 			MaxAge:   -1,
 			HttpOnly: true,
-			Secure:   meta.HTTPS,
+			Secure:   https,
 			SameSite: http.SameSiteLaxMode,
 		})
 	}
@@ -492,7 +496,7 @@ func (h *Handler) handleOAuthLinkCallback(w http.ResponseWriter, r *http.Request
 	}
 
 	if requireStateCookie {
-		c, err := r.Cookie(oauthLinkStateCookieName(meta.HTTPS))
+		c, err := r.Cookie(oauthLinkStateCookieName(https))
 		if err != nil || state == "" || subtle.ConstantTimeCompare([]byte(c.Value), []byte(state)) != 1 {
 			redirectErr("invalid_state")
 			return
@@ -592,11 +596,12 @@ func writeIAMError(w http.ResponseWriter, err error) {
 	case errors.Is(err, iam.ErrRateLimited):
 		var rl interface{ RetryAfter() time.Duration }
 		if errors.As(err, &rl) {
-			secs := int(rl.RetryAfter().Seconds())
-			if secs < 1 {
-				secs = 1
+			delay := rl.RetryAfter()
+			secs := int64(delay / time.Second)
+			if delay%time.Second > 0 {
+				secs++
 			}
-			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			w.Header().Set("Retry-After", strconv.FormatInt(max(1, secs), 10))
 		}
 		middleware.WriteError(w, http.StatusTooManyRequests, "ERR_RATE_LIMITED", "too many requests")
 	case errors.Is(err, iam.ErrRegistrationDisabled):
@@ -614,6 +619,7 @@ func writeIAMError(w http.ResponseWriter, err error) {
 		errors.Is(err, iam.ErrRealmDisabled),
 		errors.Is(err, iam.ErrLocalPasswordDisabled),
 		errors.Is(err, iam.ErrMFADisabled),
+		errors.Is(err, iam.ErrMFARequired),
 		errors.Is(err, iam.ErrIdPDisabled),
 		errors.Is(err, iam.ErrOAuthDomainDenied):
 		middleware.WriteError(w, http.StatusForbidden, "ERR_FORBIDDEN", "action forbidden")

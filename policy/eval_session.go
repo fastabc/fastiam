@@ -138,6 +138,9 @@ func candidateScopesOnSnapshot(snap *policySnapshot, principal domainid.Principa
 
 	allScopes := false
 	out := make(map[string]struct{})
+	// Only fully traversed subtrees belong in out while expanding. An exact
+	// grant can name the same node as a later overlapping inherited grant.
+	var exact []string
 	for _, idx := range bindings {
 		b := &snap.allBindings[idx]
 		if !isTimeActive(now, b.StartsAt, b.ExpiresAt) {
@@ -163,12 +166,15 @@ func candidateScopesOnSnapshot(snap *policySnapshot, principal domainid.Principa
 		if b.Inheritable {
 			snap.collectSubtree(b.ScopeID, out)
 		} else {
-			out[b.ScopeID] = struct{}{}
+			exact = append(exact, b.ScopeID)
 		}
 	}
 
 	if allScopes {
 		return true, nil
+	}
+	for _, id := range exact {
+		out[id] = struct{}{}
 	}
 	if hasScopeLimit {
 		for id := range out {

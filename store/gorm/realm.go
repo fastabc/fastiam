@@ -375,7 +375,24 @@ func (s *Store) UpsertExternalIdentity(ctx context.Context, ext domainid.Externa
 		RealmID: ext.RealmID, ProviderID: ext.ProviderID, Issuer: ext.Issuer, Subject: ext.Subject,
 		AccountID: ext.AccountID, Email: ext.Email, EmailVerified: ext.EmailVerified, CreatedAt: ext.CreatedAt,
 	}
-	return s.mapErr(s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&m).Error)
+	return s.runDBTx(ctx, func(db *gorm.DB) error {
+		// Claim the unique subject atomically. A duplicate never overwrites its owner.
+		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&m).Error; err != nil {
+			return s.mapErr(err)
+		}
+		var current externalIdentityModel
+		if err := s.withRowUpdateLock(db).Where("id = ?", m.ID).Take(&current).Error; err != nil {
+			return s.mapErr(err)
+		}
+		if current.AccountID != m.AccountID || current.RealmID != m.RealmID || current.ProviderID != m.ProviderID || current.Issuer != m.Issuer || current.Subject != m.Subject {
+			return domain.ErrConflict
+		}
+		if current.Email == m.Email && current.EmailVerified == m.EmailVerified {
+			return nil
+		}
+		return s.mapErr(db.Model(&current).Where("account_id = ?", m.AccountID).
+			Select("Email", "EmailVerified").Updates(&m).Error)
+	})
 }
 
 func (s *Store) GetExternalIdentity(ctx context.Context, realmID, providerID, issuer, subject string) (domainid.ExternalIdentity, error) {
