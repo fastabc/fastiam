@@ -14,6 +14,7 @@ type meResponse struct {
 	AccountID      string                               `json:"account_id"`
 	Kind           domainid.AccountKind                 `json:"kind"`
 	CredentialKind domainid.AuthenticatedCredentialKind `json:"credential_kind"`
+	Username       string                               `json:"username,omitempty"`
 	DisplayName    string                               `json:"display_name,omitempty"`
 	Email          string                               `json:"email,omitempty"`
 	AvatarURL      string                               `json:"avatar_url,omitempty"`
@@ -59,6 +60,7 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 	// A false value is evidence of an unenrolled interactive account. Other
 	// credential families do not receive enrollment information at all.
 	if p.Kind == domainid.AccountKindHuman && p.CredentialKind == domainid.AuthenticatedSession {
+		view.Username = p.Username
 		enabled, err := h.auth.HasActiveTOTP(r.Context(), p.RealmID, p.AccountID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "ERR_INTERNAL", "failed to read enrollment")

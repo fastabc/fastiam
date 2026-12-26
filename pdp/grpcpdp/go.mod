@@ -9,7 +9,7 @@ require (
 )
 
 require (
-	github.com/fastabc/fastkit v0.3.2 // indirect
+	github.com/fastabc/fastkit v0.3.3 // indirect
 	golang.org/x/net v0.58.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/text v0.41.0 // indirect

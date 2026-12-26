@@ -1,0 +1,264 @@
+package admin
+
+import (
+	"net/http"
+	"strings"
+
+	"github.com/fastabc/fastiam/domain"
+	"github.com/fastabc/fastiam/domain/authz"
+	id "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/iam"
+	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
+)
+
+func (c *request) listGroups() (any, error) {
+	f := store.GroupFilter{RealmID: c.realm.ID, ScopeID: c.query.Get("scope_id"), Search: c.query.Get("q")}
+	if f.ScopeID != "" {
+		if err := c.at(f.ScopeID); err != nil {
+			return nil, err
+		}
+	}
+	groups, err := c.tx.ListGroups(c.ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	return domain.NewPage(groups), nil
+}
+
+type groupInput struct {
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+	Scope       string  `json:"scope_id"`
+	Parent      *string `json:"parent_id"`
+}
+
+func (c *request) patchGroup(g *id.Group) error {
+	var in groupInput
+	if err := c.decode(&in); err != nil {
+		return err
+	}
+	if in.Name != nil {
+		g.Name = strings.TrimSpace(*in.Name)
+	}
+	if g.Name == "" || len(g.Name) > 255 {
+		return domain.ErrInvalid
+	}
+	if in.Description != nil {
+		g.Description = *in.Description
+	}
+	if g.ScopeID == "" {
+		g.ScopeID = in.Scope
+	} else if in.Scope != "" && in.Scope != g.ScopeID {
+		return domain.ErrInvalid
+	}
+	if err := c.at(g.ScopeID); err != nil {
+		return err
+	}
+	if in.Parent != nil {
+		if *in.Parent != "" {
+			parent, err := c.editGroup(*in.Parent, true)
+			if err != nil {
+				return err
+			}
+			if parent.ScopeID != g.ScopeID {
+				return iam.ErrForbidden
+			}
+			if err := c.walkParents(parent, func(p id.Group) error {
+				if p.ID == g.ID {
+					return domain.ErrInvalid
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		g.ParentID = *in.Parent
+	}
+	g.UpdatedAt = c.now
+	return nil
+}
+
+func (c *request) createGroup() (any, error) {
+	key, err := cryptox.RandomID("grp")
+	if err != nil {
+		return nil, err
+	}
+	g := id.Group{ID: key, RealmID: c.realm.ID, CreatedAt: c.now}
+	if err := c.patchGroup(&g); err != nil {
+		return nil, err
+	}
+	c.event.ResourceID = g.ID
+	return g, c.tx.CreateGroup(c.ctx, g)
+}
+
+func (c *request) walkParents(g id.Group, visit func(id.Group) error) error {
+	seen := map[string]bool{}
+	for {
+		if seen[g.ID] {
+			return domain.ErrInvalid
+		}
+		seen[g.ID] = true
+		if err := visit(g); err != nil {
+			return err
+		}
+		if g.ParentID == "" {
+			return nil
+		}
+		next, err := c.tx.GetGroup(c.ctx, c.realm.ID, g.ParentID)
+		if err != nil {
+			return err
+		}
+		g = next
+	}
+}
+
+func (c *request) editGroup(gid string, adding bool) (id.Group, error) {
+	g, err := c.tx.GetGroup(c.ctx, c.realm.ID, gid)
+	if err != nil {
+		return g, err
+	}
+	if _, err := c.scope(g.ScopeID); err != nil {
+		return g, err
+	}
+	if err := c.require("iam:groups.write", g.ScopeID); err != nil {
+		return g, err
+	}
+	if !adding {
+		return g, nil
+	}
+	// Adding a member implicitly delegates every parent group's assignments.
+	err = c.walkParents(g, func(group id.Group) error {
+		f := store.BindingFilter{RealmID: c.realm.ID, SubjectType: authz.SubjectTypeGroup, SubjectID: group.ID, Limit: 200}
+		for {
+			page, err := c.tx.PageBindings(c.ctx, f)
+			if err != nil {
+				return err
+			}
+			for _, b := range page.Items {
+				if err := c.require("iam:bindings.write", b.ScopeID); err != nil {
+					return err
+				}
+				if err := c.rt.Policy.ValidateBindingWrite(c.ctx, c.tx, c.actor, b); err != nil {
+					return err
+				}
+			}
+			f.Offset += len(page.Items)
+			if len(page.Items) == 0 || f.Offset >= page.Total {
+				break
+			}
+		}
+		gf := store.GrantFilter{RealmID: c.realm.ID, SubjectType: authz.SubjectTypeGroup, SubjectID: group.ID, Limit: 200}
+		for {
+			page, err := c.tx.PageGrants(c.ctx, gf)
+			if err != nil {
+				return err
+			}
+			for _, grant := range page.Items {
+				if err := c.require("iam:bindings.write", grant.ScopeID); err != nil {
+					return err
+				}
+				if err := c.rt.Policy.ValidateGrantWrite(c.ctx, c.tx, c.actor, grant); err != nil {
+					return err
+				}
+			}
+			gf.Offset += len(page.Items)
+			if len(page.Items) == 0 || gf.Offset >= page.Total {
+				return nil
+			}
+		}
+	})
+	return g, err
+}
+
+func (c *request) updateGroup() (any, error) {
+	g, err := c.editGroup(c.id, false)
+	if err != nil {
+		return nil, err
+	}
+	parent := g.ParentID
+	if err := c.patchGroup(&g); err != nil {
+		return nil, err
+	}
+	if err := c.tx.UpdateGroup(c.ctx, g); err != nil {
+		return nil, err
+	}
+	if g.ParentID != parent {
+		return g, c.lastAdmin("", "")
+	}
+	return g, nil
+}
+
+func (c *request) deleteGroup() (any, error) {
+	g, err := c.editGroup(c.id, false)
+	if err != nil {
+		return nil, err
+	}
+	c.event.ScopeID = g.ScopeID
+	if err := c.tx.DeleteGroup(c.ctx, c.realm.ID, c.id); err != nil {
+		return nil, err
+	}
+	return nil, c.lastAdmin("", "")
+}
+
+func (c *request) listGroupMembers() (any, error) {
+	g, err := c.tx.GetGroup(c.ctx, c.realm.ID, c.id)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.at(g.ScopeID); err != nil {
+		return nil, err
+	}
+	if err := c.require("iam:accounts.read", c.realm.RootScopeID); err != nil {
+		return nil, err
+	}
+	ids, err := c.tx.ListGroupMemberIDs(c.ctx, c.realm.ID, c.id)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]userView, 0, len(ids))
+	for _, key := range ids {
+		a, err := c.tx.GetAccount(c.ctx, c.realm.ID, key)
+		if err != nil {
+			return nil, err
+		}
+		v, err := c.user(a)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return domain.NewPage(out), nil
+}
+
+func (c *request) changeMembers() (any, error) {
+	var in struct {
+		IDs []string `json:"account_ids"`
+	}
+	if err := c.decode(&in); err != nil || len(in.IDs) == 0 {
+		return nil, domain.ErrInvalid
+	}
+	adding := c.r.Method == http.MethodPost
+	g, err := c.editGroup(c.id, adding)
+	if err != nil {
+		return nil, err
+	}
+	c.event.ScopeID = g.ScopeID
+	for _, key := range in.IDs {
+		if _, err := c.tx.GetAccount(c.ctx, c.realm.ID, key); err != nil {
+			return nil, err
+		}
+		if adding {
+			err = c.tx.AddGroupMember(c.ctx, c.realm.ID, c.id, key)
+		} else {
+			err = c.tx.RemoveGroupMember(c.ctx, c.realm.ID, c.id, key)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !adding {
+		return nil, c.lastAdmin("", "")
+	}
+	return nil, nil
+}

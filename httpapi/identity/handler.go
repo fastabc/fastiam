@@ -4,10 +4,8 @@ package identity
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -27,13 +25,24 @@ type Config struct {
 	RealmID                  string // required default realm ID
 	Auth                     *iam.AuthService
 	CSRF                     middleware.CSRFConfig
-	OAuthLinkCallbackBaseURL string // optional base URL up to the handler mount prefix (e.g. "https://example.com/auth") used to build /oauth/links/{provider}/callback
-	OAuthLinkReturnURL       string // optional default relative return path after OAuth link callback (default "/account?tab=security")
+	Invitations              *iam.InvitationService // optional: use the policy-bound service returned by admin.Handler.Invitations
+	CookieOnly               bool                   // issue session tokens only via secure host-only cookies; independent of PAT endpoints
+	EnableProfileWrite       bool
+	EnablePasswordChange     bool
+	DisableSelfRegister      bool // does not disable explicitly configured invitation redemption
+	DisablePersonalTokens    bool
+	AvatarHosts              []string // exact HTTPS authorities; empty allows only preset avatars
+	OAuthLinkCallbackBaseURL string   // optional base URL up to the handler mount prefix (e.g. "https://example.com/auth") used to build /oauth/links/{provider}/callback
+	OAuthLinkReturnURL       string   // optional default relative return path after OAuth link callback (default "/account?tab=security")
 }
 
 // Handler serves the core /auth/* endpoints on a pure net/http ServeMux.
 type Handler struct {
 	auth                     *iam.AuthService
+	invitations              *iam.InvitationService
+	cookieOnly               bool
+	disableSelfRegister      bool
+	avatarHosts              []string
 	realmID                  string
 	oauthLinkCallbackBaseURL string
 	oauthLinkReturnURL       string
@@ -51,6 +60,9 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.Auth == nil || strings.TrimSpace(cfg.RealmID) == "" {
 		return nil, errors.New("httpapi/identity: Auth and RealmID are required")
 	}
+	if cfg.Invitations != nil && !cfg.Invitations.AuthorizedFor(cfg.Auth) {
+		return nil, errors.New("httpapi/identity: invitation redemption requires an authorizer on the same auth service")
+	}
 	returnURL := strings.TrimSpace(cfg.OAuthLinkReturnURL)
 	if returnURL == "" {
 		returnURL = defaultOAuthLinkReturnURL
@@ -60,6 +72,10 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 	h := &Handler{
 		auth:                     cfg.Auth,
+		invitations:              cfg.Invitations,
+		cookieOnly:               cfg.CookieOnly,
+		disableSelfRegister:      cfg.DisableSelfRegister,
+		avatarHosts:              append([]string(nil), cfg.AvatarHosts...),
 		realmID:                  strings.TrimSpace(cfg.RealmID),
 		oauthLinkCallbackBaseURL: strings.TrimRight(strings.TrimSpace(cfg.OAuthLinkCallbackBaseURL), "/"),
 		oauthLinkReturnURL:       returnURL,
@@ -84,6 +100,15 @@ func NewHandler(cfg Config) (*Handler, error) {
 
 	h.mux.Handle("POST /auth/login", http.HandlerFunc(h.handleLogin))
 	h.mux.Handle("POST /auth/register", http.HandlerFunc(h.handleRegister))
+	if cfg.Invitations != nil {
+		h.mux.HandleFunc("POST /auth/invitations/register", h.handleInvitationRegister)
+	}
+	if cfg.EnableProfileWrite {
+		h.mux.Handle("PATCH /auth/me", csrf(session(h.handleUpdateProfile)))
+	}
+	if cfg.EnablePasswordChange {
+		h.mux.Handle("POST /auth/password/change", csrf(session(h.handleChangePassword)))
+	}
 	h.mux.Handle("POST /auth/logout", csrf(session(h.handleLogout)))
 	h.mux.Handle("GET /auth/me", authn(http.HandlerFunc(h.handleMe)))
 	h.mux.Handle("GET /auth/sessions", session(h.handleListSessions))
@@ -92,9 +117,11 @@ func NewHandler(cfg Config) (*Handler, error) {
 	h.mux.Handle("POST /auth/mfa/enroll", csrf(session(h.handleMFAEnroll)))
 	h.mux.Handle("POST /auth/mfa/confirm", csrf(session(h.handleMFAConfirm)))
 	h.mux.Handle("POST /auth/mfa/disable", csrf(session(h.handleMFADisable)))
-	h.mux.Handle("POST /auth/tokens", csrf(session(h.handleCreateToken)))
-	h.mux.Handle("GET /auth/tokens", session(h.handleListTokens))
-	h.mux.Handle("DELETE /auth/tokens/{id}", csrf(session(h.handleRevokeToken)))
+	if !cfg.DisablePersonalTokens {
+		h.mux.Handle("POST /auth/tokens", csrf(session(h.handleCreateToken)))
+		h.mux.Handle("GET /auth/tokens", session(h.handleListTokens))
+		h.mux.Handle("DELETE /auth/tokens/{id}", csrf(session(h.handleRevokeToken)))
+	}
 	h.mux.Handle("GET /auth/oauth/links", session(h.handleListOAuthLinks))
 	h.mux.Handle("POST /auth/oauth/links/{provider}/start", csrf(session(h.handleStartOAuthLink)))
 	h.mux.Handle("GET /auth/oauth/links/{provider}/callback", http.HandlerFunc(h.handleOAuthLinkCallback))
@@ -110,6 +137,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !h.sessionTransport(w, r) {
+		return
+	}
 	var body struct {
 		Identifier string `json:"identifier"`
 		Password   string `json:"password"`
@@ -133,19 +163,19 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeLoginError(w, err)
 		return
 	}
-	if res.Cookie != nil {
-		http.SetCookie(w, res.Cookie)
-	}
-	_ = httpx.WriteJSON(w, http.StatusOK, sessionResponse{
-		Token:   res.Token,
-		Session: res.Session,
-		Account: res.Account,
-	})
+	h.writeSession(w, res, http.StatusOK)
 }
 
 func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if h.disableSelfRegister {
+		writeIAMError(w, iam.ErrRegistrationDisabled)
+		return
+	}
+	if !h.sessionTransport(w, r) {
+		return
+	}
 	var body iam.SelfRegisterInput
-	if err := httpx.DecodeJSON(w, r, 16<<10, &body); err != nil {
+	if err := httpx.DecodeJSON(w, r, 16<<10, &body, strictJSON); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -156,14 +186,7 @@ func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeIAMError(w, err)
 		return
 	}
-	if res.Cookie != nil {
-		http.SetCookie(w, res.Cookie)
-	}
-	_ = httpx.WriteJSON(w, http.StatusCreated, sessionResponse{
-		Token:   res.Token,
-		Session: res.Session,
-		Account: res.Account,
-	})
+	h.writeSession(w, res, http.StatusCreated)
 }
 
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -321,243 +344,6 @@ func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func oauthLinkStateCookieName(https bool) string {
-	if https {
-		return "__Host-iam_oauth_link_state"
-	}
-	return "_iam_oauth_link_state"
-}
-
-func oauthLinkReturnCookieName(https bool) string {
-	if https {
-		return "__Host-iam_oauth_link_return"
-	}
-	return "_iam_oauth_link_return"
-}
-
-func sanitizeRelativeReturnPath(raw string) (string, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return "", nil
-	}
-	if len(s) > 512 || !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/\\") {
-		return "", errors.New("invalid return_to path")
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c <= 0x20 || c >= 0x7f || c == '\\' || c == '#' {
-			return "", errors.New("invalid return_to path")
-		}
-	}
-	u, err := url.Parse(s)
-	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" || u.Fragment != "" {
-		return "", errors.New("invalid return_to path")
-	}
-	return s, nil
-}
-
-func (h *Handler) handleListOAuthLinks(w http.ResponseWriter, r *http.Request) {
-	p, _ := domainid.PrincipalFrom(r.Context())
-	res, err := h.auth.ListOAuthLinks(r.Context(), p)
-	if err != nil {
-		writeIAMError(w, err)
-		return
-	}
-	_ = httpx.WriteJSON(w, http.StatusOK, res)
-}
-
-func (h *Handler) handleStartOAuthLink(w http.ResponseWriter, r *http.Request) {
-	p, _ := domainid.PrincipalFrom(r.Context())
-	providerID := strings.TrimSpace(r.PathValue("provider"))
-	var body struct {
-		ReturnTo string `json:"return_to,omitempty"`
-	}
-	if err := httpx.DecodeOptionalJSON(w, r, 8<<10, &body); err != nil {
-		writeDecodeError(w, err)
-		return
-	}
-	returnTo := h.oauthLinkReturnURL
-	if strings.TrimSpace(body.ReturnTo) != "" {
-		clean, err := sanitizeRelativeReturnPath(body.ReturnTo)
-		if err != nil {
-			middleware.WriteError(w, http.StatusBadRequest, "ERR_INVALID", "invalid return_to path")
-			return
-		}
-		returnTo = clean
-	}
-
-	meta := middleware.RequestMetaForRequest(r)
-	https := meta.HTTPS || r.TLS != nil
-	var callbackURL string
-	if h.oauthLinkCallbackBaseURL != "" {
-		callbackURL = h.oauthLinkCallbackBaseURL + "/oauth/links/" + url.PathEscape(providerID) + "/callback"
-	} else {
-		if meta.Authority == "" {
-			middleware.WriteError(w, http.StatusBadRequest, "ERR_INVALID", "unable to determine oauth callback URL")
-			return
-		}
-		scheme := "http"
-		if https {
-			scheme = "https"
-		}
-		prefix := "/auth"
-		if idx := strings.Index(r.URL.Path, "/oauth/links/"); idx >= 0 {
-			prefix = r.URL.Path[:idx]
-		}
-		callbackURL = scheme + "://" + meta.Authority + prefix + "/oauth/links/" + url.PathEscape(providerID) + "/callback"
-	}
-
-	authURL, state, err := h.auth.StartOAuthLink(r.Context(), p, providerID, callbackURL)
-	if err != nil {
-		writeIAMError(w, err)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     oauthLinkStateCookieName(https),
-		Value:    state,
-		Path:     "/",
-		MaxAge:   600,
-		HttpOnly: true,
-		Secure:   https,
-		SameSite: http.SameSiteLaxMode,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     oauthLinkReturnCookieName(https),
-		Value:    url.QueryEscape(returnTo),
-		Path:     "/",
-		MaxAge:   600,
-		HttpOnly: true,
-		Secure:   https,
-		SameSite: http.SameSiteLaxMode,
-	})
-	_ = httpx.WriteJSON(w, http.StatusOK, map[string]string{"auth_url": authURL})
-}
-
-func (h *Handler) handleOAuthLinkCallback(w http.ResponseWriter, r *http.Request) {
-	providerID := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
-	https := middleware.RequestMetaForRequest(r).HTTPS || r.TLS != nil
-
-	returnTo := h.oauthLinkReturnURL
-	if c, err := r.Cookie(oauthLinkReturnCookieName(https)); err == nil {
-		if decoded, uerr := url.QueryUnescape(c.Value); uerr == nil {
-			if clean, serr := sanitizeRelativeReturnPath(decoded); serr == nil && clean != "" {
-				returnTo = clean
-			}
-		}
-	}
-
-	// Always clear transient OAuth link cookies.
-	for _, name := range []string{oauthLinkStateCookieName(https), oauthLinkReturnCookieName(https)} {
-		http.SetCookie(w, &http.Cookie{
-			Name:     name,
-			Value:    "",
-			Path:     "/",
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   https,
-			SameSite: http.SameSiteLaxMode,
-		})
-	}
-
-	redirectResult := func(vals url.Values) {
-		http.Redirect(w, r, returnTo+"#"+vals.Encode(), http.StatusSeeOther)
-	}
-	redirectErr := func(code string) {
-		redirectResult(url.Values{"oauth_link_error": {code}, "oauth_provider": {providerID}})
-	}
-
-	var code, state, oauthErr, appleUser string
-	requireStateCookie := true
-	if r.Method == http.MethodPost {
-		idp, err := h.auth.IdPs().Get(r.Context(), h.realmID, providerID)
-		if err != nil || !idp.Enabled {
-			redirectErr("provider_unavailable")
-			return
-		}
-		if idp.Kind == domainid.IdPKindApple {
-			requireStateCookie = false
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-		if err := r.ParseForm(); err != nil {
-			redirectErr("invalid_callback")
-			return
-		}
-		code = r.PostFormValue("code")
-		state = r.PostFormValue("state")
-		oauthErr = r.PostFormValue("error")
-		if idp.Kind == domainid.IdPKindApple {
-			appleUser = r.PostFormValue("user")
-		}
-	} else {
-		q := r.URL.Query()
-		code = q.Get("code")
-		state = q.Get("state")
-		oauthErr = q.Get("error")
-	}
-
-	if requireStateCookie {
-		c, err := r.Cookie(oauthLinkStateCookieName(https))
-		if err != nil || state == "" || subtle.ConstantTimeCompare([]byte(c.Value), []byte(state)) != 1 {
-			redirectErr("invalid_state")
-			return
-		}
-	}
-	if oauthErr != "" {
-		redirectErr("provider_rejected")
-		return
-	}
-
-	ticket, err := h.auth.HandleOAuthLinkCallback(r.Context(), h.realmID, providerID, code, state, appleUser)
-	if err != nil {
-		redirectErr(oauthLinkCallbackErrorCode(err))
-		return
-	}
-	redirectResult(url.Values{"oauth_link_ticket": {ticket}, "oauth_provider": {providerID}})
-}
-
-func oauthLinkCallbackErrorCode(err error) string {
-	switch {
-	case errors.Is(err, iam.ErrOAuthInvalidState):
-		return "invalid_state"
-	case errors.Is(err, iam.ErrOAuthIdentityAlreadyLinked):
-		return "already_linked"
-	case errors.Is(err, iam.ErrOAuthProviderAlreadyLinked):
-		return "provider_already_linked"
-	case errors.Is(err, iam.ErrOAuthDomainDenied):
-		return "domain_denied"
-	case errors.Is(err, iam.ErrIdPDisabled), errors.Is(err, iam.ErrIdPNotFound):
-		return "provider_unavailable"
-	default:
-		return "link_failed"
-	}
-}
-
-func (h *Handler) handleCompleteOAuthLink(w http.ResponseWriter, r *http.Request) {
-	p, _ := domainid.PrincipalFrom(r.Context())
-	var body struct {
-		Ticket string `json:"ticket"`
-	}
-	if err := httpx.DecodeJSON(w, r, 8<<10, &body); err != nil {
-		writeDecodeError(w, err)
-		return
-	}
-	linked, err := h.auth.CompleteOAuthLink(r.Context(), p, body.Ticket)
-	if err != nil {
-		writeIAMError(w, err)
-		return
-	}
-	_ = httpx.WriteJSON(w, http.StatusOK, map[string]any{"identity": linked})
-}
-
-func (h *Handler) handleUnlinkOAuthIdentity(w http.ResponseWriter, r *http.Request) {
-	p, _ := domainid.PrincipalFrom(r.Context())
-	if err := h.auth.UnlinkOAuthIdentity(r.Context(), p, r.PathValue("provider")); err != nil {
-		writeIAMError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	middleware.WriteError(w, status, code, msg)
 }
@@ -608,10 +394,11 @@ func writeIAMError(w http.ResponseWriter, err error) {
 		middleware.WriteError(w, http.StatusForbidden, "ERR_REGISTRATION_DISABLED", "registration disabled")
 	case errors.Is(err, iam.ErrTOTPEnrollmentRequired):
 		middleware.WriteError(w, http.StatusForbidden, "ERR_TOTP_ENROLLMENT_REQUIRED", "totp mfa enrollment required")
+	case errors.Is(err, iam.ErrStepUpTOTPRequired):
+		middleware.WriteError(w, http.StatusForbidden, "STEP_UP_TOTP_REQUIRED", "totp step-up required")
 	case errors.Is(err, iam.ErrStepUpRequired),
-		errors.Is(err, iam.ErrStepUpTOTPRequired),
 		errors.Is(err, iam.ErrStepUpInvalid):
-		middleware.WriteError(w, http.StatusForbidden, "ERR_STEP_UP_REQUIRED", "step-up verification required")
+		middleware.WriteError(w, http.StatusForbidden, "STEP_UP_REQUIRED", "step-up verification required")
 	case errors.Is(err, iam.ErrForbidden),
 		errors.Is(err, iam.ErrAccountLocked),
 		errors.Is(err, iam.ErrAccountInactive),
@@ -640,7 +427,7 @@ func writeIAMError(w http.ResponseWriter, err error) {
 	case errors.Is(err, iam.ErrInvalidPassword):
 		middleware.WriteError(w, http.StatusBadRequest, "ERR_INVALID_PASSWORD", "password does not meet policy requirements")
 	case errors.Is(err, iam.ErrInvalidToken),
-		errors.Is(err, iam.ErrInvalidInvitation),
+		errors.Is(err, iam.ErrInvalidInvitation), errors.Is(err, iam.ErrInvitationUnavailable),
 		errors.Is(err, domain.ErrInvalid):
 		middleware.WriteError(w, http.StatusBadRequest, "ERR_INVALID", "invalid request")
 	case errors.Is(err, iam.ErrTOTPRequired):

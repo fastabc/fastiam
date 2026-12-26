@@ -1,0 +1,332 @@
+package admin
+
+import (
+	"errors"
+	"net/mail"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/fastabc/fastiam/domain"
+	"github.com/fastabc/fastiam/domain/authz"
+	id "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/iam"
+	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
+)
+
+const RevokeAccessAction = "iam:account.revoke_access"
+
+type userView struct {
+	ID          string             `json:"id"`
+	Email       string             `json:"email"`
+	Username    string             `json:"username,omitempty"`
+	DisplayName string             `json:"display_name"`
+	Kind        id.AccountKind     `json:"kind"`
+	State       id.AdminState      `json:"admin_state"`
+	Status      id.EffectiveStatus `json:"effective_status"`
+	MFA         bool               `json:"mfa_enabled"`
+	LockedUntil *time.Time         `json:"locked_until,omitempty"`
+	Attributes  map[string]string  `json:"attributes,omitempty"`
+	CreatedAt   time.Time          `json:"created_at"`
+}
+
+func (c *request) user(a id.Account) (userView, error) {
+	v := id.EvaluateAccountAvailability(a, c.now)
+	out := userView{ID: a.ID, Email: a.Email, Username: a.Username, DisplayName: a.DisplayName, Kind: a.Kind,
+		State: v.AdminState, Status: v.EffectiveStatus, LockedUntil: a.LockedUntil, Attributes: a.Attributes, CreatedAt: a.CreatedAt}
+	creds, err := c.tx.ListCredentials(c.ctx, c.realm.ID, a.ID, id.CredentialTypeTOTP)
+	if err != nil {
+		return out, err
+	}
+	for _, cred := range creds {
+		if cred.RevokedAt == nil && cred.SecretHash != "" {
+			out.MFA = true
+			break
+		}
+	}
+	return out, nil
+}
+
+func (c *request) listUsers() (any, error) {
+	f := store.AccountFilter{RealmID: c.realm.ID, Limit: c.page.Limit, Offset: c.page.Offset, Search: c.query.Get("q"),
+		AdminState: id.AdminState(c.query.Get("admin_state")), Kind: id.AccountKind(c.query.Get("kind"))}
+	if f.AdminState != "" && !f.AdminState.Valid() || f.Kind != "" && !f.Kind.Valid() {
+		return nil, domain.ErrInvalid
+	}
+	p, err := c.tx.PageAccounts(c.ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	out := domain.Page[userView]{Total: p.Total, Limit: f.Limit, Offset: f.Offset, Items: make([]userView, 0, len(p.Items))}
+	for _, a := range p.Items {
+		u, err := c.user(a)
+		if err != nil {
+			return nil, err
+		}
+		out.Items = append(out.Items, u)
+	}
+	return out, nil
+}
+
+var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,62}$`)
+
+func validateAccount(a id.Account) error {
+	if a.DisplayName == "" || len(a.DisplayName) > 255 || a.Username != "" && !usernamePattern.MatchString(a.Username) || !a.Kind.Valid() || !a.AdminState.Valid() {
+		return domain.ErrInvalid
+	}
+	return nil
+}
+
+func (c *request) createUser() (any, error) {
+	var in struct {
+		Email       string         `json:"email"`
+		Username    string         `json:"username"`
+		DisplayName string         `json:"display_name"`
+		Kind        id.AccountKind `json:"kind"`
+		Groups      []string       `json:"group_ids"`
+		Role        string         `json:"role_id"`
+		Scope       string         `json:"scope_id"`
+	}
+	if err := c.decode(&in); err != nil {
+		return nil, err
+	}
+	in.Email = strings.ToLower(strings.TrimSpace(in.Email))
+	addr, err := mail.ParseAddress(in.Email)
+	if err != nil || addr.Address != in.Email || len(in.Email) > 254 {
+		return nil, domain.ErrInvalid
+	}
+	if in.Kind == "" {
+		in.Kind = id.AccountKindHuman
+	}
+	key, err := cryptox.RandomID("acc")
+	if err != nil {
+		return nil, err
+	}
+	a := id.Account{ID: key, RealmID: c.realm.ID, Email: in.Email, Username: strings.ToLower(strings.TrimSpace(in.Username)), DisplayName: strings.TrimSpace(in.DisplayName),
+		Kind: in.Kind, AdminState: id.AccountAdminEnabled, CreatedAt: c.now, UpdatedAt: c.now}
+	if err := validateAccount(a); err != nil {
+		return nil, err
+	}
+	if in.Scope == "" {
+		in.Scope = c.realm.RootScopeID
+	}
+	if err := c.at(in.Scope); err != nil {
+		return nil, err
+	}
+	if len(in.Groups) > 0 && !enabled(c.cfg.Features.AllowGroups) {
+		return nil, iam.ErrForbidden
+	}
+	for _, gid := range in.Groups {
+		if _, err := c.editGroup(gid, true); err != nil {
+			return nil, err
+		}
+	}
+	if in.Role != "" {
+		if err := c.require("iam:bindings.write", in.Scope); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.tx.CreateAccount(c.ctx, a); err != nil {
+		return nil, err
+	}
+	for _, gid := range in.Groups {
+		if err := c.tx.AddGroupMember(c.ctx, c.realm.ID, gid, key); err != nil {
+			return nil, err
+		}
+	}
+	if in.Role != "" {
+		bid, err := cryptox.RandomID("bnd")
+		if err != nil {
+			return nil, err
+		}
+		b := authz.PolicyBinding{ID: bid, ScopeID: in.Scope, RealmID: c.realm.ID, RoleID: in.Role, SubjectType: authz.SubjectTypeAccount, SubjectID: key, Inheritable: true, CreatedAt: c.now}
+		if err := c.rt.Policy.ValidateBindingWrite(c.ctx, c.tx, c.actor, b); err != nil {
+			return nil, err
+		}
+		if err := c.tx.CreateBinding(c.ctx, b); err != nil {
+			return nil, err
+		}
+	}
+	c.event.ResourceID = key
+	return c.user(a)
+}
+
+func (c *request) lastAdmin(exclude, binding string) error {
+	if !c.realm.System {
+		return nil
+	}
+	return iam.CheckLastSystemAdminAt(c.ctx, c.tx, exclude, binding, "", "", c.now)
+}
+
+func (c *request) updateUser() (any, error) {
+	var in struct {
+		DisplayName *string           `json:"display_name"`
+		Username    *string           `json:"username"`
+		State       *id.AdminState    `json:"admin_state"`
+		Attributes  map[string]string `json:"attributes"`
+	}
+	if err := c.decode(&in); err != nil {
+		return nil, err
+	}
+	a, err := c.tx.GetAccount(c.ctx, c.realm.ID, c.id)
+	if err != nil {
+		return nil, err
+	}
+	if in.DisplayName != nil {
+		a.DisplayName = strings.TrimSpace(*in.DisplayName)
+	}
+	if in.Username != nil {
+		a.Username = strings.ToLower(strings.TrimSpace(*in.Username))
+	}
+	if in.Attributes != nil {
+		// Attributes participate in ABAC decisions.
+		if err := c.require("iam:bindings.write", c.realm.RootScopeID); err != nil {
+			return nil, err
+		}
+		a.Attributes = in.Attributes
+	}
+	if in.State != nil {
+		a.AdminState = *in.State
+		if a.AdminState != id.AccountAdminEnabled {
+			if err := c.lastAdmin(a.ID, ""); err != nil {
+				return nil, err
+			}
+			if err := c.tx.RevokeAllAccountSessions(c.ctx, c.realm.ID, a.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := validateAccount(a); err != nil {
+		return nil, err
+	}
+	a.UpdatedAt = c.now
+	if err := c.tx.UpdateAccount(c.ctx, a); err != nil {
+		return nil, err
+	}
+	return c.user(a)
+}
+
+func (c *request) unlockAccount() (any, error) {
+	a, err := c.rt.IAM.UnlockAccountOnTx(c.ctx, c.tx, c.realm.ID, c.id)
+	if err != nil {
+		return nil, err
+	}
+	return c.user(a)
+}
+
+func (c *request) resetAccountPassword() (any, error) {
+	raw, _, err := c.rt.IAM.CreatePasswordResetOnTx(c.ctx, c.tx, c.realm.ID, c.id)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"reset_url": "/reset-password#token=" + url.QueryEscape(raw)}, nil
+}
+
+func (c *request) resetAccountMFA() (any, error) {
+	if _, err := c.tx.GetAccount(c.ctx, c.realm.ID, c.id); err != nil {
+		return nil, err
+	}
+	for _, kind := range []id.CredentialType{id.CredentialTypeTOTP, id.CredentialTypeTOTPRecovery} {
+		creds, err := c.tx.ListCredentials(c.ctx, c.realm.ID, c.id, kind)
+		if err != nil {
+			return nil, err
+		}
+		for _, cred := range creds {
+			if err := c.tx.DeleteCredential(c.ctx, c.realm.ID, cred.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return nil, c.tx.RevokeAllAccountSessions(c.ctx, c.realm.ID, c.id)
+}
+
+func (c *request) revokeAccountPreview() (any, error) {
+	a, err := c.tx.GetAccount(c.ctx, c.realm.ID, c.id)
+	if err != nil {
+		return nil, err
+	}
+	guard := c.lastAdmin(c.id, "")
+	if guard != nil && !errors.Is(guard, iam.ErrLastSystemAdmin) {
+		return nil, guard
+	}
+	sessions, err := c.activeSessions(c.id)
+	if err != nil {
+		return nil, err
+	}
+	creds, err := c.tx.ListCredentials(c.ctx, c.realm.ID, c.id, "")
+	if err != nil {
+		return nil, err
+	}
+	pats, keys, pending := 0, 0, 0
+	for _, v := range creds {
+		if v.RevokedAt != nil || v.ExpiresAt != nil && !c.now.Before(*v.ExpiresAt) {
+			continue
+		}
+		switch v.Type {
+		case id.CredentialTypePAT:
+			pats++
+		case id.CredentialTypeServiceKey:
+			keys++
+		}
+	}
+	f := store.InvitationFilter{RealmID: c.realm.ID, Status: id.InvitationPending, Limit: 200}
+	for {
+		page, err := c.tx.PageInvitations(c.ctx, f, c.now)
+		if err != nil {
+			return nil, err
+		}
+		for _, inv := range page.Items {
+			if inv.AccountID == a.ID || inv.AccountID == "" && a.Email != "" && strings.EqualFold(inv.Email, a.Email) {
+				pending++
+			}
+		}
+		f.Offset += len(page.Items)
+		if len(page.Items) == 0 || f.Offset >= page.Total {
+			break
+		}
+	}
+	return map[string]any{"active_sessions": len(sessions), "active_pats": pats, "active_service_keys": keys, "pending_invitations": pending, "is_last_admin": guard != nil}, nil
+}
+
+func (c *request) revokeAccountAccess() (any, error) {
+	if err := c.stepUp(RevokeAccessAction); err != nil {
+		return nil, err
+	}
+	a, err := c.tx.GetAccount(c.ctx, c.realm.ID, c.id)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.lastAdmin(a.ID, ""); err != nil {
+		return nil, err
+	}
+	a.AdminState = id.AccountAdminLockedPermanent
+	a.LockedUntil = nil
+	a.UpdatedAt = c.now
+	if err := c.tx.UpdateAccount(c.ctx, a); err != nil {
+		return nil, err
+	}
+	if err := c.tx.RevokeAllAccountSessions(c.ctx, c.realm.ID, c.id); err != nil {
+		return nil, err
+	}
+	creds, err := c.tx.ListCredentials(c.ctx, c.realm.ID, c.id, "")
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range creds {
+		if v.RevokedAt == nil && (v.Type == id.CredentialTypePAT || v.Type == id.CredentialTypeServiceKey) {
+			if err := c.tx.RevokeCredential(c.ctx, c.realm.ID, v.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if _, err := c.tx.RevokeAccountAuthTokens(c.ctx, c.realm.ID, c.id); err != nil {
+		return nil, err
+	}
+	if err := c.tx.DeletePasswordResets(c.ctx, c.realm.ID, c.id); err != nil {
+		return nil, err
+	}
+	_, err = c.tx.RevokePendingAccountInvitations(c.ctx, c.realm.ID, c.id, a.Email, c.now)
+	return nil, err
+}

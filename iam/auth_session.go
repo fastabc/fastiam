@@ -157,6 +157,7 @@ func (s *AuthService) authenticateSessionOnStore(
 		RealmID:        sess.RealmID,
 		AccountID:      sess.AccountID,
 		DisplayName:    acc.DisplayName,
+		Username:       acc.Username,
 		Email:          acc.Email,
 		AvatarURL:      acc.AvatarURL,
 		ClientID:       sess.ClientID,
@@ -446,6 +447,23 @@ func (s *AuthService) issueSessionTxWithRehash(
 	https bool,
 	now time.Time,
 ) (SessionResult, error) {
+	return s.issueSession(ctx, nil, rm, acc, expectedPWHash, rehashCred, expectedTOTPHash, recoveryCredID, clientID, ip, ua, method, https, now)
+}
+
+func (s *AuthService) issueSession(
+	ctx context.Context,
+	existing storage.Store,
+	rm domainid.Realm,
+	acc domainid.Account,
+	expectedPWHash string,
+	rehashCred *domainid.Credential,
+	expectedTOTPHash string,
+	recoveryCredID string,
+	clientID string,
+	ip, ua, method string,
+	https bool,
+	now time.Time,
+) (SessionResult, error) {
 	sessID, err := cryptox.RandomID("sess")
 	if err != nil {
 		return SessionResult{}, err
@@ -474,7 +492,7 @@ func (s *AuthService) issueSessionTxWithRehash(
 	}
 
 	var refreshed domainid.Account
-	err = s.withAuditTx(ctx, func(tx storage.Store) error {
+	persist := func(tx storage.Store) error {
 		current, err := lockAccountForLoginOnTx(ctx, tx, rm.ID, acc)
 		if err != nil {
 			return err
@@ -554,7 +572,12 @@ func (s *AuthService) issueSessionTxWithRehash(
 		}
 		refreshed, err = tx.GetAccount(ctx, rm.ID, current.ID)
 		return err
-	})
+	}
+	if existing != nil {
+		err = persist(existing)
+	} else {
+		err = s.withAuditTx(ctx, persist)
+	}
 	if err != nil {
 		return SessionResult{}, err
 	}

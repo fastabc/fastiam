@@ -171,7 +171,7 @@ func TestKVTransactionSnapshotIgnoresDelayedWatch(t *testing.T) {
 	if err := writer.CreateRealm(ctx, r); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reader.ListRealms(ctx); err != nil { // arm stale replica watch
+	if _, err := reader.ListRealms(ctx); err != nil { // first committed view
 		t.Fatal(err)
 	}
 	r.Name = "After"
@@ -195,6 +195,10 @@ func TestKVTransactionSnapshotIgnoresDelayedWatch(t *testing.T) {
 	got, err := reader.GetRealm(ctx, r.ID)
 	if err != nil || got.Name != "After" {
 		t.Fatalf("point read name=%q err=%v", got.Name, err)
+	}
+	listed, err := reader.ListRealms(ctx)
+	if err != nil || len(listed) != 1 || listed[0].Name != "After" {
+		t.Fatalf("delayed watch caused stale listing: %+v, %v", listed, err)
 	}
 	check := func(tx store.Store) error {
 		got, err := tx.GetRealm(ctx, r.ID)

@@ -47,6 +47,9 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 	if !rm.AuthPolicy.SelfRegisterEnabled {
 		return SessionResult{}, ErrRegistrationDisabled
 	}
+	if !rm.AuthPolicy.PasswordLoginEnabled {
+		return SessionResult{}, ErrLocalPasswordDisabled
+	}
 	if s.loginRateLimit > 0 && s.limiter != nil {
 		rateIP := domain.NormalizeIP(meta.IP)
 		rateKey := fmt.Sprintf("register:%s:%s", rm.ID, rateIP)
@@ -94,8 +97,8 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 	}
 	now := s.now().UTC()
 	var (
-		acc         domainid.Account
-		commitRealm domainid.Realm
+		acc domainid.Account
+		res SessionResult
 	)
 	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		latestRealm, err := tx.GetRealm(ctx, rm.ID)
@@ -108,7 +111,15 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 		if !latestRealm.AuthPolicy.SelfRegisterEnabled {
 			return ErrRegistrationDisabled
 		}
-		commitRealm = latestRealm
+		if !latestRealm.AuthPolicy.PasswordLoginEnabled {
+			return ErrLocalPasswordDisabled
+		}
+		if err := s.validateRealmPassword(latestRealm, in.Password); err != nil {
+			return err
+		}
+		if username != "" && !latestRealm.AuthPolicy.AllowProfileUsername {
+			return ErrForbidden
+		}
 		acc = domainid.Account{
 			ID:          accID,
 			RealmID:     latestRealm.ID,
@@ -139,7 +150,7 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 				return err
 			}
 		}
-		return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+		if err := s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
 			RealmID:      latestRealm.ID,
 			ActorID:      acc.ID,
 			ActorName:    acc.DisplayName,
@@ -152,12 +163,16 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 			Target:       acc.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:   now,
-		})
+		}); err != nil {
+			return err
+		}
+		res, err = s.issueSession(ctx, tx, latestRealm, acc, pwHash, nil, "", "", "", meta.IP, meta.UserAgent, "password_register", meta.HTTPS, now)
+		return err
 	})
 	if err != nil {
 		return SessionResult{}, err
 	}
-	return s.issueSessionTx(ctx, commitRealm, acc, pwHash, "", "", meta.IP, meta.UserAgent, "password_register", meta.HTTPS, now)
+	return res, nil
 }
 
 // SetPassword sets or replaces an account's password (admin operation), deletes pending resets,
@@ -178,73 +193,9 @@ func (s *AuthService) SetPassword(ctx context.Context, realmID, accountID, newPa
 	if p, ok := domainid.PrincipalFrom(ctx); ok && p.AccountID != "" {
 		actorID = p.AccountID
 	}
-	return s.applyPasswordChange(ctx, rm, strings.TrimSpace(accountID), actorID, pwHash, domainaudit.ActionAccountResetPassword, nil)
-}
-
-// ChangePassword lets an authenticated human session change its own password after verifying currentPassword.
-func (s *AuthService) ChangePassword(ctx context.Context, principal domainid.Principal, currentPassword, newPassword string) error {
-	if principal.RealmID == "" || principal.AccountID == "" || principal.SessionID == "" || principal.Ceiling != nil {
-		return ErrUnauthorized
-	}
-	rm, err := s.realms.Get(ctx, principal.RealmID)
-	if err != nil {
-		return err
-	}
-	if !rm.Enabled || !rm.AuthPolicy.PasswordLoginEnabled {
-		return ErrLocalPasswordDisabled
-	}
-	now := s.now().UTC()
-	acc, _, err := s.verifyActiveHumanSession(ctx, s.store, rm, principal, now)
-	if err != nil {
-		return err
-	}
-	rateKey := fmt.Sprintf("chgpwd:%s:%s", rm.ID, acc.ID)
-	if s.loginRateLimit > 0 && s.limiter != nil {
-		allowed, resetAt, err := s.limiter.Take(ctx, rateKey, s.loginRateLimit, s.loginRateWindow)
-		if err != nil {
-			return err
-		}
-		if !allowed {
-			return RateLimitError{Retry: resetAt}
-		}
-	}
-	if err := s.validateRealmPassword(rm, newPassword); err != nil {
-		return err
-	}
-	// Verify current password outside write lock first.
-	creds, err := s.store.ListCredentials(ctx, rm.ID, principal.AccountID, domainid.CredentialTypePassword)
-	if err != nil {
-		return err
-	}
-	var matchedHash string
-	for _, c := range creds {
-		if c.RevokedAt == nil && s.hasher.Verify(currentPassword, c.SecretHash) {
-			matchedHash = c.SecretHash
-			break
-		}
-	}
-	if matchedHash == "" {
-		meta := domain.RequestMetaFrom(ctx)
-		var existingHash string
-		for _, c := range creds {
-			if c.RevokedAt == nil && c.SecretHash != "" {
-				existingHash = c.SecretHash
-				break
-			}
-		}
-		return s.recordPasswordFailureAndLockout(ctx, rm, acc, existingHash, acc.Email, meta.IP, meta.UserAgent, "change_password", "invalid_password", ErrInvalidCredentials, now)
-	}
-	pwHash, err := s.hasher.Hash(newPassword)
-	if err != nil {
-		return err
-	}
-	err = s.applyPasswordChange(ctx, rm, principal.AccountID, principal.AccountID, pwHash, domainaudit.ActionAuthChangePassword, func(tx storage.Store) error {
-		_, _, err := s.verifyActiveHumanSession(ctx, tx, rm, principal, s.now().UTC())
-		return err
+	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
+		return s.applyPasswordChangeOnTx(ctx, tx, rm, strings.TrimSpace(accountID), actorID, pwHash, domainaudit.ActionAccountResetPassword)
 	})
-	if err == nil && s.limiter != nil {
-		_ = s.limiter.Reset(ctx, rateKey)
-	}
 	return err
 }
 
@@ -630,30 +581,22 @@ func (s *AuthService) BootstrapSystemOwnerWithOptions(
 	return out, created, nil
 }
 
-func (s *AuthService) applyPasswordChange(ctx context.Context, rm domainid.Realm, accountID, actorID, pwHash, action string, extraCheck func(tx storage.Store) error) error {
+func (s *AuthService) applyPasswordChangeOnTx(ctx context.Context, tx storage.Store, rm domainid.Realm, accountID, actorID, pwHash, action string) error {
 	now := s.now().UTC()
-	_, err := s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
-		if extraCheck != nil {
-			if err := extraCheck(tx); err != nil {
-				return err
-			}
-		}
-		acc, err := tx.GetAccount(ctx, rm.ID, accountID)
-		if errors.Is(err, domain.ErrNotFound) {
-			return ErrAccountInactive
-		}
-		if err != nil {
-			return err
-		}
-		if err := s.SetPasswordHashOnTx(ctx, tx, rm.ID, acc.ID, pwHash); err != nil {
-			return err
-		}
-		return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
-			RealmID: rm.ID, ActorID: actorID, ScopeID: rm.RootScopeID, ResourceType: "account", ResourceID: acc.ID,
-			Action: action, Target: acc.ID, Result: domainaudit.OutcomeSuccess, OccurredAt: now,
-		})
+	acc, err := tx.GetAccount(ctx, rm.ID, accountID)
+	if errors.Is(err, domain.ErrNotFound) {
+		return ErrAccountInactive
+	}
+	if err != nil {
+		return err
+	}
+	if err := s.SetPasswordHashOnTx(ctx, tx, rm.ID, acc.ID, pwHash); err != nil {
+		return err
+	}
+	return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
+		RealmID: rm.ID, ActorID: actorID, ScopeID: rm.RootScopeID, ResourceType: "account", ResourceID: acc.ID,
+		Action: action, Target: acc.ID, Result: domainaudit.OutcomeSuccess, OccurredAt: now,
 	})
-	return err
 }
 
 func upsertPasswordCredentialOnTx(ctx context.Context, tx storage.Store, realmID, accountID, pwHash string, now time.Time) error {

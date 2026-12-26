@@ -61,6 +61,13 @@ func (s *InvitationService) WithAuthorizer(fn InvitationAuthorizer) *InvitationS
 	return &cp
 }
 
+// AuthorizedFor reports whether this service rechecks inviter authority on the
+// supplied auth backend during both issuance and redemption. Public HTTP
+// handlers require this binding; a raw SDK invitation service is not enough.
+func (s *InvitationService) AuthorizedFor(auth *AuthService) bool {
+	return s != nil && auth != nil && s.auth == auth && s.authorizer != nil
+}
+
 func (s *InvitationService) invitationTokenPrefix(realmID string) string {
 	return s.auth.tokenPolicy.InvitePrefix(realmID)
 }
@@ -114,8 +121,8 @@ func (s *InvitationService) issue(ctx context.Context, in domainid.InvitationSpe
 	}
 
 	var (
-		inv       domainid.Invitation
-		proof     string
+		inv   domainid.Invitation
+		proof string
 	)
 	_, err = s.auth.withAuditPolicyTx(ctx, func(tx storage.Store) error {
 		actor, err := actorFrom(ctx, tx)
@@ -334,136 +341,6 @@ func (s *InvitationService) List(ctx context.Context, filter storage.InvitationF
 		return nil
 	})
 	return page, err
-}
-
-// Register creates a brand-new account by redeeming a registration invitation proof inside WithPolicyTx.
-// Matching an email constrains the proof; it can never authenticate into an existing account.
-func (s *InvitationService) Register(ctx context.Context, realmID string, in InvitationRegisterInput, meta domain.RequestMeta) (InvitationRegisterResult, error) {
-	rm, err := s.auth.realms.Get(ctx, realmID)
-	if err != nil {
-		return InvitationRegisterResult{}, err
-	}
-	if !rm.Enabled {
-		return InvitationRegisterResult{}, ErrRealmDisabled
-	}
-	if !rm.AuthPolicy.PasswordLoginEnabled {
-		return InvitationRegisterResult{}, ErrLocalPasswordDisabled
-	}
-	// Cheap pre-flight check before expensive password hashing: also resolves bound email
-	// when the caller omits email on an email-bound invitation.
-	rawEmail := strings.TrimSpace(in.Email)
-	preInv, err := s.lookupPendingInvitation(ctx, s.auth.store, rm.ID, in.Token, "", rawEmail)
-	if err != nil {
-		return InvitationRegisterResult{}, err
-	}
-	if rawEmail == "" {
-		rawEmail = preInv.Email
-	}
-	email, err := normalizeEmail(rawEmail)
-	if err != nil {
-		return InvitationRegisterResult{}, ErrInvalidInvitation
-	}
-	username := ""
-	if rawUser := strings.ToLower(strings.TrimSpace(in.Username)); rawUser != "" && rm.AuthPolicy.AllowProfileUsername {
-		if !usernamePattern.MatchString(rawUser) {
-			return InvitationRegisterResult{}, ErrInvalidInvitation
-		}
-		username = rawUser
-	}
-	displayName := strings.TrimSpace(in.DisplayName)
-	if displayName == "" {
-		displayName, _, _ = strings.Cut(email, "@")
-	}
-	if len(displayName) > 255 {
-		return InvitationRegisterResult{}, ErrInvalidInvitation
-	}
-	if err := s.auth.validateRealmPassword(rm, in.Password); err != nil {
-		return InvitationRegisterResult{}, err
-	}
-
-	pwHash, err := s.auth.hasher.Hash(in.Password)
-	if err != nil {
-		return InvitationRegisterResult{}, err
-	}
-
-	accID, err := cryptox.RandomID("acc")
-	if err != nil {
-		return InvitationRegisterResult{}, err
-	}
-	now := s.auth.now().UTC()
-	var (
-		acc         domainid.Account
-		commitRealm domainid.Realm
-		binding     *authz.PolicyBinding
-	)
-	_, err = s.auth.withAuditPolicyTx(ctx, func(tx storage.Store) error {
-		latestRealm, err := tx.GetRealm(ctx, rm.ID)
-		if err != nil {
-			return err
-		}
-		if !latestRealm.Enabled {
-			return ErrRealmDisabled
-		}
-		if !latestRealm.AuthPolicy.PasswordLoginEnabled {
-			return ErrLocalPasswordDisabled
-		}
-		commitRealm = latestRealm
-		txRawEmail := strings.TrimSpace(in.Email)
-		inv, err := s.lookupPendingInvitation(ctx, tx, latestRealm.ID, in.Token, "", txRawEmail)
-		if err != nil {
-			return err
-		}
-		if txRawEmail == "" {
-			txRawEmail = inv.Email
-		}
-		txEmail, err := normalizeEmail(txRawEmail)
-		if err != nil {
-			return ErrInvalidInvitation
-		}
-		txDisplayName := displayName
-		if strings.TrimSpace(in.DisplayName) == "" {
-			txDisplayName, _, _ = strings.Cut(txEmail, "@")
-		}
-		if _, err := tx.GetAccountByEmail(ctx, latestRealm.ID, txEmail); err == nil {
-			return domain.ErrConflict
-		} else if !errors.Is(err, domain.ErrNotFound) {
-			return err
-		}
-		acc = domainid.Account{
-			ID:          accID,
-			RealmID:     latestRealm.ID,
-			Kind:        domainid.AccountKindHuman,
-			Username:    username,
-			Email:       txEmail,
-			DisplayName: txDisplayName,
-			AdminState:  domainid.AccountAdminEnabled,
-			Attributes:  nil,
-			CreatedAt:   now,
-		}
-		if err := tx.CreateAccount(ctx, acc); err != nil {
-			return err
-		}
-		if err := upsertPasswordCredentialOnTx(ctx, tx, latestRealm.ID, acc.ID, pwHash, now); err != nil {
-			return err
-		}
-		bnd, err := s.consumeInvitationOnTx(ctx, tx, latestRealm, inv, acc.ID, domainaudit.ActionAuthRegisterByInvite, meta, now)
-		if err != nil {
-			return err
-		}
-		binding = bnd
-		return nil
-	})
-	if err != nil {
-		return InvitationRegisterResult{}, err
-	}
-	authRes, err := s.auth.issueSessionTx(ctx, commitRealm, acc, pwHash, "", "", meta.IP, meta.UserAgent, "invitation", meta.HTTPS, now)
-	if err != nil {
-		return InvitationRegisterResult{}, err
-	}
-	return InvitationRegisterResult{
-		SessionResult: authRes,
-		Binding:       binding,
-	}, nil
 }
 
 // Accept redeems an invitation for an already-authenticated human session inside WithPolicyTx.

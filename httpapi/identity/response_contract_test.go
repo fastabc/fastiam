@@ -69,7 +69,7 @@ func TestIdentityResponseSchemasMatchWireFields(t *testing.T) {
 	}
 }
 
-// These administrative schemas describe a host BFF, not routes of Handler.
+// The host-mounted admin handler, not the identity handler, owns these schemas.
 // Pin the names a plugin may send to values the embedded engine recognizes.
 func TestAdminBFFPolicyVocabulary(t *testing.T) {
 	var doc struct {

@@ -60,6 +60,7 @@ func TestMeResponseContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	owner.Username = "self_owner"
 	owner.AvatarURL = "preset:fixture"
 	if err := st.UpdateAccount(ctx, owner); err != nil {
 		t.Fatal(err)
@@ -123,13 +124,16 @@ func TestMeResponseContract(t *testing.T) {
 				t.Fatalf("wrong %s: %s", key, fields[key])
 			}
 		}
-		for _, private := range []string{"credential_id", "secret_hash", "token", "password", "secret", "username"} {
+		for _, private := range []string{"credential_id", "secret_hash", "token", "password", "secret"} {
 			if _, ok := fields[private]; ok {
 				t.Fatalf("unexpected field %s", private)
 			}
 		}
 		val, has := fields["totp_enabled"]
 		if totpExpected == nil {
+			if _, ok := fields["username"]; ok {
+				t.Fatal("non-session must not disclose login username")
+			}
 			if has {
 				t.Fatal("non-session must not disclose TOTP enrollment")
 			}
@@ -158,7 +162,7 @@ func TestMeResponseContract(t *testing.T) {
 		return call(system, http.MethodGet, "me", "Authorization", "Bearer "+session.Token, nil, nil)
 	}
 	fields := assertMe(me(), id.SystemRealmID, owner.ID, "human", "session", &off)
-	for k, v := range map[string]string{"session_id": session.Session.ID, "binding_key": session.Session.BindingKey, "avatar_url": owner.AvatarURL} {
+	for k, v := range map[string]string{"session_id": session.Session.ID, "binding_key": session.Session.BindingKey, "avatar_url": owner.AvatarURL, "username": owner.Username} {
 		data, _ := json.Marshal(v)
 		if v == "" || !bytes.Equal(fields[k], data) {
 			t.Fatalf("existing %s not retained", k)

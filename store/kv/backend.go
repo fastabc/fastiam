@@ -44,7 +44,9 @@ type Backend interface {
 	// asserts absence) and applies changes (full key -> value; nil deletes).
 	// Unrelated keys and nested namespaces outside expected must never cause spurious conflicts.
 	// Every key in expected and changes must start with prefix.
-	// On any error, no change or watch event may be published.
+	// A failed precondition or capacity rejection publishes no changes. I/O
+	// or durability errors can have an unknown outcome: reconcile against
+	// an authoritative read before retrying. Never expose a partial batch.
 	CommitCAS(ctx context.Context, prefix string, expected map[string]int64, changes map[string][]byte) error
 	// Watch streams mutations matching prefix strictly after afterVersion.
 	// It closes the stream if afterVersion fell behind compacted history or the

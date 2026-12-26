@@ -5,10 +5,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/fastabc/fastiam/scope"
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/scope"
 	storage "github.com/fastabc/fastiam/store"
 )
 
@@ -23,11 +23,23 @@ type RoleDryRunReport struct {
 // DryRunRoleReport compares registered permissions on one snapshot at one
 // instant. It does not simulate future bindings, resource data or client claims.
 func (e *Engine) DryRunRoleReport(ctx context.Context, proposed authz.PolicyRole, maxSamples int) (RoleDryRunReport, error) {
+	var report RoleDryRunReport
+	err := e.store.WithSnapshot(ctx, func(tx storage.Store) error {
+		var err error
+		report, err = e.DryRunRoleReportOnSnapshot(ctx, tx, proposed, maxSamples)
+		return err
+	})
+	return report, err
+}
+
+// DryRunRoleReportOnSnapshot shares the caller's read-only snapshot so the
+// authorization check and simulation observe the same policy revision.
+func (e *Engine) DryRunRoleReportOnSnapshot(ctx context.Context, tx storage.Store, proposed authz.PolicyRole, maxSamples int) (RoleDryRunReport, error) {
 	if maxSamples <= 0 {
 		maxSamples = 50
 	}
 	var report RoleDryRunReport
-	err := e.store.WithSnapshot(ctx, func(tx storage.Store) error {
+	err := func() error {
 		snap, err := e.loadSnapshot(ctx, tx, true)
 		if err != nil {
 			return err
@@ -107,7 +119,7 @@ func (e *Engine) DryRunRoleReport(ctx context.Context, proposed authz.PolicyRole
 			}
 		}
 		return nil
-	})
+	}()
 	if err != nil {
 		return RoleDryRunReport{}, err
 	}

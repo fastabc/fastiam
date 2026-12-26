@@ -258,6 +258,8 @@ func (r *Registry) RegisterBuiltin() {
 		authz.Permission{Code: "iam:accounts.write", Description: "Create, update, unlock, disable, or reset accounts", Dangerous: true, SystemOnly: true},
 		authz.Permission{Code: "iam:groups.read", Description: "View groups and memberships", SystemOnly: true},
 		authz.Permission{Code: "iam:groups.write", Description: "Manage groups and memberships", SystemOnly: true},
+		authz.Permission{Code: "iam:sessions.read", Description: "View active sessions", SystemOnly: true},
+		authz.Permission{Code: "iam:sessions.write", Description: "Revoke sessions", Dangerous: true, SystemOnly: true},
 		authz.Permission{Code: "iam:invitations.read", Description: "View account invitations", SystemOnly: true},
 		authz.Permission{Code: "iam:invitations.write", Description: "Create or revoke account invitations", SystemOnly: true},
 		authz.Permission{Code: "iam:roles.read", Description: "View roles and permission rules", SystemOnly: true},

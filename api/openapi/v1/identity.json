@@ -3,7 +3,7 @@
   "info": {
     "title": "fastiam Identity API",
     "version": "0.2.0",
-    "description": "Mountable pure net/http identity endpoints served by httpapi/identity. Login, self-registration, and OAuth link callbacks are public. GET /auth/me accepts supported authenticated credentials (session cookie, Bearer, X-API-Key). All other endpoints require an active interactive human session. Cookie-authenticated state-changing requests enforce CSRF protection."
+    "description": "Mountable pure net/http identity endpoints served by httpapi/identity. Login, permitted self-registration, configured invitation redemption and OAuth link callbacks are public. GET /auth/me accepts supported authenticated credentials (session cookie, Bearer, X-API-Key). All other endpoints require an active interactive human session. Cookie-authenticated state-changing requests enforce CSRF protection."
   },
   "components": {
     "securitySchemes": {
@@ -91,7 +91,7 @@
         "type": "object",
         "required": ["session", "account"],
         "properties": {
-          "token": { "type": "string", "description": "Opaque session bearer token (omitted in cookie-only configurations if stripped by host)." },
+          "token": { "type": "string", "description": "Opaque session bearer token (omitted when the handler uses CookieOnly)." },
           "session": { "$ref": "#/components/schemas/Session" },
           "account": { "$ref": "#/components/schemas/Account" }
         }
@@ -106,6 +106,7 @@
           "kind": { "type": "string", "enum": ["human", "service"] },
           "credential_kind": { "type": "string", "enum": ["session", "pat", "service_key", "oauth_client_credentials"], "description": "Verified credential family. oauth_client_credentials denotes a locally issued opaque machine credential; it is not the OAuth grant_type string or an external OIDC token." },
           "session_id": { "type": "string" },
+          "username": { "type": "string", "description": "Optional login username disclosed only to the account's interactive session." },
           "client_id": { "type": "string" },
           "email": { "type": "string" },
           "display_name": { "type": "string" },
@@ -153,7 +154,7 @@
         }
       },
       "RegisterRequest": {
-        "type": "object",
+        "type": "object", "additionalProperties": false,
         "required": ["email", "password"],
         "properties": {
           "email": { "type": "string", "format": "email" },
@@ -161,6 +162,26 @@
           "display_name": { "type": "string" },
           "password": { "type": "string", "minLength": 1 }
         }
+      },
+      "InvitationRegisterRequest": {
+        "type": "object", "additionalProperties": false, "required": ["invite_token", "password"],
+        "properties": {
+          "invite_token": { "type": "string", "minLength": 1 },
+          "email": { "type": "string", "format": "email", "description": "May be omitted when the invitation is bound to an email." },
+          "username": { "type": "string" }, "display_name": { "type": "string" }, "password": { "type": "string", "minLength": 1 }
+        }
+      },
+      "ProfilePatch": {
+        "type": "object", "minProperties": 1, "additionalProperties": false,
+        "properties": {
+          "display_name": { "type": "string", "minLength": 1 },
+          "username": { "type": "string", "description": "Requires realm policy to allow profile usernames. Empty clears it." },
+          "avatar_url": { "type": "string", "description": "Empty clears; preset:<name> or an HTTPS URL on a host-configured exact authority." }
+        }
+      },
+      "ChangePasswordRequest": {
+        "type": "object", "additionalProperties": false, "required": ["current_password","new_password"],
+        "properties": { "current_password": { "type": "string" }, "new_password": { "type": "string" } }
       },
       "StepUpRequest": {
         "type": "object",
@@ -317,7 +338,7 @@
         },
         "responses": {
           "200": {
-            "description": "Authenticated session",
+            "description": "Authenticated session. CookieOnly requires HTTPS and issues only a secure HttpOnly host cookie; omits token from the response.",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
@@ -335,7 +356,7 @@
     "/auth/register": {
       "post": {
         "operationId": "register",
-        "summary": "Self-register with email, optional username/display_name, and password when enabled by realm policy. Invitation redemption is a separate host flow.",
+        "summary": "Self-register with email, optional username/display_name, and password when enabled by both the realm and handler. Invite-only hosts can disable public registration without disabling invitation redemption.",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegisterRequest" } } }
@@ -360,6 +381,30 @@
         }
       }
     },
+    "/auth/invitations/register": {
+      "post": {
+        "operationId": "registerWithInvitation", "summary": "Redeem an invitation and create an account, binding and session atomically. Only mounted with an authorized invitation service, independently of public registration.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/InvitationRegisterRequest" } } } },
+        "responses": {
+          "201": { "description": "Account created; CookieOnly omits the bearer token.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "403": { "$ref": "#/components/responses/Forbidden" }, "409": { "description": "Account already exists" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      }
+    },
+    "/auth/password/change": {
+      "post": {
+        "operationId": "changeOwnPassword", "summary": "Optional interactive-session operation. Replace the password, revoke every old session, and issue a replacement with the same absolute expiry.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChangePasswordRequest" } } } },
+        "responses": {
+          "200": { "description": "Bearer-capable mode: client must install the new session.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } } },
+          "204": { "description": "CookieOnly: replacement session sent exclusively in the secure Set-Cookie header." },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      }
+    },
     "/auth/logout": {
       "post": {
         "operationId": "logout",
@@ -374,6 +419,16 @@
       }
     },
     "/auth/me": {
+      "patch": {
+        "operationId": "updateOwnProfile", "summary": "Optional: update only the caller's display name, allowed username or avatar using an interactive session.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProfilePatch" } } } },
+        "responses": {
+          "200": { "description": "Updated account", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Account" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "Username conflict" }, "413": { "$ref": "#/components/responses/PayloadTooLarge" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      },
       "get": {
         "operationId": "getMe",
         "summary": "Return the authenticated principal and verified credential family; human sessions include their own totp_enabled status",

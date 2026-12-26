@@ -47,8 +47,9 @@ FastIAM 是可嵌入的库，而非完整的独立后台应用。业务资源、
 
 ## 快速接入
 
-本文以 v0.3.1 SDK 发版批次为基准，核心依赖 FastKit v0.3.2，最低 Go
-版本仍为 1.25.0。根模块对应的标签发布后，可在宿主 Go 项目中固定版本：
+已发布的 v0.3.1 SDK 依赖 FastKit v0.3.2。当前源码依赖 FastKit v0.3.3；
+下文的原生管理接口、新增自助功能和对象存储适配器**尚未发版**。两者最低 Go
+版本均为 1.25.0。安装当前已发布的根 SDK：
 
 ```sh
 go get github.com/fastabc/fastiam@v0.3.1
@@ -58,7 +59,7 @@ go get github.com/fastabc/fastiam@v0.3.1
 `go get github.com/fastabc/fastiam/store/gorm@v0.3.1`。
 各 SDK 标签按依赖顺序分阶段发布，请先核对对应模块的
 [公开标签](https://github.com/fastabc/fastiam/tags)。本批次认证、存储、策略和 API
-契约变更见 [CHANGELOG](CHANGELOG.md#v030)。
+契约变更见 [CHANGELOG](CHANGELOG.md#v031)。
 
 ### 单 Realm 接入
 
@@ -131,9 +132,20 @@ func main() {
 需要附加资源属性和条件上下文时使用 `Runtime.Evaluate`。
 鉴权失败与明确拒绝均不可执行受保护的操作；前端菜单隐藏不能替代后端鉴权。
 
-对于 Web 应用，挂载原生身份接口并保留 Cookie 与 CSRF 边界。可用权限
-注册表生成后台权限树。宿主根据业务需要，通过 IAM、Scope、Policy
-服务组装自己的用户管理及授权管理 API。
+如果宿主已有管理界面，可以直接挂载原生管理处理器。默认只管理系统域；
+每个请求在同一权威快照或写事务里重新检查凭据与操作权限。
+
+```go
+management, err := admin.NewHandler(admin.Config{Runtime: rt})
+if err != nil { return err }
+mux.Handle("/api/v1/iam/", http.StripPrefix("/api/v1/iam", management))
+```
+
+[管理面 OpenAPI](api/openapi/v1/admin.json) 列出账户、组、授权、审计、会话吊销等操作。
+浏览器使用 HTTPS 时，身份处理器可设置 `CookieOnly: true`，防止会话令牌出现在 JSON。
+资料和密码更新须显式启用；需要邀请注册时，把 `management.Invitations()` 传给身份处理器。
+Realm 选择器不是授权凭据。自定义 `HostSecurity` 时必须同时处理认证和 CSRF；
+仅有账号 ID 或请求头不能代替认证。
 
 ## 架构
 
@@ -187,11 +199,11 @@ enforce 在不能取得远端授权决策时默认拒绝。
 
 - **Memory**：本地开发、临时测试。
 - **KV**：由宿主提供 `kv.Backend`，通过 `kv.Open` 校验并隔离命名空间，
-  普通管理查询可使用 Watch 同步的本地镜像，允许存在同步延迟；认证关键读取
-  查询权威后端，快照、事务及策略版本围栏使用后端一致性视图，不依赖异步
-  镜像判定权限。提交使用受影响键及适用的策略版本进行原子 CAS。分布式
+  内置同步内存后端可以复用本地镜像；外部后端的普通读也回读权威状态。
+  认证关键读取、快照、事务及策略版本围栏均不依赖异步镜像判定权限。提交使用受影响键及适用的策略版本进行原子 CAS。分布式
   Backend 必须提供权威读取、一致的 List 快照及原子键集 CAS；仅凭 Watch
   通知不能判定当前授权。
+- **FastKit 对象存储**：显式指定物理命名空间[接入内存、文件或 etcd](docs/object-store.md)。共享持久化并不代表不同副本共享一次性证明。
 - **SQL**：由宿主注入 GORM 数据库驱动，通过 `gormstore.New` 初始化。
   可用 `store.TableOptions` 配置表前缀或 PostgreSQL Schema。
   多实例部署可选 SQL 持久化及 Redis 协调。

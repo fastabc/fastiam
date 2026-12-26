@@ -1,0 +1,157 @@
+package admin
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	id "github.com/fastabc/fastiam/domain/identity"
+)
+
+func operation(t *testing.T, f *fixture, method, path string, input any, want int) map[string]any {
+	t.Helper()
+	var body []byte
+	if input != nil {
+		var err error
+		body, err = json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := f.do(method, path, string(body), nil)
+	if w.Code != want {
+		t.Fatalf("%s %s: got %d, want %d: %s", method, path, w.Code, want, w.Body.String())
+	}
+	if w.Code == 204 {
+		return nil
+	}
+	var response map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func TestOperationsIdPMetadataPatch(t *testing.T) {
+	f := newFixture(t, nil)
+	ldapPath := "/idps/testdirectory"
+	bindDN := "cn=reader,dc=test,dc=invalid"
+	synthetic := "directory-fixture-only"
+	operation(t, f, "PATCH", ldapPath, map[string]any{"kind": "ldap", "name": "Directory", "auto_register": true, "config": map[string]any{
+		"host": "directory.example.test", "base_dn": "dc=test,dc=invalid", "bind_dn": bindDN, "bind_password": synthetic,
+	}}, 200)
+	got := operation(t, f, "PATCH", ldapPath, map[string]any{"enabled": true}, 200)
+	public, _ := got["public_config"].(map[string]any)
+	if got["name"] != "Directory" || got["auto_register"] != true || got["has_secret"] != true || public["bind_dn"] != bindDN {
+		t.Fatal("partial LDAP update lost metadata")
+	}
+	saved, err := f.rt.Store.GetIdentityProvider(t.Context(), id.SystemRealmID, "testdirectory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := f.rt.IAM.IdPs().DecryptLDAPConfig(saved)
+	if err != nil || cfg.BindPassword != synthetic || cfg.BindDN != bindDN || !cfg.UseTLS || cfg.Port != 636 || !cfg.Enabled {
+		t.Fatal("stored LDAP configuration did not survive metadata patch")
+	}
+	res := f.do("GET", "/idps", "", nil)
+	if res.Code != 200 || strings.Contains(res.Body.String(), synthetic) || strings.Contains(res.Body.String(), "config_cipher") {
+		t.Fatal("unexpected identity-provider public response")
+	}
+
+	path := "/idps/github"
+	operation(t, f, "PATCH", path, map[string]any{"preset": "github", "client_id": "fixture-client", "client_secret": "fixture-oauth-secret", "allowed_domains": []string{"example.test"}, "auto_register": true}, 200)
+	operation(t, f, "PATCH", path, map[string]any{"name": "Renamed"}, 200)
+	saved, err = f.rt.Store.GetIdentityProvider(t.Context(), id.SystemRealmID, "github")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauth, err := f.rt.IAM.IdPs().DecryptOAuthConfig(saved)
+	if err != nil || oauth.ClientID != "fixture-client" || oauth.ClientSecret != "fixture-oauth-secret" || len(oauth.AllowedDomains) != 1 || !saved.AutoRegister {
+		t.Fatal("stored OAuth configuration did not survive metadata patch")
+	}
+	operation(t, f, "PATCH", path, map[string]any{"config": map[string]any{"allowed_domains": []string{}}, "auto_register": false}, 200)
+	saved, err = f.rt.Store.GetIdentityProvider(t.Context(), id.SystemRealmID, "github")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauth, err = f.rt.IAM.IdPs().DecryptOAuthConfig(saved)
+	if err != nil || len(oauth.AllowedDomains) != 0 || oauth.ClientSecret == "" || saved.AutoRegister {
+		t.Fatal("explicit clearing was not applied")
+	}
+}
+
+func TestOperationsAssignmentAndMembership(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := t.Context()
+	realm, err := f.rt.Store.GetRealm(ctx, id.SystemRealmID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := realm.RootScopeID
+	g := operation(t, f, "POST", "/groups", map[string]any{"scope_id": root, "name": "Editors"}, 201)
+	groupID := g["id"].(string)
+	u := operation(t, f, "POST", "/users", map[string]any{"email": "reader@example.test", "display_name": "Reader", "group_ids": []string{groupID}}, 201)
+	userID := u["id"].(string)
+	members := operation(t, f, "GET", "/groups/"+groupID+"/members", nil, 200)["items"].([]any)
+	if len(members) != 1 || members[0].(map[string]any)["id"] != userID {
+		t.Fatal("group membership not persisted")
+	}
+	r := operation(t, f, "POST", "/roles", map[string]any{"scope_id": root, "name": "Account reader", "rules": map[string]string{"iam:accounts.read": "ALLOW"}}, 201)
+	body := map[string]any{"scope_id": root, "subject_type": "group", "subject_id": groupID, "role_id": r["id"], "inheritable": true}
+	before, err := f.rt.Store.PolicyVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operation(t, f, "POST", "/bindings/preview", body, 200)
+	after, err := f.rt.Store.PolicyVersion(ctx)
+	if err != nil || before != after {
+		t.Fatal("assignment preview mutated policy version")
+	}
+	operation(t, f, "POST", fmt.Sprintf("/bindings?expected_policy_version=%d", before), body, 201)
+	p := operation(t, f, "GET", "/bindings?include_inherited_subjects=true&subject_type=account&subject_id="+userID+"&scope_id="+root, nil, 200)
+	found := false
+	for _, row := range p["items"].([]any) {
+		b := row.(map[string]any)
+		if b["role_id"] == r["id"] && b["inherited_subject"] == true {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("effective group assignment absent")
+	}
+	operation(t, f, "DELETE", "/groups/"+groupID+"/members", map[string]any{"account_ids": []string{userID}}, 204)
+	members = operation(t, f, "GET", "/groups/"+groupID+"/members", nil, 200)["items"].([]any)
+	if len(members) != 0 {
+		t.Fatal("group membership not removed")
+	}
+}
+
+func TestOperationsPublicSessionAndClient(t *testing.T) {
+	f := newFixture(t, nil)
+	rows := operation(t, f, "GET", "/sessions?account_id="+f.owner.ID, nil, 200)["items"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("sessions = %d", len(rows))
+	}
+	row := rows[0].(map[string]any)
+	if _, ok := row["binding_key"]; ok || row["account_id"] != f.owner.ID || row["current"] != true {
+		t.Fatal("wrong public session projection")
+	}
+	created := operation(t, f, "POST", "/clients", map[string]any{"name": "Portal", "kind": "web", "redirect_uris": []string{"https://portal.example.test/callback"}}, 201)
+	clientID := created["id"].(string)
+	if created["client_secret"] == nil {
+		t.Fatal("confidential client has no initial credential")
+	}
+	updated := operation(t, f, "PATCH", "/clients/"+clientID, map[string]any{"name": "Portal renamed"}, 200)
+	if _, exists := updated["client_secret"]; exists || updated["name"] != "Portal renamed" {
+		t.Fatal("wrong client update projection")
+	}
+	list := operation(t, f, "GET", "/clients", nil, 200)
+	for _, r := range list["items"].([]any) {
+		if _, exists := r.(map[string]any)["client_secret"]; exists {
+			t.Fatal("client listing returned a credential")
+		}
+	}
+	operation(t, f, "POST", "/clients/"+clientID+"/rotate-secret", nil, 403)
+	operation(t, f, "DELETE", "/clients/"+clientID, nil, 204)
+}

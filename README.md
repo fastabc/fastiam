@@ -23,7 +23,7 @@ Argon2id and gRPC are optional modules.
 | Authorization | Roles, bindings, permissions and conditional policies, with consistent policy revisions and fail-closed decisions |
 | Policy decision point (PDP) | In-process decisions or HTTP/gRPC policy checks for other services |
 | Storage & coordination | In-memory development, KV storage or SQL persistence; optional Redis coordination |
-| Management integration | Mountable `net/http` identity endpoints, middleware, audit records and optional [FastUI](https://github.com/fastabc/fastui) IAM plugin |
+| Management integration | Mountable `net/http` identity and administration endpoints, middleware, audit records and optional [FastUI](https://github.com/fastabc/fastui) IAM plugin |
 
 FastIAM is a library, not a hosted identity service or a turnkey admin
 application. The host owns its business resources, permission registry,
@@ -48,9 +48,10 @@ vocabulary. The host owns business objects and resource relationships.
 
 ## Getting started
 
-This guide describes the v0.3.1 SDK cohort. The root uses FastKit v0.3.2
-while keeping Go 1.25.0 as its minimum. Pin the core module in your Go
-application after its version tag is published:
+The published v0.3.1 SDK uses FastKit v0.3.2. The checkout described here
+uses FastKit v0.3.3; the native admin handler, extended self-service and
+object-store adapter below are **unreleased**. Both require Go 1.25.0 or newer.
+To install the currently published SDK:
 
 ```sh
 go get github.com/fastabc/fastiam@v0.3.1
@@ -60,7 +61,7 @@ Optional modules use the same version independently, for example
 `go get github.com/fastabc/fastiam/store/gorm@v0.3.1`.
 Check the [published tags](https://github.com/fastabc/fastiam/tags) for each
 module before installing it; the independent SDK tags are published in dependency
-order, not simultaneously. See the [changelog](CHANGELOG.md#v030) for this
+order, not simultaneously. See the [changelog](CHANGELOG.md#v031) for this
 cohort’s authentication, storage, policy and API contract changes.
 
 ### Embed a single realm
@@ -135,8 +136,24 @@ Authenticate requests, resolve the target scope from trusted host data, and
 use `Runtime.Check` or `RequirePermission`. Use `Runtime.Evaluate` for resource
 attributes and conditions. Errors and denied decisions must prevent the
 protected operation; UI visibility is not authorization. Preserve cookie and
-CSRF boundaries. Compose provisioning and management APIs from IAM, scope
-and policy services; render permission trees from the registry.
+CSRF boundaries. For an existing administration UI, mount the native handler. It defaults to
+the system realm and verifies the credential and operation permission in the
+same authoritative snapshot or write transaction:
+
+```go
+management, err := admin.NewHandler(admin.Config{Runtime: rt})
+if err != nil { return err }
+mux.Handle("/api/v1/iam/", http.StripPrefix("/api/v1/iam", management))
+```
+
+The [admin OpenAPI contract](api/openapi/v1/admin.json) lists operations,
+including account and group management, grants, audit and session revocation.
+Use the identity handler's `CookieOnly: true` on HTTPS when browsers must
+never receive session tokens in JSON. Profile/password updates are opt-in;
+to enable invitation redemption, pass `management.Invitations()` to the
+identity handler. A realm selector is not proof of authorization. A custom
+`HostSecurity` middleware must authenticate and enforce CSRF together;
+never substitute an account ID or trusted-looking HTTP header.
 
 ## Architecture
 
@@ -191,14 +208,15 @@ are unavailable).
 
 - **Memory:** local development or ephemeral tests.
 - **KV:** host-supplied `kv.Backend`, using `kv.Open` with a validated
-  namespace. Ordinary management queries can use a Watch-synchronized local
-  mirror, which may lag behind the authority. Authentication-critical reads
-  consult the authoritative backend; snapshots and transaction/fence checks
-  use a consistent backend view, not the asynchronous mirror. Commits use
+  namespace. The synchronous in-process memory backend can reuse its local mirror;
+  external backends consult authority even for ordinary reads.
+  Authentication-critical reads, snapshots and transaction/fence checks
+  never use an asynchronous mirror for authorization. Commits use
   atomic compare-and-set (CAS) on affected keys and the policy revision
   where applicable. A distributed backend must supply authoritative reads,
   consistent List snapshots and atomic key-set CAS; Watch notifications alone
   do not establish current authorization.
+- **FastKit object store:** [attach a memory, file or etcd store](docs/object-store.md) using an explicit physical namespace. Shared storage alone does not share one-time proofs across replicas.
 - **SQL:** supply your own GORM dialector and use `gormstore.New`.
   Set `store.TableOptions` for table prefix or PostgreSQL schema isolation.
   Use SQL persistence and optional Redis coordination for multi-instance hosts.

@@ -485,6 +485,11 @@ func (s *Service) Purge(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	return s.NotifyPurged(ctx, purgedIDs)
+}
+
+// NotifyPurged runs the host hook after a caller-owned purge transaction commits.
+func (s *Service) NotifyPurged(ctx context.Context, purgedIDs []string) error {
 	if onPurge := s.snapshotOnPurge(); onPurge != nil && len(purgedIDs) > 0 {
 		return onPurge(ctx, purgedIDs)
 	}

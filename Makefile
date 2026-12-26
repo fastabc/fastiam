@@ -51,14 +51,16 @@ check-imports:
 	$(GORUN) run tools/check-imports.go
 
 check-contracts:
-	$(GORUN) vet -mod=readonly ./httpapi/identity/testdata/fastui
+	$(GORUN) vet -mod=readonly ./httpapi/identity/testdata/fastui ./httpapi/admin/testdata/fastui
 	$(GORUN) build -mod=readonly -o /dev/null ./httpapi/identity/testdata/fastui
 	$(PYTHON) -m json.tool api/openapi/v1/identity.json > /dev/null
 	$(PYTHON) -m json.tool api/openapi/v1/pdp.json > /dev/null
 	$(PYTHON) -m json.tool api/openapi/v1/admin.json > /dev/null
 	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
-	$(GORUN) test -mod=readonly -race -count=1 -json ./httpapi/identity > "$$log" || { cat "$$log" >&2; exit 1; }; \
-	$(ASSERT_TESTS) "$$log" TestMeResponseContract TestIdentityResponseSchemasMatchWireFields TestAdminBFFPolicyVocabulary
+	$(GORUN) test -mod=readonly -race -count=1 -json ./httpapi/identity ./httpapi/admin > "$$log" || { cat "$$log" >&2; exit 1; }; \
+	$(ASSERT_TESTS) "$$log" TestMeResponseContract TestIdentityResponseSchemasMatchWireFields TestAdminBFFPolicyVocabulary TestAdminOpenAPIRegistry TestAdminMountsAndCredentialBoundaries TestAdminRealmRoutingAndCommitEvents \
+		TestOperationsNativeSecretRotation TestOperationsLastSystemAdminGuard TestOperationsSeparationOfAccountAndRoleAdministration \
+		TestCookieOnlySelfServiceHTTP TestAdminInviteToCookieOnlyIdentity TestInviteOnlyRegistrationChecksAuthorityAtRedemption
 
 docs-check:
 	PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B tools/doc_links.py

@@ -31,7 +31,15 @@ func (s *Store) WatchRevisions(ctx context.Context, afterRevision int64) (<-chan
 	if s.initErr != nil {
 		return nil, s.initErr
 	}
-	_, cursor, err := s.readRevision(ctx)
+	var cursor int64
+	var err error
+	if b, ok := s.backend.(*ObjectStoreBackend); ok {
+		// A quiet policy key may predate compaction. Subscribe from the
+		// store high-water mark and reread the key below to bridge the gap.
+		cursor, err = b.watchCursor(ctx, s.revKey())
+	} else {
+		_, cursor, err = s.readRevision(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}

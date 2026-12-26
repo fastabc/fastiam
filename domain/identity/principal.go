@@ -53,6 +53,7 @@ type Principal struct {
 	CredentialID   string                      `json:"-"`
 	RealmID        string                      `json:"realm_id"`
 	AccountID      string                      `json:"account_id"`
+	Username       string                      `json:"username,omitempty"`
 	DisplayName    string                      `json:"display_name,omitempty"`
 	Email          string                      `json:"email,omitempty"`
 	AvatarURL      string                      `json:"avatar_url,omitempty"`

@@ -2,6 +2,16 @@
 
 All notable changes to `fastiam` are documented in this file.
 
+## Unreleased
+
+- Mount the native administration handler with transaction-bound authorization,
+  server-enforced Step-Up, feature flags and an explicit host security hook.
+- Enable cookie-only HTTPS login, profile/password self-service and authorized
+  invitation redemption as explicit identity-handler options.
+- Attach FastKit object stores through an explicit physical namespace. Remote
+  reads use authority, and oversized CAS batches fail without partial writes.
+  Shared durable storage does not replace cross-replica coordination.
+
 ## [v0.3.1]
 
 ### SDK

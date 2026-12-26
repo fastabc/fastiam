@@ -61,8 +61,9 @@ func ValidatePrefix(raw string) (string, error) {
 }
 
 // Store adapts any versioned Backend to the full 12-port store.Store contract
-// using a Watch-synchronized local read mirror, O(1) hot-path indexed access,
-// and minimal key-set CAS commits.
+// using authoritative snapshots, indexed credential/session reads and key-set CAS.
+// Only the built-in synchronous memory backend can serve its watch mirror as
+// a committed snapshot.
 type Store struct {
 	backend Backend
 	prefix  string
@@ -138,7 +139,9 @@ func (s *Store) Prefix() string { return s.prefix }
 func (s *Store) revKey() string { return s.prefix + policyVersionSuffix }
 
 func (s *Store) readOp(ctx context.Context, fn func(store.Store) error) error {
-	snap, _, err := s.syncMirror(ctx)
+	// A watch can lag or expose only part of a committed batch. Only the
+	// built-in synchronous backend can prove its mirror is current.
+	snap, _, err := s.consistentState(ctx)
 	if err != nil {
 		return err
 	}
