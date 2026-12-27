@@ -11,6 +11,11 @@ All notable changes to `fastiam` are documented in this file.
 - Attach FastKit object stores through an explicit physical namespace. Remote
   reads use authority, and oversized CAS batches fail without partial writes.
   Shared durable storage does not replace cross-replica coordination.
+- Add `coord/objstorecoord`, an object-store-backed `coord.Coordinator` using
+  exact-revision CAS single-use deletes, atomic window limiters, and
+  watch-backed revision broadcasts so shared-objstore HA deployments do not
+  require a separate Redis cluster. Preserve `objstore.ErrNotFenced` across
+  `store/kv.ObjectStoreBackend` and map fenced write loss to HTTP 503.
 
 ## [v0.3.1]
 

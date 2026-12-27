@@ -37,6 +37,11 @@ defer iamStore.Close()
   cancels its watches but does not close the host store.
 * **HA is separate.** A shared durable object store alone does **not** share
   one-time Step-Up challenges or other ephemeral coordination between
-  replicas. Inject the host's supported atomic coordination service, or
-  keep these operations on one authority and require a new challenge
-  after failover. One node with a file store is not a cross-host HA setup.
+  replicas. For shared object-store HA deployments without an external Redis
+  cluster, use `coord/objstorecoord.New(objects, objstorecoord.Config{Scope: "_iam_coord"})`
+  (borrowing the host store with an explicit dedicated scope) to supply atomic
+  single-use `EphemeralStore`, CAS `Limiter`, and watch-backed
+  `RevisionBroadcaster` to `fastiam.SingleRealmConfig` / `MultiRealmConfig`.
+  Alternatively, inject another supported atomic coordination service such as
+  `coord/redis`, or keep these operations on one authority and require a new
+  challenge after failover. One node with a file store is not a cross-host HA setup.
