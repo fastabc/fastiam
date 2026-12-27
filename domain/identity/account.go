@@ -189,6 +189,14 @@ func (c Credential) Clone() Credential {
 	return c
 }
 
+// SessionGeo carries optional coarse geolocation metadata resolved from a session IP.
+type SessionGeo struct {
+	Country     string `json:"country,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	Region      string `json:"region,omitempty"`
+	City        string `json:"city,omitempty"`
+}
+
 // Session represents an authenticated session strictly isolated to a single Realm.
 type Session struct {
 	ID         string     `json:"id"`

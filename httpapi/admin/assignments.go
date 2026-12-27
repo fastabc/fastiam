@@ -216,10 +216,116 @@ func (c *request) inheritedGroups() (map[string]bool, error) {
 	return out, nil
 }
 
+type assignmentEnricher struct {
+	c        *request
+	accounts map[string]*id.Account
+	groups   map[string]*id.Group
+	roles    map[string]*authz.PolicyRole
+	scopes   map[string]*authz.ScopeNode
+}
+
+func newAssignmentEnricher(c *request) *assignmentEnricher {
+	return &assignmentEnricher{
+		c:        c,
+		accounts: make(map[string]*id.Account),
+		groups:   make(map[string]*id.Group),
+		roles:    make(map[string]*authz.PolicyRole),
+		scopes:   make(map[string]*authz.ScopeNode),
+	}
+}
+
+func (e *assignmentEnricher) subjectMeta(st authz.SubjectType, sid string) (name, username, email string) {
+	switch st {
+	case authz.SubjectTypeAccount:
+		acc, seen := e.accounts[sid]
+		if !seen {
+			if found, err := e.c.tx.GetAccount(e.c.ctx, e.c.realm.ID, sid); err == nil {
+				cp := found
+				acc = &cp
+			}
+			e.accounts[sid] = acc
+		}
+		if acc != nil {
+			username = acc.Username
+			email = acc.Email
+			switch {
+			case acc.DisplayName != "":
+				name = acc.DisplayName
+			case acc.Username != "":
+				name = acc.Username
+			default:
+				name = acc.Email
+			}
+		}
+	case authz.SubjectTypeGroup:
+		grp, seen := e.groups[sid]
+		if !seen {
+			if found, err := e.c.tx.GetGroup(e.c.ctx, e.c.realm.ID, sid); err == nil {
+				cp := found
+				grp = &cp
+			}
+			e.groups[sid] = grp
+		}
+		if grp != nil {
+			name = grp.Name
+		}
+	}
+	return name, username, email
+}
+
+func (e *assignmentEnricher) roleName(rid string) string {
+	role, seen := e.roles[rid]
+	if !seen {
+		if found, err := e.c.tx.GetRole(e.c.ctx, rid); err == nil {
+			cp := found
+			role = &cp
+		}
+		e.roles[rid] = role
+	}
+	if role != nil {
+		return role.Name
+	}
+	return ""
+}
+
+func (e *assignmentEnricher) scopeName(sid string) string {
+	sc, seen := e.scopes[sid]
+	if !seen {
+		if found, err := e.c.scope(sid); err == nil {
+			cp := found
+			sc = &cp
+		}
+		e.scopes[sid] = sc
+	}
+	if sc != nil {
+		return sc.Name
+	}
+	return ""
+}
+
 type bindingView struct {
 	authz.PolicyBinding
-	InheritedScope   bool `json:"inherited_scope,omitempty"`
-	InheritedSubject bool `json:"inherited_subject,omitempty"`
+	SubjectName      string `json:"subject_name,omitempty"`
+	SubjectUsername  string `json:"subject_username,omitempty"`
+	SubjectEmail     string `json:"subject_email,omitempty"`
+	RoleName         string `json:"role_name,omitempty"`
+	ScopeName        string `json:"scope_name,omitempty"`
+	InheritedScope   bool   `json:"inherited_scope,omitempty"`
+	InheritedSubject bool   `json:"inherited_subject,omitempty"`
+}
+
+func (e *assignmentEnricher) wrapBinding(b authz.PolicyBinding, inheritedScope, inheritedSubject bool) bindingView {
+	sName, sUser, sEmail := e.subjectMeta(b.SubjectType, b.SubjectID)
+	return bindingView{
+		PolicyBinding:    b,
+		SubjectName:      sName,
+		SubjectUsername:  sUser,
+		SubjectEmail:     sEmail,
+		RoleName:         e.roleName(b.RoleID),
+		ScopeName:        e.scopeName(b.ScopeID),
+		InheritedScope:   inheritedScope,
+		InheritedSubject: inheritedSubject,
+	}
 }
 
 func (c *request) listBindings() (any, error) {
@@ -244,8 +350,17 @@ func (c *request) listBindings() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	enricher := newAssignmentEnricher(c)
 	if groups == nil && f.ScopeIDs == nil {
-		return c.tx.PageBindings(c.ctx, f)
+		page, err := c.tx.PageBindings(c.ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		out := domain.Page[bindingView]{Total: page.Total, Items: make([]bindingView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
+		for _, b := range page.Items {
+			out.Items = append(out.Items, enricher.wrapBinding(b, false, false))
+		}
+		return out, nil
 	}
 	if groups != nil {
 		f.SubjectID = ""
@@ -258,13 +373,32 @@ func (c *request) listBindings() (any, error) {
 		parent := f.ScopeIDs != nil && b.ScopeID != q.Get("scope_id")
 		via := b.SubjectType == authz.SubjectTypeGroup && groups[b.SubjectID]
 		match := groups == nil || via || b.SubjectType == authz.SubjectTypeAccount && b.SubjectID == q.Get("subject_id")
-		return bindingView{b, parent, via}, match && (!parent || b.Inheritable)
+		if !match || (parent && !b.Inheritable) {
+			return bindingView{}, false
+		}
+		return enricher.wrapBinding(b, parent, via), true
 	})
 }
 
 type grantView struct {
 	authz.ResourceGrant
-	InheritedSubject bool `json:"inherited_subject,omitempty"`
+	SubjectName      string `json:"subject_name,omitempty"`
+	SubjectUsername  string `json:"subject_username,omitempty"`
+	SubjectEmail     string `json:"subject_email,omitempty"`
+	ScopeName        string `json:"scope_name,omitempty"`
+	InheritedSubject bool   `json:"inherited_subject,omitempty"`
+}
+
+func (e *assignmentEnricher) wrapGrant(g authz.ResourceGrant, inheritedSubject bool) grantView {
+	sName, sUser, sEmail := e.subjectMeta(g.SubjectType, g.SubjectID)
+	return grantView{
+		ResourceGrant:    g,
+		SubjectName:      sName,
+		SubjectUsername:  sUser,
+		SubjectEmail:     sEmail,
+		ScopeName:        e.scopeName(g.ScopeID),
+		InheritedSubject: inheritedSubject,
+	}
 }
 
 func (c *request) listGrants() (any, error) {
@@ -280,8 +414,17 @@ func (c *request) listGrants() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	enricher := newAssignmentEnricher(c)
 	if groups == nil {
-		return c.tx.PageGrants(c.ctx, f)
+		page, err := c.tx.PageGrants(c.ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		out := domain.Page[grantView]{Total: page.Total, Items: make([]grantView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
+		for _, g := range page.Items {
+			out.Items = append(out.Items, enricher.wrapGrant(g, false))
+		}
+		return out, nil
 	}
 	f.SubjectID = ""
 	f.SubjectType = ""
@@ -290,6 +433,10 @@ func (c *request) listGrants() (any, error) {
 		return c.tx.PageGrants(c.ctx, f)
 	}, func(g authz.ResourceGrant) (grantView, bool) {
 		via := g.SubjectType == authz.SubjectTypeGroup && groups[g.SubjectID]
-		return grantView{g, via}, via || g.SubjectType == authz.SubjectTypeAccount && g.SubjectID == q.Get("subject_id")
+		match := via || g.SubjectType == authz.SubjectTypeAccount && g.SubjectID == q.Get("subject_id")
+		if !match {
+			return grantView{}, false
+		}
+		return enricher.wrapGrant(g, via), true
 	})
 }

@@ -58,6 +58,7 @@ type Config struct {
 	CSRF              middleware.CSRFConfig
 	RequireTOTPStepUp bool
 	Features          FeatureFlags
+	GeoLookup         func(ip string) *id.SessionGeo
 	OnMutation        func(context.Context, MutationEvent)
 }
 

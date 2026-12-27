@@ -37,19 +37,61 @@ func (c *request) listAdminSessions() (any, error) {
 		return nil, err
 	}
 	type sessionView struct {
-		ID         string     `json:"id"`
-		AccountID  string     `json:"account_id"`
-		IP         string     `json:"ip,omitempty"`
-		UserAgent  string     `json:"user_agent,omitempty"`
-		LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
-		CreatedAt  time.Time  `json:"created_at"`
-		ExpiresAt  time.Time  `json:"expires_at"`
-		Current    bool       `json:"current"`
+		ID          string         `json:"id"`
+		AccountID   string         `json:"account_id"`
+		AccountName string         `json:"account_name,omitempty"`
+		Username    string         `json:"username,omitempty"`
+		DisplayName string         `json:"display_name,omitempty"`
+		Email       string         `json:"email,omitempty"`
+		AccountKind id.AccountKind `json:"account_kind,omitempty"`
+		IP          string         `json:"ip,omitempty"`
+		Geo         *id.SessionGeo `json:"geo,omitempty"`
+		UserAgent   string         `json:"user_agent,omitempty"`
+		LastSeenAt  *time.Time     `json:"last_seen_at,omitempty"`
+		CreatedAt   time.Time      `json:"created_at"`
+		ExpiresAt   time.Time      `json:"expires_at"`
+		Current     bool           `json:"current"`
 	}
 	out := domain.Page[sessionView]{Total: len(list), Items: []sessionView{}, Limit: c.page.Limit, Offset: c.page.Offset}
 	start := min(len(list), out.Offset)
+	accCache := make(map[string]*id.Account)
 	for _, s := range list[start : start+min(out.Limit, len(list)-start)] {
-		out.Items = append(out.Items, sessionView{ID: s.ID, AccountID: s.AccountID, IP: s.IP, UserAgent: s.UserAgent, LastSeenAt: s.LastSeenAt, CreatedAt: s.CreatedAt, ExpiresAt: s.ExpiresAt, Current: s.ID == c.actor.SessionID && s.RealmID == c.actor.RealmID})
+		acc, seen := accCache[s.AccountID]
+		if !seen {
+			if found, err := c.tx.GetAccount(c.ctx, c.realm.ID, s.AccountID); err == nil {
+				cp := found
+				acc = &cp
+			}
+			accCache[s.AccountID] = acc
+		}
+		v := sessionView{
+			ID:         s.ID,
+			AccountID:  s.AccountID,
+			IP:         s.IP,
+			UserAgent:  s.UserAgent,
+			LastSeenAt: s.LastSeenAt,
+			CreatedAt:  s.CreatedAt,
+			ExpiresAt:  s.ExpiresAt,
+			Current:    s.ID == c.actor.SessionID && s.RealmID == c.actor.RealmID,
+		}
+		if acc != nil {
+			v.Username = acc.Username
+			v.DisplayName = acc.DisplayName
+			v.Email = acc.Email
+			v.AccountKind = acc.Kind
+			switch {
+			case acc.DisplayName != "":
+				v.AccountName = acc.DisplayName
+			case acc.Username != "":
+				v.AccountName = acc.Username
+			default:
+				v.AccountName = acc.Email
+			}
+		}
+		if c.cfg.GeoLookup != nil && s.IP != "" {
+			v.Geo = c.cfg.GeoLookup(s.IP)
+		}
+		out.Items = append(out.Items, v)
 	}
 	return out, nil
 }
@@ -58,23 +100,74 @@ func (c *request) revokeAdminSession() (any, error) {
 	return nil, c.tx.RevokeSession(c.ctx, c.realm.ID, c.id)
 }
 
+type auditView struct {
+	da.Event
+	Geo *id.SessionGeo `json:"geo,omitempty"`
+}
+
 func (c *request) listAudits() (any, error) {
-	return c.tx.PageAudits(c.ctx, store.AuditEventFilter{RealmID: c.realm.ID, Limit: c.page.Limit, Offset: c.page.Offset, Search: c.query.Get("q")})
+	page, err := c.tx.PageAudits(c.ctx, store.AuditEventFilter{RealmID: c.realm.ID, Limit: c.page.Limit, Offset: c.page.Offset, Search: c.query.Get("q")})
+	if err != nil {
+		return nil, err
+	}
+	out := domain.Page[auditView]{Total: page.Total, Items: make([]auditView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
+	for _, ev := range page.Items {
+		v := auditView{Event: ev}
+		if c.cfg.GeoLookup != nil && ev.IP != "" {
+			v.Geo = c.cfg.GeoLookup(ev.IP)
+		}
+		out.Items = append(out.Items, v)
+	}
+	return out, nil
 }
 
 type loginView struct {
 	da.LoginEvent
-	Outcome da.LoginOutcome `json:"outcome"`
-	Reason  string          `json:"reason,omitempty"`
+	Outcome     da.LoginOutcome `json:"outcome"`
+	Reason      string          `json:"reason,omitempty"`
+	Geo         *id.SessionGeo  `json:"geo,omitempty"`
+	AccountName string          `json:"account_name,omitempty"`
+	Username    string          `json:"username,omitempty"`
 }
 
 func (c *request) listLoginEvents() (any, error) {
 	q := strings.ToLower(c.query.Get("q"))
+	accCache := make(map[string]*id.Account)
 	return filterPage(c, func(offset int) (domain.Page[da.LoginEvent], error) {
 		return c.tx.PageLoginEvents(c.ctx, store.LoginEventFilter{RealmID: c.realm.ID, Limit: 200, Offset: offset})
 	}, func(ev da.LoginEvent) (loginView, bool) {
-		match := q == "" || strings.Contains(strings.ToLower(strings.Join([]string{ev.AccountID, ev.Identifier, ev.IP, ev.Method, ev.FailureReason}, " ")), q)
-		return loginView{ev, ev.Result, ev.FailureReason}, match
+		var geo *id.SessionGeo
+		if c.cfg.GeoLookup != nil && ev.IP != "" {
+			geo = c.cfg.GeoLookup(ev.IP)
+		}
+		var accName, username string
+		if ev.AccountID != "" {
+			acc, seen := accCache[ev.AccountID]
+			if !seen {
+				if found, err := c.tx.GetAccount(c.ctx, c.realm.ID, ev.AccountID); err == nil {
+					cp := found
+					acc = &cp
+				}
+				accCache[ev.AccountID] = acc
+			}
+			if acc != nil {
+				username = acc.Username
+				switch {
+				case acc.DisplayName != "":
+					accName = acc.DisplayName
+				case acc.Username != "":
+					accName = acc.Username
+				default:
+					accName = acc.Email
+				}
+			}
+		}
+		geoText := ""
+		if geo != nil {
+			geoText = strings.Join([]string{geo.City, geo.Region, geo.Country, geo.CountryCode}, " ")
+		}
+		match := q == "" || strings.Contains(strings.ToLower(strings.Join([]string{ev.AccountID, ev.Identifier, accName, username, ev.IP, geoText, ev.Method, ev.FailureReason}, " ")), q)
+		return loginView{LoginEvent: ev, Outcome: ev.Result, Reason: ev.FailureReason, Geo: geo, AccountName: accName, Username: username}, match
 	})
 }
 

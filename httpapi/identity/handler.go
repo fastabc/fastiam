@@ -32,7 +32,8 @@ type Config struct {
 	DisableSelfRegister      bool // does not disable explicitly configured invitation redemption
 	DisablePersonalTokens    bool
 	AvatarHosts              []string // exact HTTPS authorities; empty allows only preset avatars
-	OAuthLinkCallbackBaseURL string   // optional base URL up to the handler mount prefix (e.g. "https://example.com/auth") used to build /oauth/links/{provider}/callback
+	GeoLookup                func(ip string) *domainid.SessionGeo
+	OAuthLinkCallbackBaseURL string // optional base URL up to the handler mount prefix (e.g. "https://example.com/auth") used to build /oauth/links/{provider}/callback
 	OAuthLinkReturnURL       string   // optional default relative return path after OAuth link callback (default "/account?tab=security")
 }
 
@@ -43,6 +44,7 @@ type Handler struct {
 	cookieOnly               bool
 	disableSelfRegister      bool
 	avatarHosts              []string
+	geoLookup                func(ip string) *domainid.SessionGeo
 	realmID                  string
 	oauthLinkCallbackBaseURL string
 	oauthLinkReturnURL       string
@@ -76,6 +78,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		cookieOnly:               cfg.CookieOnly,
 		disableSelfRegister:      cfg.DisableSelfRegister,
 		avatarHosts:              append([]string(nil), cfg.AvatarHosts...),
+		geoLookup:                cfg.GeoLookup,
 		realmID:                  strings.TrimSpace(cfg.RealmID),
 		oauthLinkCallbackBaseURL: strings.TrimRight(strings.TrimSpace(cfg.OAuthLinkCallbackBaseURL), "/"),
 		oauthLinkReturnURL:       returnURL,
@@ -215,7 +218,24 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeIAMError(w, err)
 		return
 	}
-	_ = httpx.WriteJSON(w, http.StatusOK, pagex.NewPage(list))
+	type selfSessionView struct {
+		domainid.Session
+		Current bool                 `json:"current"`
+		Geo     *domainid.SessionGeo `json:"geo,omitempty"`
+	}
+	views := make([]selfSessionView, 0, len(list))
+	for _, s := range list {
+		var geo *domainid.SessionGeo
+		if h.geoLookup != nil && s.IP != "" {
+			geo = h.geoLookup(s.IP)
+		}
+		views = append(views, selfSessionView{
+			Session: s,
+			Current: s.ID == p.SessionID && s.RealmID == p.RealmID,
+			Geo:     geo,
+		})
+	}
+	_ = httpx.WriteJSON(w, http.StatusOK, pagex.NewPage(views))
 }
 
 func (h *Handler) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
