@@ -102,3 +102,50 @@ func TestAdminPageContracts(t *testing.T) {
 		})
 	}
 }
+
+func TestListAuditsEnrichesAccountActorName(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	const realm = id.SystemRealmID
+	_, err := f.rt.Store.WithPolicyTx(ctx, func(tx store.Store) error {
+		account := f.owner
+		account.Username = "admin"
+		account.DisplayName = "System Admin"
+		if err := tx.UpdateAccount(ctx, account); err != nil {
+			return err
+		}
+		for _, ev := range []da.Event{
+			{ID: "aud_blank", RealmID: realm, ActorID: account.ID, ActorName: "", Action: "iam.auth.logout", OccurredAt: now},
+			{ID: "aud_raw_id", RealmID: realm, ActorID: account.ID, ActorName: account.ID, Action: "cert:certificates.preflight", OccurredAt: now.Add(time.Second)},
+			{ID: "aud_custom", RealmID: realm, ActorID: account.ID, ActorName: "Historical Name", Action: "mesh:nodes.update", OccurredAt: now.Add(2 * time.Second)},
+			{ID: "aud_anon", RealmID: realm, ActorID: "anonymous", ActorName: "anonymous", Action: "mesh:tenants.create", OccurredAt: now.Add(3 * time.Second)},
+		} {
+			if err := tx.AppendAudit(ctx, ev); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, item := range operation(t, f, "GET", "/audit", nil, 200)["items"].([]any) {
+		row := item.(map[string]any)
+		if idStr, ok := row["id"].(string); ok {
+			got[idStr], _ = row["actor_name"].(string)
+		}
+	}
+	want := map[string]string{
+		"aud_blank":  "System Admin",
+		"aud_raw_id": "System Admin",
+		"aud_custom": "Historical Name",
+		"aud_anon":   "anonymous",
+	}
+	for idStr, wantName := range want {
+		if got[idStr] != wantName {
+			t.Errorf("audit %s actor_name = %q, want %q", idStr, got[idStr], wantName)
+		}
+	}
+}

@@ -56,14 +56,7 @@ func (c *request) listAdminSessions() (any, error) {
 	start := min(len(list), out.Offset)
 	accCache := make(map[string]*id.Account)
 	for _, s := range list[start : start+min(out.Limit, len(list)-start)] {
-		acc, seen := accCache[s.AccountID]
-		if !seen {
-			if found, err := c.tx.GetAccount(c.ctx, c.realm.ID, s.AccountID); err == nil {
-				cp := found
-				acc = &cp
-			}
-			accCache[s.AccountID] = acc
-		}
+		acc := c.lookupAccount(accCache, s.AccountID)
 		v := sessionView{
 			ID:         s.ID,
 			AccountID:  s.AccountID,
@@ -79,14 +72,7 @@ func (c *request) listAdminSessions() (any, error) {
 			v.DisplayName = acc.DisplayName
 			v.Email = acc.Email
 			v.AccountKind = acc.Kind
-			switch {
-			case acc.DisplayName != "":
-				v.AccountName = acc.DisplayName
-			case acc.Username != "":
-				v.AccountName = acc.Username
-			default:
-				v.AccountName = acc.Email
-			}
+			v.AccountName = accountDisplayName(acc)
 		}
 		if c.cfg.GeoLookup != nil && s.IP != "" {
 			v.Geo = c.cfg.GeoLookup(s.IP)
@@ -94,6 +80,36 @@ func (c *request) listAdminSessions() (any, error) {
 		out.Items = append(out.Items, v)
 	}
 	return out, nil
+}
+
+func (c *request) lookupAccount(cache map[string]*id.Account, accountID string) *id.Account {
+	if accountID == "" {
+		return nil
+	}
+	if acc, seen := cache[accountID]; seen {
+		return acc
+	}
+	var acc *id.Account
+	if found, err := c.tx.GetAccount(c.ctx, c.realm.ID, accountID); err == nil {
+		cp := found
+		acc = &cp
+	}
+	cache[accountID] = acc
+	return acc
+}
+
+func accountDisplayName(acc *id.Account) string {
+	if acc == nil {
+		return ""
+	}
+	switch {
+	case strings.TrimSpace(acc.DisplayName) != "":
+		return strings.TrimSpace(acc.DisplayName)
+	case strings.TrimSpace(acc.Username) != "":
+		return strings.TrimSpace(acc.Username)
+	default:
+		return strings.TrimSpace(acc.Email)
+	}
 }
 
 func (c *request) revokeAdminSession() (any, error) {
@@ -111,8 +127,14 @@ func (c *request) listAudits() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	accCache := make(map[string]*id.Account)
 	out := domain.Page[auditView]{Total: page.Total, Items: make([]auditView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
 	for _, ev := range page.Items {
+		if ev.ActorID != "" && (ev.ActorName == "" || ev.ActorName == ev.ActorID) {
+			if name := accountDisplayName(c.lookupAccount(accCache, ev.ActorID)); name != "" {
+				ev.ActorName = name
+			}
+		}
 		v := auditView{Event: ev, Target: ev.Target}
 		if c.cfg.GeoLookup != nil && ev.IP != "" {
 			v.Geo = c.cfg.GeoLookup(ev.IP)
@@ -141,26 +163,9 @@ func (c *request) listLoginEvents() (any, error) {
 			geo = c.cfg.GeoLookup(ev.IP)
 		}
 		var accName, username string
-		if ev.AccountID != "" {
-			acc, seen := accCache[ev.AccountID]
-			if !seen {
-				if found, err := c.tx.GetAccount(c.ctx, c.realm.ID, ev.AccountID); err == nil {
-					cp := found
-					acc = &cp
-				}
-				accCache[ev.AccountID] = acc
-			}
-			if acc != nil {
-				username = acc.Username
-				switch {
-				case acc.DisplayName != "":
-					accName = acc.DisplayName
-				case acc.Username != "":
-					accName = acc.Username
-				default:
-					accName = acc.Email
-				}
-			}
+		if acc := c.lookupAccount(accCache, ev.AccountID); acc != nil {
+			username = acc.Username
+			accName = accountDisplayName(acc)
 		}
 		return loginView{
 			LoginEvent: ev, Identifier: ev.Identifier, Outcome: ev.Result, Reason: ev.FailureReason,

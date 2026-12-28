@@ -273,3 +273,40 @@ func TestRecordFromContextActorAttribution(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordOnTxResolvesMissingActorName(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	if err := st.CreateRealm(ctx, domainid.Realm{ID: domainid.SystemRealmID, RootScopeID: authz.RootScopeID, System: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, acc := range []domainid.Account{
+		{ID: "acc_display", RealmID: domainid.SystemRealmID, Username: "u1", Email: "u1@example.test", DisplayName: "Admin User"},
+		{ID: "acc_username", RealmID: domainid.SystemRealmID, Username: "ops-user", Email: "ops@example.test"},
+		{ID: "acc_email", RealmID: domainid.SystemRealmID, Email: "mailonly@example.test"},
+	} {
+		if err := st.CreateAccount(ctx, acc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := audit.NewRecorder(st)
+	for _, tc := range []struct{ action, actorID, wantName string }{
+		{"logout.display", "acc_display", "Admin User"},
+		{"logout.username", "acc_username", "ops-user"},
+		{"logout.email", "acc_email", "mailonly@example.test"},
+		{"logout.nonaccount", "anonymous", ""},
+	} {
+		ev, err := rec.RecordOnTxEvent(ctx, st, domainaudit.Input{
+			RealmID: domainid.SystemRealmID,
+			ScopeID: authz.RootScopeID,
+			ActorID: tc.actorID,
+			Action:  tc.action,
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.action, err)
+		}
+		if ev.ActorName != tc.wantName {
+			t.Fatalf("%s: ActorName=%q, want %q", tc.action, ev.ActorName, tc.wantName)
+		}
+	}
+}

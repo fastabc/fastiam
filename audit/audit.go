@@ -171,10 +171,8 @@ func (r *Recorder) RecordFromContext(ctx context.Context, in domainaudit.Input) 
 		actorName = actorID
 		if r.dirStore != nil {
 			if acc, err := r.dirStore.GetAccount(ctx, actorRealm, actorID); err == nil {
-				if dn := strings.TrimSpace(acc.DisplayName); dn != "" {
-					actorName = dn
-				} else if em := strings.TrimSpace(acc.Email); em != "" {
-					actorName = em
+				if name := preferredAccountName(acc.DisplayName, acc.Username, acc.Email); name != "" {
+					actorName = name
 				}
 			}
 		}
@@ -292,6 +290,9 @@ func (r *Recorder) RecordOnTxEvent(ctx context.Context, tx storage.AuditStore, i
 	if tx == nil {
 		return domainaudit.Event{}, nil
 	}
+	if strings.TrimSpace(in.ActorName) == "" {
+		in.ActorName = r.resolveTxActorName(ctx, tx, in.RealmID, in.ActorID)
+	}
 	ev, err := r.buildAuditEvent(ctx, r.clock(), in)
 	if err != nil {
 		return domainaudit.Event{}, err
@@ -300,6 +301,48 @@ func (r *Recorder) RecordOnTxEvent(ctx context.Context, tx storage.AuditStore, i
 		return domainaudit.Event{}, err
 	}
 	return ev, nil
+}
+
+func (r *Recorder) resolveTxActorName(ctx context.Context, tx storage.AuditStore, realmID, actorID string) string {
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		return ""
+	}
+	actorRealm := strings.TrimSpace(realmID)
+	if p, ok := domainid.PrincipalFrom(ctx); ok && p.AccountID == actorID {
+		if name := preferredAccountName(p.DisplayName, p.Username, p.Email); name != "" {
+			return name
+		}
+		if p.RealmID != "" {
+			actorRealm = p.RealmID
+		}
+	}
+	if actorRealm == "" {
+		return ""
+	}
+	var ds storage.DirectoryStore
+	if txDS, ok := tx.(storage.DirectoryStore); ok {
+		ds = txDS
+	} else if r != nil {
+		ds = r.dirStore
+	}
+	if ds == nil {
+		return ""
+	}
+	acc, err := ds.GetAccount(ctx, actorRealm, actorID)
+	if err != nil {
+		return ""
+	}
+	return preferredAccountName(acc.DisplayName, acc.Username, acc.Email)
+}
+
+func preferredAccountName(displayName, username, email string) string {
+	for _, candidate := range []string{displayName, username, email} {
+		if v := strings.TrimSpace(candidate); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // Page returns paginated operational audit events matching filter.
