@@ -1,5 +1,5 @@
-github.com/fastabc/fastiam/api/gen/authzv1 v0.3.1 h1:VzvwmlR4JfOBdwxMAVU2Q28EjVY7CUDX+Y0QnZ4gMUQ=
-github.com/fastabc/fastiam/api/gen/authzv1 v0.3.1/go.mod h1:9OjzQsUNlW20joJL1+lDzFVR54bH2Hui9wpsUnTkXgE=
+github.com/fastabc/fastiam/api/gen/authzv1 v0.3.5 h1:smtPeVm8bbPtV1W/vehSMur3JmayDrvi4VDtMhyhjs8=
+github.com/fastabc/fastiam/api/gen/authzv1 v0.3.5/go.mod h1:Z7p4usOFLa0q4msSv8lO8KlCPelhdvZxfdDxCYfOQb4=
 github.com/fastabc/fastkit v0.3.5 h1:VTvlgvvu0Vt6yop+Xbf4OuZq7reK9/9UuC/2q6eehWo=
 github.com/fastabc/fastkit v0.3.5/go.mod h1:F1nXxo0kLKY2A9J5jXUOxckqTHCZkh8J1WG9mSzOkr4=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
