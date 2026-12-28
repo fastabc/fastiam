@@ -102,7 +102,8 @@ func (c *request) revokeAdminSession() (any, error) {
 
 type auditView struct {
 	da.Event
-	Geo *id.SessionGeo `json:"geo,omitempty"`
+	Target string         `json:"target"` // Required by the admin API even for untargeted events.
+	Geo    *id.SessionGeo `json:"geo,omitempty"`
 }
 
 func (c *request) listAudits() (any, error) {
@@ -112,7 +113,7 @@ func (c *request) listAudits() (any, error) {
 	}
 	out := domain.Page[auditView]{Total: page.Total, Items: make([]auditView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
 	for _, ev := range page.Items {
-		v := auditView{Event: ev}
+		v := auditView{Event: ev, Target: ev.Target}
 		if c.cfg.GeoLookup != nil && ev.IP != "" {
 			v.Geo = c.cfg.GeoLookup(ev.IP)
 		}
@@ -123,6 +124,7 @@ func (c *request) listAudits() (any, error) {
 
 type loginView struct {
 	da.LoginEvent
+	Identifier  string          `json:"identifier"` // Required even when the stored event omits it.
 	Outcome     da.LoginOutcome `json:"outcome"`
 	Reason      string          `json:"reason,omitempty"`
 	Geo         *id.SessionGeo  `json:"geo,omitempty"`
@@ -133,9 +135,7 @@ type loginView struct {
 func (c *request) listLoginEvents() (any, error) {
 	q := strings.ToLower(c.query.Get("q"))
 	accCache := make(map[string]*id.Account)
-	return filterPage(c, func(offset int) (domain.Page[da.LoginEvent], error) {
-		return c.tx.PageLoginEvents(c.ctx, store.LoginEventFilter{RealmID: c.realm.ID, Limit: 200, Offset: offset})
-	}, func(ev da.LoginEvent) (loginView, bool) {
+	project := func(ev da.LoginEvent) loginView {
 		var geo *id.SessionGeo
 		if c.cfg.GeoLookup != nil && ev.IP != "" {
 			geo = c.cfg.GeoLookup(ev.IP)
@@ -162,12 +162,36 @@ func (c *request) listLoginEvents() (any, error) {
 				}
 			}
 		}
+		return loginView{
+			LoginEvent: ev, Identifier: ev.Identifier, Outcome: ev.Result, Reason: ev.FailureReason,
+			Geo: geo, AccountName: accName, Username: username,
+		}
+	}
+	// Only free-text search needs derived account and location fields before
+	// pagination. A normal page must not enrich the realm's entire history.
+	f := store.LoginEventFilter{RealmID: c.realm.ID, Limit: c.page.Limit, Offset: c.page.Offset}
+	if q == "" {
+		page, err := c.tx.PageLoginEvents(c.ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		out := domain.Page[loginView]{Total: page.Total, Items: make([]loginView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset, NextCursor: page.NextCursor}
+		for _, ev := range page.Items {
+			out.Items = append(out.Items, project(ev))
+		}
+		return out, nil
+	}
+	return filterPage(c, func(offset int) (domain.Page[da.LoginEvent], error) {
+		f.Limit, f.Offset = 200, offset
+		return c.tx.PageLoginEvents(c.ctx, f)
+	}, func(ev da.LoginEvent) (loginView, bool) {
+		v := project(ev)
 		geoText := ""
-		if geo != nil {
+		if geo := v.Geo; geo != nil {
 			geoText = strings.Join([]string{geo.City, geo.Region, geo.Country, geo.CountryCode}, " ")
 		}
-		match := q == "" || strings.Contains(strings.ToLower(strings.Join([]string{ev.AccountID, ev.Identifier, accName, username, ev.IP, geoText, ev.Method, ev.FailureReason}, " ")), q)
-		return loginView{LoginEvent: ev, Outcome: ev.Result, Reason: ev.FailureReason, Geo: geo, AccountName: accName, Username: username}, match
+		text := strings.Join([]string{ev.AccountID, ev.Identifier, v.AccountName, v.Username, ev.IP, geoText, ev.Method, ev.FailureReason}, " ")
+		return v, strings.Contains(strings.ToLower(text), q)
 	})
 }
 

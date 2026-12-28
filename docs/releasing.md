@@ -12,9 +12,31 @@ to Make.
 
 ## 1. Qualify the candidate
 
+Run the full matrix on Go 1.27.5 and repeat the minimum-version lane
+with each exact toolchain. `test-minimum` checks the recorded module pins.
+`test-source` also resolves sibling SDKs from the checkout. The SQL and
+Redis suites need disposable backends. Without their environment variables
+the package tests can pass with those suites skipped. Follow the
+`integration-backends` job in [CI](../.github/workflows/ci.yml) and verify
+its named tests.
+
 ```sh
-make test-all test-source check tools-check
+make GOPROXY=direct test-all test-source vet-all check tools-check GO=/path/to/go1.27.5
+make GOPROXY=direct test-minimum test-source MATCH_GO=1 GO=/path/to/go1.25.0
+make GOPROXY=direct test-minimum test-source MATCH_GO=1 GO=/path/to/go1.26.0
 make fastrelease-check fastrelease-plan fastrelease-status
+```
+
+FastRelease checks committed source. After the final edits, repeat the
+release gates on the signed candidate SHA and verify CI for that same SHA.
+Confirm that the root uses the published FastKit v0.3.5. Before the first
+batch, check only the root and wire manifests in strict mode. The five
+dependent SDKs must still reference real v0.3.1 tags until their v0.3.5
+upstreams are published.
+
+```sh
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.5
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=api/gen/authzv1 VERSION=v0.3.5
 ```
 
 For each distinct SDK Go floor reported by `make module-matrix` (currently
@@ -56,10 +78,11 @@ missing/extra changes, skipped modules and execution errors. Do not use
 `--base none`, partial targets or `API_SKIP_PIN_ONLY=1` for this transition.
 Later versions use the standard FastRelease decision without an exception.
 
-Freeze a signed commit, maintain a unique `## [vX.Y.Z]` CHANGELOG section,
-verify the native OS/Go matrix and mandatory PostgreSQL, MySQL and Redis
-integration evidence. Synthetic consumer archives qualify the candidate;
-they do not prove real published consumption.
+Maintain one `## [vX.Y.Z]` CHANGELOG section. Include the Go field rename
+and the [KV writer cutover](object-store.md) in the release notes. Verify
+the native Linux, macOS and Windows matrix, live backends, PDP over mTLS,
+and the FastUI plugin against this checkout. Synthetic consumer archives
+do not establish public availability.
 
 ## 2. Publish in dependency order
 
@@ -91,6 +114,13 @@ root + wire; Redis + Argon2 + gRPC server; PDP client + GORM.
 The last two batches share the same dependency layer. Publish only after
 the corresponding freeze and CI pass; each batch has at most three tags.
 
+The tags therefore land on two signed commits. The first carries all source,
+documentation and root/wire manifests; its satellites still pin v0.3.1 and
+receive only `v0.3.5` and `api/gen/authzv1/v0.3.5`. Once both are public,
+a second commit changes only the five satellite manifests to the published
+v0.3.5 upstreams (bringing their FastKit requirement to v0.3.5) with real
+checksums. Batches two and three are tagged on that second commit.
+
 For each target (example: root), before any authorized Git operation:
 
 ```sh
@@ -98,6 +128,14 @@ make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.5
 fastrelease status --repo . --policy-path tools/release-policy.json \
   --version v0.3.5 --target . --remote-readback
 ```
+
+If Git rewrites the GitHub URL to a local SSH alias, add
+`--ssh-config "$HOME/.ssh/config"` to the preview. For signed commits, pass
+`--allowed-signers "$(git config --path --get gpg.ssh.allowedSignersFile)"`
+and `--principal "$SIGNING_PRINCIPAL"` with the expected signer identity.
+Check the JSON fields even on a zero exit code. Require a matched origin,
+verified signature and a definite remote state. An unknown remote state
+cannot establish that the tag is available.
 
 Configure a verified remote first if none exists. Inspect the exact commit,
 signatures, existing references and CI evidence. Tag and push only with

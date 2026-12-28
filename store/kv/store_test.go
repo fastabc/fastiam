@@ -221,9 +221,7 @@ func TestKVPrefixValidationAndOpen(t *testing.T) {
 	}
 }
 
-// NewStore is a public compatibility constructor, unlike Open it defers
-// validation errors to operations. Keep its historical error precedence.
-func TestKVOpenAndNewStoreValidationErrors(t *testing.T) {
+func TestKVOpenValidationErrors(t *testing.T) {
 	ctx := t.Context()
 	invalidPrefix := kv.WithPrefix("/bad")
 	_, prefixErr := kv.ValidatePrefix("/bad")
@@ -235,37 +233,28 @@ func TestKVOpenAndNewStoreValidationErrors(t *testing.T) {
 		name    string
 		backend kv.Backend
 		opts    []kv.Option
-		openErr error
-		newErr  error
+		want    error
 	}{
-		{"backend", nil, nil, backendErr, backendErr},
-		{"prefix", kv.NewMemoryBackend(), []kv.Option{invalidPrefix}, prefixErr, prefixErr},
-		{"both", nil, []kv.Option{invalidPrefix}, backendErr, prefixErr},
+		{"backend", nil, nil, backendErr},
+		{"prefix", kv.NewMemoryBackend(), []kv.Option{invalidPrefix}, prefixErr},
+		{"both", nil, []kv.Option{invalidPrefix}, backendErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, err := kv.Open(tc.backend, tc.opts...)
-			if st != nil || !errors.Is(err, domain.ErrInvalid) || err.Error() != tc.openErr.Error() {
-				t.Fatalf("Open: %v, %v; want %v", st, err, tc.openErr)
-			}
-			compat := kv.NewStore(tc.backend, tc.opts...)
-			defer compat.Close()
-			if _, err := compat.PolicyVersion(ctx); !errors.Is(err, domain.ErrInvalid) || err.Error() != tc.newErr.Error() {
-				t.Fatalf("NewStore read: %v, want %v", err, tc.newErr)
-			}
-			if err := compat.WithTx(ctx, func(store.Store) error {
-				t.Fatal("invalid store invoked transaction callback")
-				return nil
-			}); !errors.Is(err, domain.ErrInvalid) || err.Error() != tc.newErr.Error() {
-				t.Fatalf("NewStore write: %v, want %v", err, tc.newErr)
+			if st != nil || !errors.Is(err, domain.ErrInvalid) || err.Error() != tc.want.Error() {
+				t.Fatalf("Open: %v, %v; want %v", st, err, tc.want)
 			}
 		})
 	}
-	compat := kv.NewStore(kv.NewMemoryBackend(), nil, kv.WithPrefix("custom"))
-	defer compat.Close()
-	if compat.Prefix() != "custom/" {
-		t.Fatalf("NewStore prefix = %q", compat.Prefix())
+	st, err := kv.Open(kv.NewMemoryBackend(), nil, kv.WithPrefix("custom"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := compat.CreateRealm(ctx, domainid.Realm{ID: "compat"}); err != nil {
+	defer st.Close()
+	if st.Prefix() != "custom/" {
+		t.Fatalf("Open prefix = %q", st.Prefix())
+	}
+	if err := st.CreateRealm(ctx, domainid.Realm{ID: "custom"}); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -55,20 +55,20 @@ type MultiRealmConfig struct {
 
 // SingleRealmConfig configures a streamlined single-realm fastiam Runtime.
 type SingleRealmConfig struct {
-	RealmID           string // defaults to "system"
-	Boundary          []string
-	SessionCookieName string
-	SigningKeyID      string
-	SigningSecret     []byte
-	SecretBox         *cryptox.SecretBox
-	TokenPolicy       iam.TokenPolicy
-	Hasher            password.Hasher
-	TOTPIssuer        string
-	ScopeKinds        []string // optional flat child kinds allowed under root
-	ScopeFromContext  func(context.Context) string
-	Tracer            SpanStarter
-	Constraints       []ResourceConstraint
-	Permissions       *policy.Registry
+	RealmID             string // defaults to "system"
+	Boundary            []string
+	SessionCookieName   string
+	SigningKeyID        string
+	SigningSecret       []byte
+	SecretBox           *cryptox.SecretBox
+	TokenPolicy         iam.TokenPolicy
+	Hasher              password.Hasher
+	TOTPIssuer          string
+	ScopeKinds          []string // optional flat child kinds allowed under root
+	ScopeFromContext    func(context.Context) string
+	Tracer              SpanStarter
+	Constraints         []ResourceConstraint
+	Permissions         *policy.Registry
 	Ephemeral           coord.EphemeralStore
 	Limiter             coord.Limiter
 	RevisionBroadcaster coord.RevisionBroadcaster

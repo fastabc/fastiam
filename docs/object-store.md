@@ -54,9 +54,11 @@ defer iamStore.Close()
   writers against an existing namespace. Older writers do not participate in
   the generation protocol. Back up the namespace first and validate the
   authoritative records before resuming; do not mix old and new writers.
-* **Lifecycle.** Cancel users of the store, stop the IAM runtime, close the
-  KV store and adapter, then close the underlying object store. The adapter
-  cancels its watches but does not close the host store.
+* **Lifecycle.** Stop new requests and cancel caller-owned revision watches.
+  `Runtime.Close` stops revision sync and calls `Store.Close`. If startup
+  failed or you use KV directly, close the KV store yourself. Close the
+  coordinator and backend adapter before closing the host's object store.
+  Both borrow that store.
 * **HA is separate.** A shared durable object store alone does **not** share
   one-time Step-Up challenges or other ephemeral coordination between
   replicas. For shared object-store HA deployments without an external Redis
@@ -67,3 +69,28 @@ defer iamStore.Close()
   Alternatively, inject another supported atomic coordination service such as
   `coord/redis`, or keep these operations on one authority and require a new
   challenge after failover. One node with a file store is not a cross-host HA setup.
+
+### Shared coordination
+
+Use the same dedicated coordination scope on every replica. Attach the
+three ports before constructing the runtime. In this example `cfg` is the
+host's existing `fastiam.SingleRealmConfig` or `fastiam.MultiRealmConfig`.
+
+```go
+shared, err := objstorecoord.New(objects, objstorecoord.Config{Scope: "_iam_coord"})
+if err != nil { return err }
+defer shared.Close()
+cfg.Ephemeral = shared.Ephemeral()
+cfg.Limiter = shared.Limiter()
+cfg.RevisionBroadcaster = shared.Revisions()
+```
+
+The runtime subscribes to revision notifications. The host publishes a
+committed revision with `shared.PublishRevision(ctx, coord.PolicyRevision, rev)`
+when using the default channel. A failed notification does not undo a
+committed write. Reconcile against the authoritative revision before retrying.
+
+Schedule `shared.PruneExpired(ctx, limit)` to remove expired, unconsumed
+challenges and limiter buckets. Expiration is checked during use even if
+pruning runs later. The limit bounds deletions per invocation, not the
+number of records read. A non-positive limit defaults to 256 deletions.

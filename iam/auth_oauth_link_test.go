@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/fastabc/fastiam/authkit/oauth2"
+	"github.com/fastabc/fastiam/domain"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	identity "github.com/fastabc/fastiam/iam"
-	"github.com/fastabc/fastiam/domain"
 )
 
 func TestAuthenticatedOAuthLinkAndUnlinkFlows(t *testing.T) {

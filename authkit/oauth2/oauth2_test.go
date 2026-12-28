@@ -313,13 +313,13 @@ func TestHTTPExchangeFetchAllProvidersAppleRS256AndErrorPaths(t *testing.T) {
 		tok   string
 		nonce string
 	}{
-		"wrong_nonce": {validAppleJWT, "wrong"},
-		"expired":     {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "exp": now.Add(-time.Second).Unix(), "sub": "a"}), ""},
-		"wrong_aud":   {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.other", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
-		"alg_none":    {algNone, ""},
-		"tampered":    {validAppleJWT[:len(validAppleJWT)-2] + "AA", ""},
-		"future_nbf":  {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": []string{"com.other", "com.example.web"}, "nbf": now.Add(5 * time.Minute).Unix(), "exp": now.Add(10 * time.Minute).Unix(), "sub": "a"}), ""},
-		"unknown_kid": {signJWT(map[string]any{"alg": "RS256", "kid": "unknown"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
+		"wrong_nonce":      {validAppleJWT, "wrong"},
+		"expired":          {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "exp": now.Add(-time.Second).Unix(), "sub": "a"}), ""},
+		"wrong_aud":        {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.other", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
+		"alg_none":         {algNone, ""},
+		"tampered":         {validAppleJWT[:len(validAppleJWT)-2] + "AA", ""},
+		"future_nbf":       {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": []string{"com.other", "com.example.web"}, "nbf": now.Add(5 * time.Minute).Unix(), "exp": now.Add(10 * time.Minute).Unix(), "sub": "a"}), ""},
+		"unknown_kid":      {signJWT(map[string]any{"alg": "RS256", "kid": "unknown"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
 		"multi_aud_no_azp": {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": []string{"com.other", "com.example.web"}, "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
 		"wrong_azp":        {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1"}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "azp": "com.other", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},
 		"crit_header":      {signJWT(map[string]any{"alg": "RS256", "kid": "apple-key-1", "crit": []string{"exp"}}, map[string]any{"iss": "https://appleid.apple.com", "aud": "com.example.web", "exp": now.Add(time.Minute).Unix(), "sub": "a"}), ""},

@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := test-root
 .PHONY: help check check-zero-deps check-no-reverse-deps check-imports check-contracts \
-	docs-check tools-check tidy-check release-check \
+	docs-check tools-check tidy-check fmt-check release-check \
 	vet-all test-root test-submodules test-minimum test-source test-all tidy test-tools module-matrix \
 	fastrelease-check fastrelease-plan fastrelease-status fastrelease-prefetch \
 	fastrelease-candidate fastrelease-verify fastrelease-api-check
@@ -63,7 +63,8 @@ check-contracts:
 	$(GORUN) test -mod=readonly -race -count=1 -json ./httpapi/identity ./httpapi/admin > "$$log" || { cat "$$log" >&2; exit 1; }; \
 	$(ASSERT_TESTS) "$$log" TestMeResponseContract TestIdentityResponseSchemasMatchWireFields TestAdminBFFPolicyVocabulary TestAdminOpenAPIRegistry TestAdminMountsAndCredentialBoundaries TestAdminRealmRoutingAndCommitEvents \
 		TestOperationsNativeSecretRotation TestOperationsLastSystemAdminGuard TestOperationsSeparationOfAccountAndRoleAdministration \
-		TestCookieOnlySelfServiceHTTP TestAdminInviteToCookieOnlyIdentity TestInviteOnlyRegistrationChecksAuthorityAtRedemption
+		TestCookieOnlySelfServiceHTTP TestAdminInviteToCookieOnlyIdentity TestInviteOnlyRegistrationChecksAuthorityAtRedemption \
+		TestAdminPageContracts TestSelfSessionProjection TestLoginEventPageEnrichment
 
 docs-check:
 	PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B tools/doc_links.py
@@ -76,7 +77,11 @@ tidy-check:
 	@set -eu; test -n "$(SUBMODULES)"; \
 	for mod in . $(SUBMODULES); do echo "=== tidy-check $$mod ==="; $(GORUN) -C "$$mod" mod tidy -diff; done
 
-check: check-zero-deps check-no-reverse-deps check-imports check-contracts tidy-check docs-check test-tools
+fmt-check:
+	@files="$$(git ls-files -co --exclude-standard '*.go' ':!:*.pb.go' | xargs "$$(dirname "$$(command -v "$(GO)")")/gofmt" -l)"; \
+	if [ -n "$$files" ]; then echo "gofmt needed:" >&2; echo "$$files" >&2; exit 1; fi
+
+check: check-zero-deps check-no-reverse-deps check-imports check-contracts tidy-check fmt-check docs-check test-tools
 
 # Read-only release gates via fastrelease (reads committed policy via --policy-path).
 release-check: check-zero-deps check-no-reverse-deps check-imports fastrelease-check fastrelease-candidate

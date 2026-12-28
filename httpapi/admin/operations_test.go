@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	da "github.com/fastabc/fastiam/domain/audit"
 	id "github.com/fastabc/fastiam/domain/identity"
 )
 
@@ -168,6 +170,35 @@ func TestOperationsAssignmentAndMembership(t *testing.T) {
 	members = operation(t, f, "GET", "/groups/"+groupID+"/members", nil, 200)["items"].([]any)
 	if len(members) != 0 {
 		t.Fatal("group membership not removed")
+	}
+}
+
+func TestLoginEventPageEnrichment(t *testing.T) {
+	var lookups int
+	f := newFixture(t, &Config{GeoLookup: func(ip string) *id.SessionGeo {
+		lookups++
+		return &id.SessionGeo{City: "City-" + ip}
+	}})
+	now := time.Now().UTC().Add(time.Minute)
+	for i := range 4 {
+		ev := da.LoginEvent{
+			ID: fmt.Sprintf("event-%d", i), AccountID: f.owner.ID, RealmID: id.SystemRealmID,
+			OccurredAt: now.Add(time.Duration(i) * time.Second), IP: fmt.Sprintf("192.0.2.%d", i),
+			Method: "password", Result: da.LoginOutcomeSuccess,
+		}
+		if err := f.rt.Store.AppendLoginEvent(t.Context(), ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := operation(t, f, "GET", "/login-events?offset=1&limit=1", nil, 200)
+	rows := p["items"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["id"] != "event-2" || p["total"].(float64) < 4 || lookups != 1 {
+		t.Fatalf("unfiltered page=%v, geo lookups=%d, want one", p, lookups)
+	}
+	p = operation(t, f, "GET", "/login-events?q=city-192.0.2.0&limit=1", nil, 200)
+	rows = p["items"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["id"] != "event-0" || p["total"] != float64(1) {
+		t.Fatalf("geo search must precede pagination: %v", p)
 	}
 }
 

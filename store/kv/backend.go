@@ -191,6 +191,13 @@ func (b *MemoryBackend) CommitCAS(ctx context.Context, prefix string, expected m
 	return nil
 }
 
+// The history buffer is shared by every prefix, including quiet policy keys.
+func (b *MemoryBackend) watchCursor(ctx context.Context, _ string) (int64, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.version, ctx.Err()
+}
+
 func (b *MemoryBackend) Watch(ctx context.Context, prefix string, afterVersion int64) (<-chan WatchEvent, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -8,11 +8,11 @@ import (
 )
 
 var (
-	ErrInvalidScopeKind      = errors.New("authz: invalid child kind for parent")
-	ErrInvalidScopeID        = errors.New("authz: invalid scope id")
-	ErrInvalidScopePath      = errors.New("authz: invalid scope path")
-	ErrMaxDepthExceeded      = errors.New("authz: max tree depth exceeded")
-	ErrScopeCycle            = errors.New("authz: cannot move node into itself or descendant")
+	ErrInvalidScopeKind = errors.New("authz: invalid child kind for parent")
+	ErrInvalidScopeID   = errors.New("authz: invalid scope id")
+	ErrInvalidScopePath = errors.New("authz: invalid scope path")
+	ErrMaxDepthExceeded = errors.New("authz: max tree depth exceeded")
+	ErrScopeCycle       = errors.New("authz: cannot move node into itself or descendant")
 	ErrRootImmutable    = errors.New("authz: root node cannot be moved or deleted")
 	ErrScopeAnchored    = errors.New("authz: scope subtree is anchored by an active entity")
 	ErrScopeMoveBlocked = errors.New("authz: scope move violates domain anchor invariant")

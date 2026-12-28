@@ -49,7 +49,26 @@ func TestOperationsSeparationOfAccountAndRoleAdministration(t *testing.T) {
 
 	// A directory administrator is authorized to manage a directory account,
 	// not to assign roles without the independent bindings permission.
-	operation(t, &limited, "POST", "/accounts", map[string]any{"email": "directory.user@example.test", "display_name": "Directory user"}, 201)
+	user := operation(t, &limited, "POST", "/accounts", map[string]any{"email": "directory.user@example.test", "display_name": "Directory user"}, 201)
+	operation(t, &limited, "POST", "/accounts/"+user["id"].(string)+"/reset-password", nil, 200)
+	operation(t, &limited, "DELETE", "/accounts/"+user["id"].(string)+"/mfa", nil, 204)
+
+	// Credential recovery hands over every assignment the target holds,
+	// directly or through a group, so it cannot be used to take over a
+	// more privileged account.
+	ownerID := f.owner.ID
+	operation(t, &limited, "POST", "/accounts/"+ownerID+"/reset-password", nil, 403)
+	operation(t, &limited, "DELETE", "/accounts/"+ownerID+"/mfa", nil, 403)
+	member := operation(t, f, "POST", "/accounts", map[string]any{"email": "group.member@example.test", "display_name": "Group member"}, 201)
+	group := operation(t, f, "POST", "/groups", map[string]any{"scope_id": root, "name": "Role administrators"}, 201)
+	roleAdmin := operation(t, f, "POST", "/roles", map[string]any{"scope_id": root, "name": "Role administration", "rules": map[string]string{"iam:bindings.write": "ALLOW"}}, 201)
+	operation(t, f, "POST", "/bindings", map[string]any{"scope_id": root, "role_id": roleAdmin["id"], "subject_type": "group", "subject_id": group["id"]}, 201)
+	operation(t, f, "POST", "/groups/"+group["id"].(string)+"/members", map[string]any{"account_ids": []string{member["id"].(string)}}, 204)
+	operation(t, &limited, "POST", "/accounts/"+member["id"].(string)+"/reset-password", nil, 403)
+	if creds, err := f.rt.Store.ListCredentials(ctx, realm.ID, ownerID, ""); err != nil || len(creds) == 0 {
+		t.Fatalf("rejected recovery changed owner credentials: %d, %v", len(creds), err)
+	}
+
 	em := "reader.new@example.test"
 	operation(t, &limited, "POST", "/accounts", map[string]any{"email": em, "display_name": "Reader", "role_id": readerRole["id"]}, 403)
 	page, err := f.rt.Store.PageAccounts(ctx, store.AccountFilter{RealmID: realm.ID, Limit: 50, Search: em})

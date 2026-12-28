@@ -26,7 +26,8 @@ POLICY = {
     },
     "root_changes": {
         "Incompatible changes": [
-            "Runtime.IAM: removed"
+            "Runtime.IAM: removed",
+            "./store/kv.NewStore: removed"
         ],
         "Compatible changes": [
             "./policy.(*Engine).DryRunRoleReportOnSnapshot: added",

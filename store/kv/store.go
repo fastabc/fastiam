@@ -67,7 +67,7 @@ func ValidatePrefix(raw string) (string, error) {
 type Store struct {
 	backend Backend
 	prefix  string
-	initErr error
+	initErr error // first option error; Open rejects the store
 
 	writer syncx.Gate
 
@@ -105,30 +105,16 @@ func Open(backend Backend, opts ...Option) (*Store, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("%w: kv backend is required", domain.ErrInvalid)
 	}
-	s := newStore(backend, opts...)
-	if s.initErr != nil {
-		return nil, s.initErr
-	}
-	return s, nil
-}
-
-// NewStore wraps backend as a full 12-port store.Store.
-// Prefer Open when handling untrusted prefixes so validation errors are returned upfront.
-func NewStore(backend Backend, opts ...Option) *Store {
-	return newStore(backend, opts...)
-}
-
-func newStore(backend Backend, opts ...Option) *Store {
 	s := &Store{backend: backend, prefix: DefaultPrefix, writer: syncx.NewGate()}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
-	if backend == nil && s.initErr == nil {
-		s.initErr = fmt.Errorf("%w: kv backend is required", domain.ErrInvalid)
+	if s.initErr != nil {
+		return nil, s.initErr
 	}
-	return s
+	return s, nil
 }
 
 // Prefix returns the validated KV namespace prefix (always ending with '/').
@@ -147,9 +133,6 @@ func (s *Store) readOp(ctx context.Context, fn func(store.Store) error) error {
 }
 
 func (s *Store) readRevision(ctx context.Context) (revision, cursor int64, err error) {
-	if s.initErr != nil {
-		return 0, 0, s.initErr
-	}
 	e, err := s.backend.Get(ctx, s.revKey())
 	if errors.Is(err, domain.ErrNotFound) {
 		return 0, 0, nil
@@ -178,9 +161,6 @@ func (s *Store) BumpPolicyVersion(ctx context.Context) (int64, error) {
 func (s *Store) GetSessionByTokenHash(ctx context.Context, tokenHash string) (domainid.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return domainid.Session{}, err
-	}
-	if s.initErr != nil {
-		return domainid.Session{}, s.initErr
 	}
 	if tokenHash == "" {
 		return domainid.Session{}, domain.ErrNotFound
@@ -212,9 +192,6 @@ func (s *Store) GetSessionByTokenHash(ctx context.Context, tokenHash string) (do
 func (s *Store) GetCredentialBySecretHash(ctx context.Context, credType domainid.CredentialType, secretHash string) (domainid.Credential, error) {
 	if err := ctx.Err(); err != nil {
 		return domainid.Credential{}, err
-	}
-	if s.initErr != nil {
-		return domainid.Credential{}, s.initErr
 	}
 	if (credType != domainid.CredentialTypePAT && credType != domainid.CredentialTypeServiceKey) || secretHash == "" {
 		return domainid.Credential{}, domain.ErrNotFound

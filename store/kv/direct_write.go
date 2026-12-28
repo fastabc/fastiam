@@ -17,9 +17,6 @@ func (s *Store) acquireWriter(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.initErr != nil {
-		return s.initErr
-	}
 	return s.writer.Acquire(ctx)
 }
 

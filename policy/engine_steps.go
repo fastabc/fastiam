@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastabc/fastiam/scope"
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/scope"
 	storage "github.com/fastabc/fastiam/store"
 )
 

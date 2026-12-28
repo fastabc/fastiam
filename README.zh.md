@@ -21,7 +21,7 @@ FastIAM 提供身份认证、Realm 隔离、RBAC + ABAC 权限策略和统一授
 | Realm 与 Scope | 独立身份域、宿主定义的多级资源作用域 |
 | 权限策略 | 角色、授权绑定、权限、条件策略及一致的策略版本；异常时默认拒绝 |
 | 授权决策（PDP） | 进程内授权或提供 HTTP/gRPC 决策服务 |
-| 存储与协调 | 内存、KV、SQL 持久化及可选 Redis 协调 |
+| 存储与协调 | 内存、KV 或 SQL 存储，支持进程内、对象存储或 Redis 协调 |
 | 管理界面集成 | 可挂载的 `net/http` 身份接口、中间件、审计和可选 [FastUI](https://github.com/fastabc/fastui) IAM 插件 |
 
 FastIAM 是可嵌入的库，而非完整的独立后台应用。业务资源、权限注册、
@@ -47,19 +47,23 @@ FastIAM 是可嵌入的库，而非完整的独立后台应用。业务资源、
 
 ## 快速接入
 
-已发布的 v0.3.1 SDK 依赖 FastKit v0.3.2。当前源码为 **v0.3.5 候选**，依赖 FastKit v0.3.5。
-根 SDK 保持 Go 1.25.0；Redis、Argon2 与 gRPC 模块需要 Go 1.26.0。下文的原生管理接口、
-新增自助功能和对象存储适配器属于候选版本，安装前请核对相应标签。安装当前已发布的根 SDK：
+FastIAM v0.3.5 依赖 FastKit v0.3.5。根 SDK 和 GORM 最低需要 Go 1.25.0；
+协议、Redis、Argon2、gRPC 服务端和 PDP 客户端最低需要 Go 1.26.0。
 
 ```sh
-go get github.com/fastabc/fastiam@v0.3.1
+go get github.com/fastabc/fastiam@v0.3.5
 ```
 
 可选模块独立安装并使用相同版本，例如
-`go get github.com/fastabc/fastiam/store/gorm@v0.3.1`。
+`go get github.com/fastabc/fastiam/store/gorm@v0.3.5`。
 各 SDK 标签按依赖顺序分阶段发布，请先核对对应模块的
-[公开标签](https://github.com/fastabc/fastiam/tags)。本批次认证、存储、策略和 API
-契约变更见 [CHANGELOG](CHANGELOG.md#v031)。
+[公开标签](https://github.com/fastabc/fastiam/tags)。
+
+**从 v0.3.1 升级：** 将 `rt.IAM` 改为 `rt.Identity`，`kv.NewStore` 改为 `kv.Open`。
+使用 KV 的宿主须先停止同一命名空间内的所有旧版写入进程再启动新版，
+因为新版首次写入会初始化[共享事务计数器](docs/object-store.md)。
+仍停留在 v0.1.x 的 SQL 数据库须先用 v0.3.1 完成迁移。
+完整变更见 [v0.3.5 更新记录](CHANGELOG.md#v035)。
 
 ### 单 Realm 接入
 
@@ -132,16 +136,20 @@ func main() {
 需要附加资源属性和条件上下文时使用 `Runtime.Evaluate`。
 鉴权失败与明确拒绝均不可执行受保护的操作；前端菜单隐藏不能替代后端鉴权。
 
-如果宿主已有管理界面，可以直接挂载原生管理处理器。默认只管理系统域；
+宿主可导入 `github.com/fastabc/fastiam/httpapi/admin` 并挂载原生管理处理器。默认只管理系统域。
 每个请求在同一权威快照或写事务里重新检查凭据与操作权限。
 
 ```go
 management, err := admin.NewHandler(admin.Config{Runtime: rt})
-if err != nil { return err }
-mux.Handle("/api/v1/iam/", http.StripPrefix("/api/v1/iam", management))
+if err != nil {
+    log.Fatal(err)
+}
+mux.Handle("/api/v1/", http.StripPrefix("/api/v1", management))
 ```
 
 [管理面 OpenAPI](api/openapi/v1/admin.json) 列出账户、组、授权、审计、会话吊销等操作。
+身份与管理处理器都可配置 `GeoLookup` 回调，为会话补充地理位置。管理端也会为登录和审计事件补充位置。
+登录记录的文本搜索可能逐条查询整个目标域的记录，建议使用本地查询。
 用 `management.Operations()` 可查询当前功能开关与 Realm 模式下实际挂载的操作，路径相对挂载点。
 列出操作不代表当前用户有权调用；标记为写操作也不代表本副本有写权限。
 单系统域的宿主完成认证后，可调用 `management.SelfDisplayPermissions(ctx)`，获取当前用户可展示的已挂载权限码；
@@ -160,14 +168,14 @@ Realm 选择器不是授权凭据。自定义 `HostSecurity` 时必须同时处�
   ├─ 策略引擎：角色、Scope、条件、授权决策
   └─ 存储与协调接口
        ├─ Memory / KV / GORM
-       └─ Memory / Redis Coordinator
+       └─ Memory / Object Store / Redis Coordinator
 
 其它服务 → HTTP 或 gRPC PDP → 策略引擎
 ```
 
-运行时公开 `IAM`、`Realms`、`Scopes`、`Policy`、`Audit`、
+运行时公开 `Identity`、`Realms`、`Scopes`、`Policy`、`Audit`、
 `Invitations`、`OIDC`、`PDP` 服务，便于宿主组装管理 API。
-`Close` 负责关闭运行时持有的同步任务。
+`Runtime.Close` 先停止版本同步，再调用 `Store.Close`。宿主另行关闭注入的协调器和借给适配器的后端。
 
 ### 可选 Go 模块
 
@@ -175,7 +183,7 @@ Realm 选择器不是授权凭据。自定义 `HostSecurity` 时必须同时处�
 
 | 模块 | 职责 |
 | --- | --- |
-| 根模块 | IAM、策略、认证基础、Memory/KV、HTTP 接口 |
+| 根模块 | IAM、策略、认证基础、Memory/KV、`coord/objstorecoord`、HTTP 接口 |
 | `api/gen/authzv1` | Protobuf 与 gRPC 共享契约 |
 | `hasher/argon2` | Argon2id 密码哈希 |
 | `store/gorm` | SQL 存储，不绑定具体数据库驱动 |
@@ -184,7 +192,7 @@ Realm 选择器不是授权凭据。自定义 `HostSecurity` 时必须同时处�
 | `sdk/pdpclient` | HTTP/gRPC 远端决策客户端及 Guard |
 
 客户端共享生成的协议类型，但不引入 IAM 服务端。当前源码只复用 FastKit 的
-`httpx` 和 `iox` 处理 Bearer 凭据与有上限的 HTTP 响应读取，无需任何
+`httpx` 和 `jsonx` 处理 Bearer 凭据与有大小上限的 JSON 解码，无需任何
 FastKit 可选子模块。具体依赖版本见 [SDK 模块清单](sdk/pdpclient/go.mod)。
 
 ### 认证与服务间授权
@@ -215,7 +223,7 @@ enforce 在不能取得远端授权决策时默认拒绝。
 项目包含 PostgreSQL、MySQL、SQLite 和 Redis 真实一致性测试；
 SQL 适配器也支持 MariaDB、TiDB 方言，实际部署仍需对应环境验收。
 
-多实例服务建议使用共享持久化存储，配合 Redis 协调一次性状态、限流和
+多实例服务建议使用共享持久化存储，配合 `coord/objstorecoord` 或 Redis 协调一次性状态、限流和
 策略版本更新。Redis 支持 Standalone、Sentinel 与 Cluster，不替代 IAM
 的权威数据存储。各实例应配置稳定可信的签名密钥，以及一致的 Realm
 和业务权限定义。

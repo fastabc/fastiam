@@ -5,12 +5,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastabc/fastiam/policy"
-	"github.com/fastabc/fastiam/scope"
-	"github.com/fastabc/fastiam/store/memory"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/policy"
+	"github.com/fastabc/fastiam/scope"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastiam/store/memory"
 )
 
 // Vary only the number of unrelated bindings. Exactly one matches the caller.

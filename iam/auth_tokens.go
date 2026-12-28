@@ -11,8 +11,8 @@ import (
 	dompkg "github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
-	"github.com/fastabc/fastkit/cryptox"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 // IssuePAT creates a Personal Access Token for an account in in.RealmID.

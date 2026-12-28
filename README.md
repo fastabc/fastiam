@@ -22,7 +22,7 @@ Argon2id and gRPC are optional modules.
 | Realms & scopes | Independent identity realms and hierarchical, host-defined resource scopes |
 | Authorization | Roles, bindings, permissions and conditional policies, with consistent policy revisions and fail-closed decisions |
 | Policy decision point (PDP) | In-process decisions or HTTP/gRPC policy checks for other services |
-| Storage & coordination | In-memory development, KV storage or SQL persistence; optional Redis coordination |
+| Storage & coordination | Memory, KV or SQL persistence, with in-process, object-store or Redis coordination |
 | Management integration | Mountable `net/http` identity and administration endpoints, middleware, audit records and optional [FastUI](https://github.com/fastabc/fastui) IAM plugin |
 
 FastIAM is a library, not a hosted identity service or a turnkey admin
@@ -48,23 +48,24 @@ vocabulary. The host owns business objects and resource relationships.
 
 ## Getting started
 
-The published v0.3.1 SDK uses FastKit v0.3.2. The checkout described here
-is the **v0.3.5 candidate** and uses FastKit v0.3.5. The root SDK stays on
-Go 1.25.0; the Redis, Argon2 and gRPC modules require Go 1.26.0. The native
-admin handler, extended self-service and object-store adapter below belong to
-the candidate; check its tag before installing.
-To install the currently published SDK:
+FastIAM v0.3.5 uses FastKit v0.3.5. Root and GORM require Go 1.25.0. The
+wire, Redis, Argon2, gRPC server and PDP client modules require Go 1.26.0.
 
 ```sh
-go get github.com/fastabc/fastiam@v0.3.1
+go get github.com/fastabc/fastiam@v0.3.5
 ```
 
 Optional modules use the same version independently, for example
-`go get github.com/fastabc/fastiam/store/gorm@v0.3.1`.
-Check the [published tags](https://github.com/fastabc/fastiam/tags) for each
-module before installing it; the independent SDK tags are published in dependency
-order, not simultaneously. See the [changelog](CHANGELOG.md#v031) for this
-cohort’s authentication, storage, policy and API contract changes.
+`go get github.com/fastabc/fastiam/store/gorm@v0.3.5`. Tags are published in
+dependency order; check the [published tags](https://github.com/fastabc/fastiam/tags)
+for each module before installing it.
+
+**Upgrading from v0.3.1:** replace `rt.IAM` with `rt.Identity` and
+`kv.NewStore` with `kv.Open`. KV users must stop all older writers for the
+namespace before starting v0.3.5, because the first write initializes a
+[shared transaction generation](docs/object-store.md). SQL databases still on
+v0.1.x must first migrate with v0.3.1. See the
+[v0.3.5 changelog](CHANGELOG.md#v035).
 
 ### Embed a single realm
 
@@ -138,22 +139,32 @@ Authenticate requests, resolve the target scope from trusted host data, and
 use `Runtime.Check` or `RequirePermission`. Use `Runtime.Evaluate` for resource
 attributes and conditions. Errors and denied decisions must prevent the
 protected operation; UI visibility is not authorization. Preserve cookie and
-CSRF boundaries. For an existing administration UI, mount the native handler. It defaults to
-the system realm and verifies the credential and operation permission in the
-same authoritative snapshot or write transaction:
+CSRF boundaries. To mount the administration handler, import
+`github.com/fastabc/fastiam/httpapi/admin`. It defaults to the system realm
+and verifies the credential and operation permission in the same
+authoritative snapshot or write transaction.
 
 ```go
 management, err := admin.NewHandler(admin.Config{Runtime: rt})
-if err != nil { return err }
-mux.Handle("/api/v1/iam/", http.StripPrefix("/api/v1/iam", management))
+if err != nil {
+    log.Fatal(err)
+}
+mux.Handle("/api/v1/", http.StripPrefix("/api/v1", management))
 ```
 
-The [admin OpenAPI contract](api/openapi/v1/admin.json) lists operations,
-including account and group management, grants, audit and session revocation.
+The [admin OpenAPI contract](api/openapi/v1/admin.json) shows account and
+group management, grants, audit and session revocation under this mount.
 Use `management.Operations()` for the routes actually mounted with the chosen
 features and realm mode. Paths are relative to the mount. A listed route is
 not permission to invoke it, and a mutating route does not make this replica
-an authorized writer. For a single system realm, an already-authenticated host
+an authorized writer.
+
+Both identity and admin handlers accept an optional
+`GeoLookup` callback for session locations. The admin handler also uses it
+for login and audit events. A login-event text search may call it for every
+event in the target realm, so use a local lookup.
+
+For a single system realm, an already-authenticated host
 can call `management.SelfDisplayPermissions(ctx)` to get the current caller's
 eligible mounted permission codes. It revalidates the original credential
 and policy against one authority snapshot. Do not use this presentation result
@@ -174,14 +185,15 @@ Host application
   ├─ Policy engine: roles, scopes, conditions, decision service
   └─ Storage + coordination ports
        ├─ memory / KV / GORM
-       └─ memory / Redis coordinator
+       └─ memory / object-store / Redis coordinator
 
 Other services → HTTP or gRPC PDP → policy engine
 ```
 
-The runtime exposes `IAM`, `Realms`, `Scopes`, `Policy`, `Audit`,
-`Invitations`, `OIDC` and `PDP`. Use its services to compose host-owned
-management APIs. Its `Close` method stops runtime-owned synchronization.
+The runtime exposes `Identity`, `Realms`, `Scopes`, `Policy`, `Audit`,
+`Invitations`, `OIDC` and `PDP`. `Runtime.Close` stops revision synchronization
+before calling `Store.Close`. The host closes any injected coordinator and
+borrowed backend separately.
 
 ### Optional Go modules
 
@@ -189,7 +201,7 @@ Import paths are relative to `github.com/fastabc/fastiam`.
 
 | Module | Purpose |
 | --- | --- |
-| Root | IAM runtime, policy, auth primitives, memory/KV, HTTP handlers |
+| Root | IAM runtime, policy, auth primitives, memory/KV, `coord/objstorecoord`, HTTP handlers |
 | `api/gen/authzv1` | Shared protobuf and gRPC wire contract |
 | `hasher/argon2` | Argon2id password hashing |
 | `store/gorm` | SQL store, without a bundled concrete SQL driver |
@@ -198,8 +210,8 @@ Import paths are relative to `github.com/fastabc/fastiam`.
 | `sdk/pdpclient` | Remote HTTP/gRPC decision client and guard |
 
 The client shares generated wire types, but does not import the IAM server.
-In the current source it uses only FastKit’s `httpx` and `iox` packages for
-bearer credentials and bounded HTTP response reads; no optional FastKit
+In the current source it uses FastKit’s `httpx` and `jsonx` packages for
+bearer credentials and bounded JSON decoding. No optional FastKit
 submodule is required. See the [SDK manifest](sdk/pdpclient/go.mod) for the exact pin.
 
 ### Authentication and service authorization
@@ -237,8 +249,9 @@ Real PostgreSQL, MySQL, SQLite and Redis conformance tests are available;
 the SQL adapter also supports MariaDB and TiDB dialects, which require
 environment-specific qualification.
 
-For multiple instances, use shared persistent storage and Redis coordination
-for one-time state, rate limits and revision updates. Redis supports standalone,
+For multiple instances, use shared persistent storage and a shared
+`coord/objstorecoord` or Redis coordinator for one-time state, rate limits
+and revision updates. Redis supports standalone,
 Sentinel and Cluster; it is not the authoritative store. Keep signing keys and
 permission definitions consistent across instances. Define connection ownership,
 table namespaces and migrations in the host lifecycle. PostgreSQL supports

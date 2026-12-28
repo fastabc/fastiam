@@ -32,7 +32,7 @@ func TestIdentityResponseSchemasMatchWireFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, value := range map[string]any{
-		"Account": identity.Account{}, "Session": identity.Session{},
+		"Account": identity.Account{}, "Session": identity.Session{}, "SessionGeo": identity.SessionGeo{},
 		"StepUpResponse": iam.StepUpResult{}, "MFAEnrollResponse": iam.TOTPSetupResult{},
 		"MFAConfirmResponse": iam.TOTPEnableResult{},
 	} {
@@ -66,6 +66,28 @@ func TestIdentityResponseSchemasMatchWireFields(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSelfSessionProjection(t *testing.T) {
+	f := newSelfFixture(t)
+	f.cfg.CookieOnly = true
+	f.cfg.GeoLookup = func(string) *identity.SessionGeo { return &identity.SessionGeo{City: "Sample City"} }
+	h := f.handler()
+	login := f.call(h, "POST", selfOrigin+"/auth/login", "", selfLogin, nil, "", 200)
+	cookie := selfCookie(t, login)
+	res := f.call(h, "GET", selfOrigin+"/auth/sessions", "", "", cookie, "", 200)
+	var page struct {
+		Items []struct {
+			Current bool
+			Geo     *identity.SessionGeo
+		}
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || !page.Items[0].Current || page.Items[0].Geo == nil || page.Items[0].Geo.City != "Sample City" {
+		t.Fatal("missing current session or location")
 	}
 }
 

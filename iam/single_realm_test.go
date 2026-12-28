@@ -5,9 +5,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	domainid "github.com/fastabc/fastiam/domain/identity"
 	identity "github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store/memory"
-	domainid "github.com/fastabc/fastiam/domain/identity"
 )
 
 func TestSingleRealmCookieAuthenticationMatchesGeneralSelection(t *testing.T) {

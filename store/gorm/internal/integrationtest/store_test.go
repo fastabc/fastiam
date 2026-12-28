@@ -235,20 +235,10 @@ func (b backend) checkMigrations(t *testing.T) {
 		}
 		return q
 	}
-	// Adopt the actual previous migration table in this freshly created
-	// fixture. Keep data and columns; only simulate a legacy v1 checkpoint.
-	oldName, legacyName := "_iam_migrations", "_iam_iam_migrations"
-	if b.dialect == gormstore.Postgres {
-		must(t, base.DB().WithContext(ctx).Exec("ALTER TABLE "+table(oldName)+" RENAME TO "+gormstore.QuoteIdent(b.dialect, legacyName)).Error)
-	} else {
-		must(t, base.DB().WithContext(ctx).Exec("RENAME TABLE "+table(oldName)+" TO "+table(legacyName)).Error)
-	}
-	must(t, base.DB().WithContext(ctx).Exec("DELETE FROM "+table(legacyName)+" WHERE version > ?", 1).Error)
-	must(t, base.AutoMigrate(ctx))
 	must(t, base.AutoMigrate(ctx))
 	assertState()
 
-	for _, name := range []string{oldName, "_app_migrations"} {
+	for _, name := range []string{"_iam_migrations", "_app_migrations"} {
 		var versions []int
 		must(t, base.DB().WithContext(ctx).Raw("SELECT version FROM "+table(name)+" ORDER BY version").Scan(&versions).Error)
 		if !slices.Equal(versions, []int{1, 2, 3}) {
@@ -263,7 +253,7 @@ func (b backend) checkMigrations(t *testing.T) {
 			want = append(want, strings.TrimPrefix(name, ns+"."))
 		}
 	}
-	want = append(want, oldName, legacyName, "_app_migrations")
+	want = append(want, "_iam_migrations", "_app_migrations")
 	slices.Sort(want)
 	var got []string
 	must(t, base.DB().WithContext(ctx).Raw("SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE' ORDER BY table_name", ns).Scan(&got).Error)

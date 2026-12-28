@@ -125,7 +125,23 @@ func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
 	if s.transaction && !s.writeTx {
 		return errSnapshotWrite
 	}
-	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// GORM executes both SAVEPOINT and ROLLBACK TO on the receiver. A
+	// canceled child context must not prevent the still-live parent from
+	// undoing the child before it continues and commits.
+	control := ctx
+	if s.transaction {
+		control = s.db.Statement.Context
+	}
+	return s.db.WithContext(control).Transaction(func(db *gorm.DB) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.transaction {
+			db = db.WithContext(ctx)
+		}
 		if err := fn(s.cloneTx(db, true, s.fence)); err != nil {
 			return err
 		}

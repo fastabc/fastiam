@@ -69,6 +69,34 @@ func checkParityMatrix(t *testing.T, newStore func(t *testing.T) store.Store) {
 		}))
 	})
 
+	t.Run("CanceledSavepointRollback", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		before, err := st.PolicyVersion(ctx)
+		must(t, err)
+		must(t, st.WithTx(ctx, func(outer store.Store) error {
+			child, cancel := context.WithCancel(ctx)
+			defer cancel()
+			rev, err := outer.WithPolicyTx(child, func(inner store.Store) error {
+				if err := inner.AppendAudit(child, domainaudit.Event{ID: "discarded", RealmID: "app"}); err != nil {
+					return err
+				}
+				cancel()
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) || rev != 0 {
+				t.Fatalf("canceled savepoint returned (%d, %v)", rev, err)
+			}
+			return outer.AppendAudit(ctx, domainaudit.Event{ID: "kept", RealmID: "app"})
+		}))
+		after, err := st.PolicyVersion(ctx)
+		must(t, err)
+		page, err := st.PageAudits(ctx, store.AuditEventFilter{RealmID: "app"})
+		must(t, err)
+		if after != before || len(page.Items) != 1 || page.Items[0].ID != "kept" {
+			t.Fatalf("canceled savepoint persisted: revision %d -> %d, audits=%v", before, after, page.Items)
+		}
+	})
+
 	t.Run("NestedPolicyRevisionReceipt", func(t *testing.T) {
 		ctx, st := t.Context(), newStore(t)
 		for _, tc := range []struct {

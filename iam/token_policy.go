@@ -8,17 +8,17 @@ import (
 )
 
 const (
-	defaultSessionPrefixBase    = "iam_sess_"
-	defaultPATPrefixBase        = "iam_pat_"
-	defaultSvcPrefixBase        = "iam_svc_"
-	defaultMachinePrefixBase    = "iam_m2m_"
-	defaultClientSecretBase     = "iam_csec_"
-	defaultInvitePrefixBase     = "iam_inv_"
-	defaultResetPrefixBase      = "iam_rst_"
-	defaultOIDCConsentPrefix    = "iam_consent_"
-	defaultOIDCCodePrefix       = "iam_code_"
-	defaultOIDCTokenPrefix      = "iam_at_"
-	defaultOAuthMFAPrefix       = "iam_omfa_"
+	defaultSessionPrefixBase = "iam_sess_"
+	defaultPATPrefixBase     = "iam_pat_"
+	defaultSvcPrefixBase     = "iam_svc_"
+	defaultMachinePrefixBase = "iam_m2m_"
+	defaultClientSecretBase  = "iam_csec_"
+	defaultInvitePrefixBase  = "iam_inv_"
+	defaultResetPrefixBase   = "iam_rst_"
+	defaultOIDCConsentPrefix = "iam_consent_"
+	defaultOIDCCodePrefix    = "iam_code_"
+	defaultOIDCTokenPrefix   = "iam_at_"
+	defaultOAuthMFAPrefix    = "iam_omfa_"
 )
 
 // TokenPolicy holds IAM-specific token prefix and realm domain conventions atop fastkit/cryptox.TokenRing.

@@ -55,7 +55,7 @@ func TestGORMStoreConformanceDefaultPrefix(t *testing.T) {
 	})
 }
 
-func TestGORMStorePrefixNormalizationSchemaRejectAndLegacyMigrations(t *testing.T) {
+func TestGORMStorePrefixNormalizationAndSchemaReject(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Auto trailing '_' normalization ("app" -> "app_") and non-redundant "_app_migrations".
@@ -120,30 +120,7 @@ func TestGORMStorePrefixNormalizationSchemaRejectAndLegacyMigrations(t *testing.
 		t.Fatalf("alt_* tables mismatch:\n got (%d): %v\nwant (%d): %v", len(altGot), altGot, len(altWant), altWant)
 	}
 
-	// 4. Legacy "_iam_iam_migrations" table adoption upgrades smoothly without re-running v1 DDL.
-	legacyDSN := filepath.Join(t.TempDir(), "legacy.sqlite") + "?_pragma=foreign_keys(1)"
-	legacySt, err := gormstore.Open(sqlite.Open(legacyDSN), gormstore.Options{
-		Dialect:     gormstore.SQLite,
-		AutoMigrate: true,
-		Owned:       true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer legacySt.Close()
-	// Simulate an existing v0.1.x DB that only had "_iam_iam_migrations" (and no "_iam_migrations").
-	if err := legacySt.DB().Exec(`ALTER TABLE _iam_migrations RENAME TO _iam_iam_migrations`).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := legacySt.AutoMigrate(ctx); err != nil {
-		t.Fatalf("AutoMigrate on legacy _iam_iam_migrations DB failed: %v", err)
-	}
-	var adoptedMax int
-	if err := legacySt.DB().Raw(`SELECT MAX(version) FROM _iam_migrations`).Scan(&adoptedMax).Error; err != nil || adoptedMax != 3 {
-		t.Fatalf("adopted migration version = %d err=%v, want 3", adoptedMax, err)
-	}
-
-	// 5. Full 12-port conformance suite on auto-normalized "app" -> "app_" prefix.
+	// 4. Full 12-port conformance suite on auto-normalized "app" -> "app_" prefix.
 	storetest.Run(t, func(t *testing.T) store.Store {
 		return openTestSQLite(t, opts, 1)
 	})

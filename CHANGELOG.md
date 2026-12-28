@@ -4,37 +4,68 @@ All notable changes to `fastiam` are documented in this file.
 
 ## [v0.3.5]
 
+### Upgrade from v0.3.1
+
+- **Breaking Go API change.** Replace `Runtime.IAM` with `Runtime.Identity`,
+  including `identity.Config{Auth: rt.Identity}` in host integrations.
+  The authentication service remains `*iam.AuthService`.
+- **Step-Up error codes.** The identity handler now returns `STEP_UP_REQUIRED`
+  or `STEP_UP_TOTP_REQUIRED` instead of `ERR_STEP_UP_REQUIRED`, matching the
+  admin handler. `middleware.StepUp` keeps `ERR_STEP_UP_REQUIRED`. FastUI
+  accepts all three codes.
+- **Removed `kv.NewStore`.** Use `kv.Open`, which reports backend and option
+  errors immediately instead of on the first operation.
+- **SQL databases on v0.1.x must migrate through v0.3.1 first.** The GORM
+  store no longer adopts the v0.1.x `_<prefix>iam_migrations` table.
+- **KV upgrade requires a coordinated cutover.** Back up the namespace and
+  stop every older writer before starting v0.3.5. Each non-empty batch now
+  checks and advances `meta/transaction_epoch` alongside its record changes.
+  Allow one additional transaction slot. This generation is separate from
+  the policy revision. See the [storage guide](docs/object-store.md).
+
 ### SDK and dependencies
 
 - Adopt FastKit v0.3.5 while keeping the root Go 1.25.0 minimum and
-  FastKit-only dependency graph. FastConf is not an IAM dependency.
+  FastKit-only dependency graph.
 - Update gRPC v1.86.0, protobuf v1.36.12, go-redis v9.24.1 and
   x/crypto v0.62.0. Their affected SDK modules require Go 1.26.0;
   the root and GORM SDK retain Go 1.25.0.
 - Update isolated SQL integration drivers to MySQL v1.11.0 and pgx v5.14.1,
   retaining GORM v1.31.2 and keeping database drivers outside the SDK.
-- Keep published same-repository dependency versions pinned until the
-  staged SDK release. Do not treat candidate archives as published checksums.
+- Pin the GORM module to x/text v0.41.0 to retain Go 1.25 compatibility.
 
-- Name the SDK authentication service `Runtime.Identity`. The native admin
-  account directory uses `/accounts` for both human and service accounts;
-  `iam:accounts.read` and `iam:accounts.write` remain the required permissions.
+### Administration and identity
 
+- Manage human and service accounts through the native `/accounts` route.
+  It requires `iam:accounts.read` or `iam:accounts.write` according to the operation.
+- Treat password reset, MFA reset and ABAC attribute changes as delegation of
+  the target account's access. The actor must be able to create every binding
+  and grant the account holds directly or through its groups, so
+  `iam:accounts.write` alone cannot take over a more privileged account.
 - Mount the native administration handler with transaction-bound authorization,
   server-enforced Step-Up, feature flags and an explicit host security hook.
 - Enable cookie-only HTTPS login, profile/password self-service and authorized
   invitation redemption as explicit identity-handler options.
+- Document current-session flags, optional GeoIP data and assignment subject
+  metadata in OpenAPI. Keep login identifiers and audit targets present as
+  strings, including when empty. Enrich only the requested login-event page
+  unless text search needs account or location data across the realm.
+
+### Storage and coordination
+
 - Attach FastKit object stores through an explicit physical namespace. Remote
   reads use authority, and oversized CAS batches fail without partial writes.
   Shared durable storage does not replace cross-replica coordination.
 - Add `coord/objstorecoord`, an object-store-backed `coord.Coordinator` using
   exact-revision CAS single-use deletes, atomic window limiters, and
-  watch-backed revision broadcasts so shared-objstore HA deployments do not
+  watch-backed revision broadcasts so hosts sharing an object store do not
   require a separate Redis cluster. Preserve `objstore.ErrFenceRejected` across
   `store/kv.ObjectStoreBackend` and map fenced write loss to HTTP 503.
+- Resume in-memory KV policy watches after unrelated activity compacts their
+  history. Roll back canceled nested SQL writes and their policy increments
+  even when the parent transaction continues and commits.
 
-
-### Review and reliability
+### Reliability and compatibility
 
 - Validate the new API baseline against the complete v0.3.1 cohort. Keep the
   explicitly reviewed root migration and additions, preserve handler
@@ -49,13 +80,10 @@ All notable changes to `fastiam` are documented in this file.
 - Reuse FastKit watch recovery for object-store coordination, preserve fencing
   errors, and close subscription/transaction cancellation gaps. Keep nested
   transaction revision results consistent and bound storage watch lifetimes.
-- Make every non-empty KV mutation participate in a separate namespace-wide
-  transaction generation for strict cross-instance isolation. Upgrade all
-  namespace writers together; do not mix older and new writers.
-- Pin the GORM graph to the latest Go 1.25-compatible fixed x/text v0.41.0;
-  retain isolated SQL drivers and separate native Go-floor regression gates.
-- Recheck the native FastUI identity/admin contract and actual HTTPS browser
-  flows; no standalone UI or additional production dependency is introduced.
+- Expand native FastUI identity and admin contract tests. The plugin and
+  shared authentication UI remain independently distributed by FastUI.
+- Reorganize oversized IAM tests by responsibility, apply `gofmt` across the
+  source tree and enforce it with `make fmt-check` as part of `make check`.
 
 ## [v0.3.1]
 

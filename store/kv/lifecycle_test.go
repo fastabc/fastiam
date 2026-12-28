@@ -68,6 +68,40 @@ func TestQueuedStoreWriterHonorsContext(t *testing.T) {
 	}
 }
 
+func TestRevisionWatchAfterUnrelatedCompaction(t *testing.T) {
+	ctx := t.Context()
+	b := kv.NewMemoryBackend()
+	defer b.Close()
+	st := openTestStore(t, b)
+	defer st.Close()
+	prev, err := st.BumpPolicyVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Compact the policy key's old event without changing its current value.
+	for range 1025 {
+		if err := b.CommitCAS(ctx, "other/", nil, map[string][]byte{"other/record": {1}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ch, err := st.WatchRevisions(ctx, prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := st.BumpPolicyVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got, ok := <-ch:
+		if !ok || got != next {
+			t.Fatalf("after compaction got (%d, %v), want revision %d", got, ok, next)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missed policy revision after unrelated compaction")
+	}
+}
+
 func TestMemoryWatchRespectsCursorAndClose(t *testing.T) {
 	ctx := t.Context()
 	b := kv.NewMemoryBackend()

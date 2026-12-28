@@ -5,6 +5,7 @@ import (
 	"net/mail"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -181,8 +182,12 @@ func (c *request) updateAccount() (any, error) {
 		a.Username = strings.ToLower(strings.TrimSpace(*in.Username))
 	}
 	if in.Attributes != nil {
-		// Attributes participate in ABAC decisions.
+		// Attributes participate in ABAC decisions and can activate the
+		// account's conditional assignments.
 		if err := c.require("iam:bindings.write", c.realm.RootScopeID); err != nil {
+			return nil, err
+		}
+		if err := c.controlAccount(a.ID); err != nil {
 			return nil, err
 		}
 		a.Attributes = in.Attributes
@@ -216,7 +221,40 @@ func (c *request) unlockAccount() (any, error) {
 	return c.accountView(a)
 }
 
+// controlAccount guards operations that hand the actor control over an
+// account's credentials or policy attributes. Controlling an account
+// delegates every assignment it holds directly or through its groups, so the
+// actor must be able to create each of them.
+func (c *request) controlAccount(accountID string) error {
+	if err := c.delegate(authz.SubjectTypeAccount, accountID); err != nil {
+		return err
+	}
+	groups, err := c.tx.ListGroups(c.ctx, store.GroupFilter{RealmID: c.realm.ID})
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, g := range groups {
+		if !slices.Contains(g.MemberIDs, accountID) {
+			continue
+		}
+		if err := c.walkParents(g, func(group id.Group) error {
+			if seen[group.ID] {
+				return nil
+			}
+			seen[group.ID] = true
+			return c.delegate(authz.SubjectTypeGroup, group.ID)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *request) resetAccountPassword() (any, error) {
+	if err := c.controlAccount(c.id); err != nil {
+		return nil, err
+	}
 	raw, _, err := c.rt.Identity.CreatePasswordResetOnTx(c.ctx, c.tx, c.realm.ID, c.id)
 	if err != nil {
 		return nil, err
@@ -226,6 +264,9 @@ func (c *request) resetAccountPassword() (any, error) {
 
 func (c *request) resetAccountMFA() (any, error) {
 	if _, err := c.tx.GetAccount(c.ctx, c.realm.ID, c.id); err != nil {
+		return nil, err
+	}
+	if err := c.controlAccount(c.id); err != nil {
 		return nil, err
 	}
 	for _, kind := range []id.CredentialType{id.CredentialTypeTOTP, id.CredentialTypeTOTPRecovery} {

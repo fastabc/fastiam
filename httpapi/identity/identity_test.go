@@ -88,7 +88,10 @@ func TestIdentityHandlerLoginMeSessionTokenFlow(t *testing.T) {
 
 func TestSelfServiceRequiresSessionAndOwnership(t *testing.T) {
 	ctx := t.Context()
-	st := kv.NewStore(kv.NewMemoryBackend())
+	st, err := kv.Open(kv.NewMemoryBackend())
+	if err != nil {
+		t.Fatal(err)
+	}
 	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{
 		SigningKeyID: "k1", SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
 		Hasher: password.PBKDF2Hasher{Iterations: 1000},

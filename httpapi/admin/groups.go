@@ -113,6 +113,49 @@ func (c *request) walkParents(g id.Group, visit func(id.Group) error) error {
 	}
 }
 
+// delegate requires the actor to be able to write every binding and grant
+// held directly by subject, as if it were creating them now.
+func (c *request) delegate(subjectType authz.SubjectType, subjectID string) error {
+	f := store.BindingFilter{RealmID: c.realm.ID, SubjectType: subjectType, SubjectID: subjectID, Limit: 200}
+	for {
+		page, err := c.tx.PageBindings(c.ctx, f)
+		if err != nil {
+			return err
+		}
+		for _, b := range page.Items {
+			if err := c.require("iam:bindings.write", b.ScopeID); err != nil {
+				return err
+			}
+			if err := c.rt.Policy.ValidateBindingWrite(c.ctx, c.tx, c.actor, b); err != nil {
+				return err
+			}
+		}
+		f.Offset += len(page.Items)
+		if len(page.Items) == 0 || f.Offset >= page.Total {
+			break
+		}
+	}
+	gf := store.GrantFilter{RealmID: c.realm.ID, SubjectType: subjectType, SubjectID: subjectID, Limit: 200}
+	for {
+		page, err := c.tx.PageGrants(c.ctx, gf)
+		if err != nil {
+			return err
+		}
+		for _, grant := range page.Items {
+			if err := c.require("iam:bindings.write", grant.ScopeID); err != nil {
+				return err
+			}
+			if err := c.rt.Policy.ValidateGrantWrite(c.ctx, c.tx, c.actor, grant); err != nil {
+				return err
+			}
+		}
+		gf.Offset += len(page.Items)
+		if len(page.Items) == 0 || gf.Offset >= page.Total {
+			return nil
+		}
+	}
+}
+
 func (c *request) editGroup(gid string, adding bool) (id.Group, error) {
 	g, err := c.tx.GetGroup(c.ctx, c.realm.ID, gid)
 	if err != nil {
@@ -129,44 +172,7 @@ func (c *request) editGroup(gid string, adding bool) (id.Group, error) {
 	}
 	// Adding a member implicitly delegates every parent group's assignments.
 	err = c.walkParents(g, func(group id.Group) error {
-		f := store.BindingFilter{RealmID: c.realm.ID, SubjectType: authz.SubjectTypeGroup, SubjectID: group.ID, Limit: 200}
-		for {
-			page, err := c.tx.PageBindings(c.ctx, f)
-			if err != nil {
-				return err
-			}
-			for _, b := range page.Items {
-				if err := c.require("iam:bindings.write", b.ScopeID); err != nil {
-					return err
-				}
-				if err := c.rt.Policy.ValidateBindingWrite(c.ctx, c.tx, c.actor, b); err != nil {
-					return err
-				}
-			}
-			f.Offset += len(page.Items)
-			if len(page.Items) == 0 || f.Offset >= page.Total {
-				break
-			}
-		}
-		gf := store.GrantFilter{RealmID: c.realm.ID, SubjectType: authz.SubjectTypeGroup, SubjectID: group.ID, Limit: 200}
-		for {
-			page, err := c.tx.PageGrants(c.ctx, gf)
-			if err != nil {
-				return err
-			}
-			for _, grant := range page.Items {
-				if err := c.require("iam:bindings.write", grant.ScopeID); err != nil {
-					return err
-				}
-				if err := c.rt.Policy.ValidateGrantWrite(c.ctx, c.tx, c.actor, grant); err != nil {
-					return err
-				}
-			}
-			gf.Offset += len(page.Items)
-			if len(page.Items) == 0 || gf.Offset >= page.Total {
-				return nil
-			}
-		}
+		return c.delegate(authz.SubjectTypeGroup, group.ID)
 	})
 	return g, err
 }

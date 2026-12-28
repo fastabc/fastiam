@@ -18,6 +18,7 @@ from the repository root.
   platforms and build tags to reject cross-module `/internal/` imports and
   verify module path prefixes.
 - [source_go.py](source_go.py) — runs satellite source tests with a temporary manifest that resolves same-repository SDKs to the checkout. Keeps tracked pins intact; does not qualify public packages.
+- [reviewed_api.py](reviewed_api.py) — checks the exact, reviewed v0.3.1 to v0.3.5 migration against all seven module reports. Later candidates use the native FastRelease decision.
 - [doc_links.py](doc_links.py) — validates local file links and GitHub-style
   Markdown heading anchors across tracked and unignored Markdown files
   (excluding `docs/archive/**`).
@@ -26,14 +27,15 @@ from the repository root.
 
 | Command | Purpose |
 | --- | --- |
-| `make check` | Run `check-zero-deps`, `check-no-reverse-deps`, `check-imports`, `check-contracts`, `tidy-check`, `docs-check`, and `test-tools` |
+| `make check` | Run `check-zero-deps`, `check-no-reverse-deps`, `check-imports`, `check-contracts`, `tidy-check`, `fmt-check`, `docs-check`, and `test-tools` |
 | `make test-source` | Vet and race-test satellites against the current root/wire source with temporary manifests; add `MATCH_GO=1 GO=/path/to/go1.26.0` to restrict this lane to its exact floor |
 | `make test-minimum GO=/path/to/go1.26.0` | Vet and race-test all modules (including test-only modules) declaring this exact Go release |
 | `make check-imports` | Reject cross-module `/internal/` imports and module path mismatches across all build tags |
+| `make fmt-check` | Fail if any tracked or unignored Go source (except generated `*.pb.go`) needs `gofmt` |
 | `make tidy-check` | Verify `go mod tidy -diff` across the root and all submodules without mutating manifests |
 | `make docs-check` | Validate local Markdown links and heading anchors via `tools/doc_links.py` |
 | `make tools-check` | Compile Python scripts in memory and lint GitHub workflows with `actionlint` |
-| `make test-tools` | Run unit tests for `assert_tests.py`, `doc_links.py`, and `check-imports.go` |
+| `make test-tools` | Run unit tests for test evidence, documentation links, imports, source overlays and the reviewed API transition |
 | `make fastrelease-check` | Development check (`RELEASE_CHECK=1 VERSION=vX.Y.Z` for strict; `PUBLISHED=1 VERSION=vX.Y.Z` for published tag + ancestor check) |
 | `make fastrelease-plan` | Preview topological layers and `2+3+2` tag push batches (`FASTRELEASE_VERSION=auto` or `vX.Y.Z`) |
 | `make fastrelease-status` | Read-only tag/commit status preview |

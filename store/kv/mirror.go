@@ -28,12 +28,11 @@ func (s *Store) Close() error {
 // then streams subsequent bumps. Resume after closure with the last revision
 // received. Backend versions are separate watch cursors.
 func (s *Store) WatchRevisions(ctx context.Context, afterRevision int64) (<-chan int64, error) {
-	if s.initErr != nil {
-		return nil, s.initErr
-	}
 	var cursor int64
 	var err error
-	if b, ok := s.backend.(*ObjectStoreBackend); ok {
+	if b, ok := s.backend.(interface {
+		watchCursor(context.Context, string) (int64, error)
+	}); ok {
 		// A quiet policy key may predate compaction. Subscribe from the
 		// store high-water mark and reread the key below to bridge the gap.
 		cursor, err = b.watchCursor(ctx, s.revKey())
@@ -106,9 +105,6 @@ func (s *Store) syncMirror(ctx context.Context) (*committedView, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if s.initErr != nil {
-		return nil, s.initErr
-	}
 
 	s.mirrorMu.Lock()
 	defer s.mirrorMu.Unlock()
@@ -135,9 +131,6 @@ func (s *Store) consistentState(ctx context.Context) (*committedView, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if s.initErr != nil {
-		return nil, s.initErr
 	}
 	entries, err := s.backend.List(ctx, s.prefix)
 	if err != nil {

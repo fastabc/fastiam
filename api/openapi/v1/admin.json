@@ -21,6 +21,17 @@
       "Query": { "name": "q", "in": "query", "schema": { "type": "string" } }
     },
     "schemas": {
+      "Page": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "type": "object" } },
+          "limit": { "type": "integer" },
+          "offset": { "type": "integer", "description": "Omitted at offset zero." },
+          "total": { "type": "integer", "description": "Omitted for an empty result set." },
+          "next_cursor": { "type": "string" }
+        }
+      },
       "ErrorResponse": {
         "type": "object",
         "required": ["code", "error"],
@@ -127,22 +138,31 @@
       },
       "IAMBinding": {
         "type": "object",
-        "required": ["id", "scope_id", "subject_type", "subject_id", "role_id"],
+        "required": ["id", "realm_id", "scope_id", "subject_type", "subject_id", "role_id", "inheritable", "created_at"],
         "properties": {
           "id": { "type": "string" },
           "scope_id": { "type": "string" },
           "subject_type": { "type": "string", "enum": ["account", "group"] },
           "subject_id": { "type": "string" },
+          "realm_id": { "type": "string" },
+          "scope_name": { "type": "string" },
+          "subject_name": { "type": "string" },
+          "subject_username": { "type": "string" },
+          "subject_email": { "type": "string" },
           "role_id": { "type": "string" },
+          "role_name": { "type": "string" },
           "inheritable": { "type": "boolean" },
+          "inherited_scope": { "type": "boolean" },
+          "inherited_subject": { "type": "boolean" },
+          "starts_at": { "type": "string", "format": "date-time" },
           "expires_at": { "type": "string", "format": "date-time" },
-          "reason": { "type": "string" },
-          "condition": { "type": "string" }
+          "created_at": { "type": "string", "format": "date-time" },
+          "reason": { "type": "string" }
         }
       },
       "IAMGrant": {
         "type": "object",
-        "required": ["id", "scope_id", "resource_type", "resource_id", "subject_type", "subject_id", "action", "effect"],
+        "required": ["id", "realm_id", "scope_id", "resource_type", "resource_id", "subject_type", "subject_id", "action", "effect", "created_at"],
         "properties": {
           "id": { "type": "string" },
           "scope_id": { "type": "string" },
@@ -150,11 +170,19 @@
           "resource_id": { "type": "string" },
           "subject_type": { "type": "string", "enum": ["account", "group"] },
           "subject_id": { "type": "string" },
+          "realm_id": { "type": "string" },
+          "scope_name": { "type": "string" },
+          "subject_name": { "type": "string" },
+          "subject_username": { "type": "string" },
+          "subject_email": { "type": "string" },
+          "inherited_subject": { "type": "boolean" },
           "action": { "type": "string" },
           "effect": { "type": "string", "enum": ["ALLOW", "DENY"] },
+          "constraint_json": { "description": "Stored constraint, when present. Native assignment writes do not accept non-empty conditions." },
+          "starts_at": { "type": "string", "format": "date-time" },
           "expires_at": { "type": "string", "format": "date-time" },
-          "reason": { "type": "string" },
-          "condition": { "type": "string" }
+          "created_at": { "type": "string", "format": "date-time" },
+          "reason": { "type": "string" }
         }
       },
       "IAMAssignmentPreview": {
@@ -205,16 +233,32 @@
           "created_at": { "type": "string", "format": "date-time" }
         }
       },
+      "SessionGeo": {
+        "type": "object",
+        "description": "Optional location returned by the host's GeoLookup for the recorded IP.",
+        "properties": {
+          "country": { "type": "string" },
+          "country_code": { "type": "string" },
+          "region": { "type": "string" },
+          "city": { "type": "string" }
+        }
+      },
       "IAMSession": {
         "type": "object",
-        "required": ["id", "account_id"],
+        "required": ["id", "account_id", "created_at", "expires_at", "current"],
         "properties": {
           "id": { "type": "string" },
           "account_id": { "type": "string" },
           "account_name": { "type": "string" },
+          "username": { "type": "string" },
+          "display_name": { "type": "string" },
+          "email": { "type": "string" },
+          "account_kind": { "type": "string", "enum": ["human", "service"] },
           "ip": { "type": "string" },
+          "geo": { "$ref": "#/components/schemas/SessionGeo" },
           "user_agent": { "type": "string" },
           "created_at": { "type": "string", "format": "date-time" },
+          "expires_at": { "type": "string", "format": "date-time" },
           "last_seen_at": { "type": "string", "format": "date-time" },
           "current": { "type": "boolean" }
         }
@@ -279,30 +323,46 @@
       },
       "IAMLoginEvent": {
         "type": "object",
-        "required": ["id", "occurred_at", "identifier", "method", "outcome"],
+        "required": ["id", "realm_id", "occurred_at", "identifier", "method", "result", "outcome"],
         "properties": {
           "id": { "type": "string" },
           "occurred_at": { "type": "string", "format": "date-time" },
           "account_id": { "type": "string" },
-          "identifier": { "type": "string" },
+          "realm_id": { "type": "string" },
+          "session_id": { "type": "string" },
+          "account_name": { "type": "string" },
+          "username": { "type": "string" },
+          "identifier": { "type": "string", "description": "Empty when the event has no login identifier." },
           "method": { "type": "string" },
           "ip": { "type": "string" },
+          "geo": { "$ref": "#/components/schemas/SessionGeo" },
+          "user_agent": { "type": "string" },
+          "result": { "type": "string" },
+          "failure_reason": { "type": "string" },
           "outcome": { "type": "string" },
           "reason": { "type": "string" }
         }
       },
       "IAMAuditEvent": {
         "type": "object",
-        "required": ["id", "occurred_at", "actor_id", "actor_name", "action", "target", "result"],
+        "required": ["id", "realm_id", "scope_id", "occurred_at", "actor_id", "actor_name", "action", "target", "result"],
         "properties": {
           "id": { "type": "string" },
           "occurred_at": { "type": "string", "format": "date-time" },
           "actor_id": { "type": "string" },
           "actor_name": { "type": "string" },
+          "realm_id": { "type": "string" },
+          "scope_id": { "type": "string" },
+          "resource_type": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "request_id": { "type": "string" },
+          "ip": { "type": "string" },
+          "geo": { "$ref": "#/components/schemas/SessionGeo" },
           "action": { "type": "string" },
-          "target": { "type": "string" },
+          "target": { "type": "string", "description": "Empty for untargeted operations." },
           "result": { "type": "string" },
-          "detail": { "type": "object", "additionalProperties": true }
+          "before_json": { "type": "string" },
+          "after_json": { "type": "string" }
         }
       },
       "ExplainResult": {
@@ -341,7 +401,7 @@
     "/api/v1/accounts/{id}": {
       "patch": {
         "operationId": "updateAccount", "x-fastiam-required-permission": "iam:accounts.write",
-        "summary": "Update account profile, admin state, or attributes",
+        "summary": "Update account profile, admin state, or attributes", "description": "Changing attributes also requires iam:bindings.write at the realm root. The actor must also be able to create every binding and grant the target account holds directly or through its groups; otherwise the request is rejected with 403.",
         "parameters": [{ "$ref": "#/components/parameters/ID" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateAccountRequest" } } } },
         "responses": { "200": { "description": "Updated account", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMAccount" } } } } }
@@ -351,10 +411,10 @@
       "post": { "operationId": "unlockAccount", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Clear login failure counter and temporary lock", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Unlocked account" } } }
     },
     "/api/v1/accounts/{id}/reset-password": {
-      "post": { "operationId": "resetAccountPassword", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Generate one-time password reset link", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Reset URL payload" } } }
+      "post": { "operationId": "resetAccountPassword", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Generate one-time password reset link", "description": "The actor must also be able to create every binding and grant the target account holds directly or through its groups; otherwise the request is rejected with 403.", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Reset URL payload" } } }
     },
     "/api/v1/accounts/{id}/mfa": {
-      "delete": { "operationId": "resetAccountMFA", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Administratively reset account TOTP MFA", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "MFA reset" } } }
+      "delete": { "operationId": "resetAccountMFA", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Administratively reset account TOTP MFA", "description": "The actor must also be able to create every binding and grant the target account holds directly or through its groups; otherwise the request is rejected with 403.", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "MFA reset" } } }
     },
     "/api/v1/accounts/{id}/revoke-preview": {
       "get": { "operationId": "revokeAccountPreview", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Preview blast radius of revoking all account credentials and sessions", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Revoke preview" } } }
@@ -390,7 +450,36 @@
       "get": { "operationId": "listPermissionTree", "x-fastiam-required-permission": "iam:roles.read", "summary": "List host-registered permission taxonomy tree", "responses": { "200": { "description": "Permission tree" } } }
     },
     "/api/v1/bindings": {
-      "get": { "operationId": "listBindings", "x-fastiam-required-permission": "iam:bindings.read", "summary": "Page policy bindings", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }], "responses": { "200": { "description": "Paged bindings" } } },
+      "get": {
+        "operationId": "listBindings",
+        "x-fastiam-required-permission": "iam:bindings.read",
+        "summary": "Page policy bindings",
+        "parameters": [
+          {"$ref": "#/components/parameters/Limit"},
+          {"$ref": "#/components/parameters/Offset"},
+          {"in": "query", "name": "scope_id", "schema": {"type": "string"}},
+          {"in": "query", "name": "subject_type", "schema": {"type": "string"}},
+          {"in": "query", "name": "subject_id", "schema": {"type": "string"}},
+          {"in": "query", "name": "role_id", "schema": {"type": "string"}},
+          {"in": "query", "name": "include_ancestors", "schema": {"type": "boolean"}},
+          {"in": "query", "name": "include_inherited_subjects", "schema": {"type": "boolean"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Paged bindings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMBinding" } } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
       "post": { "operationId": "createBinding", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Create policy binding with optional optimistic PolicyVersion check", "responses": { "201": { "description": "Created binding" } } }
     },
     "/api/v1/bindings/preview": {
@@ -400,7 +489,34 @@
       "delete": { "operationId": "deleteBinding", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Delete policy binding", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
     },
     "/api/v1/grants": {
-      "get": { "operationId": "listGrants", "x-fastiam-required-permission": "iam:bindings.read", "summary": "Page resource grants", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }], "responses": { "200": { "description": "Paged grants" } } },
+      "get": {
+        "operationId": "listGrants",
+        "x-fastiam-required-permission": "iam:bindings.read",
+        "summary": "Page resource grants",
+        "parameters": [
+          {"$ref": "#/components/parameters/Limit"},
+          {"$ref": "#/components/parameters/Offset"},
+          {"in": "query", "name": "scope_id", "schema": {"type": "string"}},
+          {"in": "query", "name": "subject_type", "schema": {"type": "string"}},
+          {"in": "query", "name": "subject_id", "schema": {"type": "string"}},
+          {"in": "query", "name": "include_inherited_subjects", "schema": {"type": "boolean"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Paged grants",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMGrant" } } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
       "post": { "operationId": "createGrant", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Create resource grant with optional optimistic PolicyVersion check", "responses": { "201": { "description": "Created grant" } } }
     },
     "/api/v1/grants/preview": {
@@ -434,7 +550,31 @@
       "patch": { "operationId": "updateRealm", "x-fastiam-required-permission": "realm:config.write", "summary": "Update realm configuration, boundary, or policies", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated realm" } } }
     },
     "/api/v1/sessions": {
-      "get": { "operationId": "listAdminSessions", "x-fastiam-required-permission": "iam:sessions.read", "summary": "Page realm sessions", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }], "responses": { "200": { "description": "Paged sessions" } } }
+      "get": {
+        "operationId": "listAdminSessions",
+        "x-fastiam-required-permission": "iam:sessions.read",
+        "summary": "Page active sessions in the target realm",
+        "parameters": [
+          {"$ref": "#/components/parameters/Limit"},
+          {"$ref": "#/components/parameters/Offset"},
+          {"in": "query", "name": "account_id", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Paged sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMSession" } } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "/api/v1/sessions/{id}": {
       "delete": { "operationId": "revokeAdminSession", "x-fastiam-required-permission": "iam:sessions.write", "summary": "Administratively revoke a session", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Revoked" } } }
@@ -473,10 +613,59 @@
       "put": { "operationId": "updateAuthPolicy", "x-fastiam-required-permission": "realm:config.write", "summary": "Update realm auth and session policy bundle", "responses": { "200": { "description": "Updated auth policy bundle" } } }
     },
     "/api/v1/login-events": {
-      "get": { "operationId": "listLoginEvents", "x-fastiam-required-permission": "audit:logs.read", "summary": "Page realm authentication events", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }, { "$ref": "#/components/parameters/Query" }], "responses": { "200": { "description": "Paged login events" } } }
+      "get": {
+        "operationId": "listLoginEvents",
+        "x-fastiam-required-permission": "audit:logs.read",
+        "summary": "Page realm authentication events",
+        "parameters": [
+          {"$ref": "#/components/parameters/Limit"},
+          {"$ref": "#/components/parameters/Offset"},
+          {"$ref": "#/components/parameters/Query"}
+        ],
+        "description": "Text search includes account metadata and optional GeoLookup fields. Matches are counted before applying limit and offset.",
+        "responses": {
+          "200": {
+            "description": "Paged login events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMLoginEvent" } } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "/api/v1/audit": {
-      "get": { "operationId": "listAudits", "x-fastiam-required-permission": "audit:logs.read", "summary": "Page operational audit events", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }, { "$ref": "#/components/parameters/Query" }], "responses": { "200": { "description": "Paged audit events" } } }
+      "get": {
+        "operationId": "listAudits",
+        "x-fastiam-required-permission": "audit:logs.read",
+        "summary": "Page operational audit events",
+        "parameters": [
+          {"$ref": "#/components/parameters/Limit"},
+          {"$ref": "#/components/parameters/Offset"},
+          {"$ref": "#/components/parameters/Query"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Paged audit events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMAuditEvent" } } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "/api/v1/policy/effective": {
       "get": { "operationId": "getEffectivePermissions", "x-fastiam-required-permission": "iam:bindings.read", "summary": "Compute effective allowed permissions for an account in a scope", "responses": { "200": { "description": "Effective permissions" } } }

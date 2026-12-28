@@ -202,7 +202,7 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 			Action:       domainaudit.ActionTOTPEnable,
 			Target:       acc.ID,
 			Result:       domainaudit.OutcomeSuccess,
-			OccurredAt:         now,
+			OccurredAt:   now,
 		})
 	})
 	if err != nil {
@@ -274,7 +274,7 @@ func (s *AuthService) DisableTOTP(ctx context.Context, realmID, accountID, code 
 			Action:       domainaudit.ActionTOTPDisable,
 			Target:       acc.ID,
 			Result:       domainaudit.OutcomeSuccess,
-			OccurredAt:         now,
+			OccurredAt:   now,
 		})
 	})
 }
@@ -338,7 +338,7 @@ func (s *AuthService) AdminResetAccountMFAOnTx(ctx context.Context, tx storage.S
 		Action:       domainaudit.ActionTOTPAdminReset,
 		Target:       acc.ID,
 		Result:       domainaudit.OutcomeSuccess,
-		OccurredAt:         s.now().UTC(),
+		OccurredAt:   s.now().UTC(),
 	})
 }
 

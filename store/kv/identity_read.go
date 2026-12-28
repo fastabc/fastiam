@@ -17,9 +17,6 @@ func (s *Store) identityEntry(ctx context.Context, collection, id string) (Entry
 	if err := ctx.Err(); err != nil {
 		return Entry{}, err
 	}
-	if s.initErr != nil {
-		return Entry{}, s.initErr
-	}
 	if strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
 		return Entry{}, domain.ErrNotFound
 	}
@@ -75,9 +72,6 @@ func (s *Store) readAuthRecord(ctx context.Context, key string, fn func(store.St
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.initErr != nil {
-		return s.initErr
-	}
 	if !isOwnedRelKey(key) {
 		return domain.ErrNotFound
 	}
@@ -96,9 +90,6 @@ func (s *Store) readAuthRecord(ctx context.Context, key string, fn func(store.St
 func (s *Store) readAuthCollection(ctx context.Context, collection string, fn func(store.Store) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if s.initErr != nil {
-		return s.initErr
 	}
 	if _, local := s.backend.(*MemoryBackend); local {
 		return s.readOp(ctx, fn) // the mirror is drained under the backend commit lock

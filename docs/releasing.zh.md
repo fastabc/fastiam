@@ -7,9 +7,24 @@ FastIAM 有 7 个可发布的 Go 模块；内部集成测试模块不打标签�
 
 ## 1. 候选验收
 
+Go 1.27.5 跑全量检查，再按模块声明的精确最低版本复验。`test-minimum` 验证清单中的依赖版本，
+`test-source` 另行验证当前检出目录的同仓源码。SQL 和 Redis 测试需要一次性实例，
+缺少环境变量时对应套件会跳过。按 [CI](../.github/workflows/ci.yml) 的 `integration-backends` 作业逐项核验具名用例。
+
 ```sh
-make test-all test-source check tools-check
+make GOPROXY=direct test-all test-source vet-all check tools-check GO=/path/to/go1.27.5
+make GOPROXY=direct test-minimum test-source MATCH_GO=1 GO=/path/to/go1.25.0
+make GOPROXY=direct test-minimum test-source MATCH_GO=1 GO=/path/to/go1.26.0
 make fastrelease-check fastrelease-plan fastrelease-status
+```
+
+FastRelease 读取已提交的源码。最后一次修改完成后，需在签名候选提交上重跑发版门禁，
+并核对同一 SHA 的 CI。先确认根模块依赖已发布的 FastKit v0.3.5。第一批仅对根和协议模块
+执行严格检查。五个依赖模块须保留真实的 v0.3.1 引用，直到各自的 v0.3.5 上游发布。
+
+```sh
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.5
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=api/gen/authzv1 VERSION=v0.3.5
 ```
 
 按 `make module-matrix` 输出的各 SDK 最低 Go 版本（目前为 Go 1.25.0、Go 1.26.0），先预热外部缓存再执行离线独立消费者验收。如需携带经公开 SumDB 认证的外部依赖证据，将证据文件保存在私有临时目录，并将可信 `prefetch` 报告中的 `evidence_sha256` 传给同提交、同策略、同版本、同目标、同 Go 工具链的离线 `candidate`：
@@ -36,8 +51,9 @@ make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.1 FASTRE
 
 **API 基线切换：** 七个标签全部发布后，v0.3.5 才是后续版本的 API 基线。本次候选不与自身比较，而是对比完整的 v0.3.1 发布集合。消费者将 `Runtime.IAM` 改为 `Runtime.Identity`。仅接受[逐项审定的根模块差异](../tools/reviewed_api.py)；六个子模块的公开 API 必须不变。门禁绑定各模块、历史提交及候选 SHA，保留 FastRelease 原始 JSON；增删未审定差异、漏测模块或工具异常均拒绝。本次不允许 `--base none`、部分目标或 `API_SKIP_PIN_ONLY=1`。后续版本恢复 FastRelease 原生判定。
 
-冻结签名候选提交，维护 CHANGELOG 唯一的 `## [vX.Y.Z]` 版本节。
-通过原生系统和 Go 版本矩阵，并确认 PostgreSQL、MySQL、Redis 真实集成测试。
+维护 CHANGELOG 唯一的 `## [vX.Y.Z]` 版本节，发版说明包含 Go 字段迁移与
+[KV 写入进程切换要求](object-store.md)。核对原生 Linux、macOS、Windows 测试矩阵，
+确认真实后端、mTLS PDP 和 FastUI 插件对接当前源码的验证结果。
 临时候选代理仅验证独立消费，不代表公开版本已可下载。
 
 ## 2. 按依赖拓扑发版
@@ -63,6 +79,10 @@ v0.3.5 实际 DAG 按 2+3+2 分三批推送：根 + wire；Redis + Argon2 + gRPC
 服务端；PDP 客户端 + GORM。后两批同属一个依赖层；每批最多三个标签，并须等
 对应冻结候选与 CI 验收通过后才推送。
 
+因此标签落在两个签名提交上。第一个提交包含全部源码、文档及根/协议模块清单，卫星模块仍引用
+v0.3.1，只打 `v0.3.5` 与 `api/gen/authzv1/v0.3.5`。两者公开可用后，第二个提交只修改五个卫星模块的
+清单，改为引用已发布的 v0.3.5 上游（FastKit 随之升到 v0.3.5）并写入真实校验和。第二、三批标签打在第二个提交上。
+
 以根模块为例，执行严格检查和只读状态预览：
 
 ```sh
@@ -70,6 +90,11 @@ make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.5
 fastrelease status --repo . --policy-path tools/release-policy.json \
   --version v0.3.5 --target . --remote-readback
 ```
+
+如果 Git 将 GitHub 地址重写为本机 SSH 别名，预览时增加 `--ssh-config "$HOME/.ssh/config"`。
+签名校验传入 `--allowed-signers "$(git config --path --get gpg.ssh.allowedSignersFile)"`
+及 `--principal "$SIGNING_PRINCIPAL"`，其中变量使用预期签名人身份。即使命令返回零，
+也须核对 JSON 中的仓库身份、签名和远端状态。`remote_state: unknown` 不能作为标签不存在的证据。
 
 若未配置远端，先经授权确认远端。检查候选提交、签名、现有引用与 CI 证据。
 只有明确授权才创建签名 annotated tag、推送。公开标签不可覆盖。

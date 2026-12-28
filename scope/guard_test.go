@@ -6,10 +6,10 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/fastabc/fastiam/scope"
-	"github.com/fastabc/fastiam/store/memory"
 	"github.com/fastabc/fastiam/domain/authz"
+	"github.com/fastabc/fastiam/scope"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastiam/store/memory"
 )
 
 type stubAnchorGuard struct {
