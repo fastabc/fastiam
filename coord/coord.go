@@ -10,6 +10,7 @@ import (
 
 const (
 	// MaxKeyBytes caps namespace and key lengths accepted by Coordinator implementations.
+	// Namespaces and keys must be non-empty and cannot contain NUL.
 	MaxKeyBytes = 512
 	// MaxValueBytes caps ephemeral payload size (16 KiB) accepted by EphemeralStore.Set.
 	MaxValueBytes = 16 << 10

@@ -86,16 +86,28 @@ func (s *Store) WatchRevisions(ctx context.Context, afterRevision int64) (<-chan
 	return out, nil
 }
 
+// committedView binds the frozen data and owned key versions to the namespace
+// epoch from the very same authoritative List or complete memory Watch batch.
+type committedView struct {
+	state    *memstate.State
+	versions map[string]int64
+	epoch    transactionEpoch
+}
+
+func (v *committedView) copy() *committedView {
+	return &committedView{state: v.state, versions: maps.Clone(v.versions), epoch: v.epoch}
+}
+
 // syncMirror returns a frozen consistent *memstate.State and a snapshot of owned KV versions.
 // While the Watch stream stays healthy, syncMirror drains buffered Watch events in O(1)
 // without calling backend.List. If the Watch stream closes (compaction/overflow), it
 // performs a single List resync and re-establishes Watch.
-func (s *Store) syncMirror(ctx context.Context) (*memstate.State, map[string]int64, error) {
+func (s *Store) syncMirror(ctx context.Context) (*committedView, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if s.initErr != nil {
-		return nil, nil, s.initErr
+		return nil, s.initErr
 	}
 
 	s.mirrorMu.Lock()
@@ -104,10 +116,10 @@ func (s *Store) syncMirror(ctx context.Context) (*memstate.State, map[string]int
 	if s.mirrorSynced && s.mirrorWatch != nil {
 		if err := s.drainCommittedWatchLocked(); err != nil {
 			s.resetMirrorLocked()
-			return nil, nil, err
+			return nil, err
 		}
 		if s.mirrorSynced {
-			return s.mirror, maps.Clone(s.mirrorVersions), nil
+			return s.mirror.copy(), nil
 		}
 	}
 
@@ -117,19 +129,19 @@ func (s *Store) syncMirror(ctx context.Context) (*memstate.State, map[string]int
 // consistentState is used where Store promises a single committed transaction view.
 // Remote Watch events describe individual keys, not atomic batches, so draining a
 // temporarily empty channel cannot establish either completeness or freshness.
-func (s *Store) consistentState(ctx context.Context) (*memstate.State, map[string]int64, error) {
+func (s *Store) consistentState(ctx context.Context) (*committedView, error) {
 	if _, ok := s.backend.(*MemoryBackend); ok {
 		return s.syncMirror(ctx)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if s.initErr != nil {
-		return nil, nil, s.initErr
+		return nil, s.initErr
 	}
 	entries, err := s.backend.List(ctx, s.prefix)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	s.viewMu.Lock()
 	defer s.viewMu.Unlock()
@@ -143,20 +155,20 @@ func (s *Store) consistentState(ctx context.Context) (*memstate.State, map[strin
 				continue
 			}
 			count++
-			if entry.Version != s.viewVersions[entry.Key] {
+			if entry.Version != s.view.versions[entry.Key] {
 				same = false
 				break
 			}
 		}
-		if same && count == len(s.viewVersions) {
-			return s.view, s.viewVersions, nil
+		if same && count == len(s.view.versions) {
+			return s.view, nil
 		}
 	}
-	next, versions, _, err := s.decodeSnapshot(entries)
+	next, _, err := s.decodeSnapshot(entries)
 	if err == nil {
-		s.view, s.viewVersions = next, versions
+		s.view = next
 	}
-	return next, versions, err
+	return next, err
 }
 
 // MemoryBackend publishes the complete batch synchronously while holding its write
@@ -194,38 +206,50 @@ func (s *Store) drainWatchLocked() error {
 			if !isOwnedRelKey(rel) {
 				continue
 			}
+			if rel == transactionEpochSuffix {
+				if ev.Kind == EventDelete {
+					return errTransactionEpoch
+				}
+				epoch, err := parseTransactionEpoch(ev.Entry)
+				if err != nil || epoch.value <= s.mirror.epoch.value {
+					return errTransactionEpoch
+				}
+				s.mirror.epoch = epoch
+				s.mirror.versions[ev.Entry.Key] = ev.Entry.Version
+				continue
+			}
 			if working == nil {
-				working = s.mirror.CloneShallow()
+				working = s.mirror.state.CloneShallow()
 			}
 			deleted := ev.Kind == EventDelete
 			if err := applyKVRecord(working, rel, ev.Entry.Value, deleted); err != nil {
 				return err
 			}
 			if deleted {
-				delete(s.mirrorVersions, ev.Entry.Key)
+				delete(s.mirror.versions, ev.Entry.Key)
 			} else {
-				s.mirrorVersions[ev.Entry.Key] = ev.Entry.Version
+				s.mirror.versions[ev.Entry.Key] = ev.Entry.Version
 			}
 		default:
 			if working != nil {
 				working.Freeze()
-				s.mirror = working
+				s.mirror.state = working
 			}
 			return nil
 		}
 	}
 }
 
-func (s *Store) fullResyncLocked(ctx context.Context) (*memstate.State, map[string]int64, error) {
+func (s *Store) fullResyncLocked(ctx context.Context) (*committedView, error) {
 	s.resetMirrorLocked()
 	entries, err := s.backend.List(ctx, s.prefix)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	next, versions, maxVer, err := s.decodeSnapshot(entries)
+	next, maxVer, err := s.decodeSnapshot(entries)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	if !s.closed {
@@ -233,28 +257,27 @@ func (s *Store) fullResyncLocked(ctx context.Context) (*memstate.State, map[stri
 		ch, err := s.backend.Watch(wctx, s.prefix, maxVer)
 		if err != nil {
 			cancel()
-			return nil, nil, err
+			return nil, err
 		}
-		s.mirror = next
-		s.mirrorVersions = maps.Clone(versions)
+		s.mirror = next.copy()
 		s.mirrorWatch = ch
 		s.mirrorCancel = cancel
 		s.mirrorSynced = true
 		// Drain any concurrent events committed between List and Watch.
 		if err := s.drainCommittedWatchLocked(); err != nil {
 			s.resetMirrorLocked()
-			return nil, nil, err
+			return nil, err
 		}
 		if s.mirrorSynced {
-			return s.mirror, maps.Clone(s.mirrorVersions), nil
+			return s.mirror.copy(), nil
 		}
 		// Compaction/overflow between List and Watch invalidates the mirror,
 		// not the atomic view returned by List inside this call.
 	}
-	return next, versions, nil
+	return next, nil
 }
 
-func (s *Store) decodeSnapshot(entries []Entry) (*memstate.State, map[string]int64, int64, error) {
+func (s *Store) decodeSnapshot(entries []Entry) (*committedView, int64, error) {
 	next := memstate.New()
 	// The platform root is an immutable invariant of memstate, not optional
 	// tenant data. An explicit persisted root (if present) replaces the
@@ -263,6 +286,7 @@ func (s *Store) decodeSnapshot(entries []Entry) (*memstate.State, map[string]int
 
 	versions := make(map[string]int64, len(entries))
 	var maxVer int64
+	var epoch transactionEpoch
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Key < entries[j].Key })
 	for _, e := range entries {
 		if e.Version > maxVer {
@@ -273,10 +297,18 @@ func (s *Store) decodeSnapshot(entries []Entry) (*memstate.State, map[string]int
 			continue
 		}
 		versions[e.Key] = e.Version
+		if rel == transactionEpochSuffix {
+			var err error
+			epoch, err = parseTransactionEpoch(e)
+			if err != nil {
+				return nil, 0, err
+			}
+			continue
+		}
 		if err := applySnapshotRecord(next, rel, e.Value); err != nil {
-			return nil, nil, 0, err
+			return nil, 0, err
 		}
 	}
 	next.Freeze()
-	return next, versions, maxVer, nil
+	return &committedView{state: next, versions: versions, epoch: epoch}, maxVer, nil
 }

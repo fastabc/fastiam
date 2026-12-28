@@ -28,6 +28,9 @@ const (
 	maxSaltLen   = 64
 	minKeyLen    = 16
 	maxKeyLen    = 64
+	// Bound parsing before splitting or decoding; maximum canonical PHC is
+	// far below 256 bytes with the salt, key, and cost bounds above.
+	maxPHCLen = 256
 )
 
 // ErrInvalidParams indicates Argon2id parameters outside safe bounds.
@@ -138,7 +141,10 @@ func (h *Hasher) Hash(pw string) (string, error) {
 }
 
 // Verify compares pw against an Argon2id PHC string in constant time.
-func (*Hasher) Verify(pw, encoded string) bool {
+func (h *Hasher) Verify(pw, encoded string) bool {
+	if h == nil || h.params.validate() != nil {
+		return false
+	}
 	if pw == "" || len(pw) > password.MaxPasswordBytes || encoded == "" {
 		return false
 	}
@@ -168,65 +174,43 @@ func (h *Hasher) NeedsRehash(encoded string) bool {
 }
 
 func parsePHC(encoded string) (Params, []byte, []byte, bool) {
+	if len(encoded) > maxPHCLen {
+		return Params{}, nil, nil, false
+	}
 	parts := strings.Split(encoded, "$")
-	if len(parts) != 6 || parts[0] != "" || parts[1] != scheme {
+	if len(parts) != 6 || parts[0] != "" || parts[1] != scheme || parts[2] != "v="+strconv.Itoa(xargon2.Version) {
 		return Params{}, nil, nil, false
 	}
-	verStr, ok := strings.CutPrefix(parts[2], "v=")
-	if !ok {
+	costs := strings.Split(parts[3], ",")
+	prefixes := [...]string{"m=", "t=", "p="}
+	if len(costs) != len(prefixes) {
 		return Params{}, nil, nil, false
 	}
-	ver, err := strconv.Atoi(verStr)
-	if err != nil || ver != xargon2.Version {
-		return Params{}, nil, nil, false
-	}
-	var p Params
-	var seenM, seenT, seenP bool
-	for _, kv := range strings.Split(parts[3], ",") {
-		k, v, found := strings.Cut(kv, "=")
-		if !found {
+	var values [3]uint64
+	for i, prefix := range prefixes {
+		raw, ok := strings.CutPrefix(costs[i], prefix)
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if !ok || err != nil || strconv.FormatUint(n, 10) != raw {
 			return Params{}, nil, nil, false
 		}
-		n, err := strconv.ParseUint(v, 10, 32)
-		if err != nil {
-			return Params{}, nil, nil, false
-		}
-		switch k {
-		case "m":
-			if seenM {
-				return Params{}, nil, nil, false
-			}
-			seenM = true
-			p.Memory = uint32(n)
-		case "t":
-			if seenT {
-				return Params{}, nil, nil, false
-			}
-			seenT = true
-			p.Time = uint32(n)
-		case "p":
-			if seenP || n > 255 {
-				return Params{}, nil, nil, false
-			}
-			seenP = true
-			p.Threads = uint8(n)
-		default:
-			return Params{}, nil, nil, false
-		}
+		values[i] = n
 	}
-	if !seenM || !seenT || !seenP {
+	if values[2] > maxThreads {
 		return Params{}, nil, nil, false
 	}
-	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil {
+	encoding := base64.RawStdEncoding.Strict()
+	salt, err := encoding.DecodeString(parts[4])
+	if err != nil || encoding.EncodedLen(len(salt)) != len(parts[4]) {
+		clear(salt)
 		return Params{}, nil, nil, false
 	}
-	key, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
+	key, err := encoding.DecodeString(parts[5])
+	if err != nil || encoding.EncodedLen(len(key)) != len(parts[5]) {
+		clear(salt)
+		clear(key)
 		return Params{}, nil, nil, false
 	}
-	p.SaltLen = uint32(len(salt))
-	p.KeyLen = uint32(len(key))
+	p := Params{Memory: uint32(values[0]), Time: uint32(values[1]), Threads: uint8(values[2]), SaltLen: uint32(len(salt)), KeyLen: uint32(len(key))}
 	if p.validate() != nil {
 		clear(salt)
 		clear(key)

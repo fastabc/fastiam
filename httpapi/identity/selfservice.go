@@ -94,7 +94,7 @@ func (h *Handler) allowedAvatar(raw string) bool {
 	if err != nil || len(raw) > 512 || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.Contains(raw, "\\") {
 		return false
 	}
-	for _, host := range h.avatarHosts {
+	for _, host := range h.profile.avatarHosts {
 		if strings.EqualFold(host, u.Host) {
 			return true
 		}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -198,5 +199,133 @@ func TestGuardThreeModes(t *testing.T) {
 	gUnauth(next).ServeHTTP(recU, reqU)
 	if recU.Code != http.StatusUnauthorized {
 		t.Fatalf("ModeEnforce ErrUnauthorized expected 401, got %d", recU.Code)
+	}
+}
+
+func TestShadowObserverNeverBlocksLocalRequest(t *testing.T) {
+	released := make(chan struct{})
+	defer close(released)
+	started := make(chan struct{}, 64)
+	var calls atomic.Int32
+	middleware, err := Guard(GuardOptions{
+		Mode:  ModeShadow,
+		Local: func(*http.Request) (bool, error) { return true, nil },
+		Resolve: func(*http.Request) (*pb.CheckRequest, error) {
+			return &pb.CheckRequest{ScopeId: "root", Permission: "app:doc.read"}, nil
+		},
+		Client:  stubChecker{err: ErrUnavailable},
+		Observe: func(ShadowEvent) { calls.Add(1); started <- struct{}{}; <-released },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	request := func(bearer bool) int {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		if bearer {
+			r.Header.Set("Authorization", "Bearer test.token")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w.Code
+	}
+	for i := 0; i < 16; i++ {
+		if code := request(true); code != http.StatusOK {
+			t.Fatalf("local code %d", code)
+		}
+	}
+	for i := 0; i < 16; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("observer did not start")
+		}
+	}
+	for _, valid := range []bool{false, true} {
+		done := make(chan int, 1)
+		go func() { done <- request(valid) }()
+		select {
+		case code := <-done:
+			if code != http.StatusOK {
+				t.Fatalf("local code %d", code)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("observation must not block local request")
+		}
+	}
+	if got := calls.Load(); got != 16 {
+		t.Fatalf("observer capacity exceeded: %d", got)
+	}
+}
+
+type checkerFunc func(context.Context, string, *pb.CheckRequest) (*pb.CheckResponse, error)
+
+func (f checkerFunc) Check(ctx context.Context, t string, q *pb.CheckRequest) (*pb.CheckResponse, error) {
+	return f(ctx, t, q)
+}
+
+func TestGuardPreservesOriginalRevisionFloor(t *testing.T) {
+	middleware, err := Guard(GuardOptions{
+		Mode: ModeEnforce,
+		Resolve: func(*http.Request) (*pb.CheckRequest, error) {
+			return &pb.CheckRequest{ScopeId: "root", Permission: "app:doc.read", AtLeastRevision: 5}, nil
+		},
+		Client: checkerFunc(func(_ context.Context, _ string, q *pb.CheckRequest) (*pb.CheckResponse, error) {
+			// An adapter may normalize its request copy; the original floor is binding.
+			q.AtLeastRevision = 0
+			return &pb.CheckResponse{Decision: pb.Decision_DECISION_DENY, DecisionId: "d", EvaluatedRevision: 2}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("Authorization", "Bearer test.token")
+	w := httptest.NewRecorder()
+	middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("stale decision forwarded") })).ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("original revision floor not preserved: %d", w.Code)
+	}
+}
+
+func TestShadowObservationalCallbacksCannotReplaceLocalVerdict(t *testing.T) {
+	for _, resolverPanic := range []bool{false, true} {
+		name := "observer panic"
+		if resolverPanic {
+			name = "resolver panic"
+		}
+		t.Run(name, func(t *testing.T) {
+			seen := make(chan ShadowEvent, 1)
+			middleware, err := Guard(GuardOptions{
+				Mode:  ModeShadow,
+				Local: func(*http.Request) (bool, error) { return false, nil },
+				Resolve: func(*http.Request) (*pb.CheckRequest, error) {
+					if resolverPanic {
+						panic("unavailable resolver")
+					}
+					return nil, ErrUnavailable
+				},
+				Client:  stubChecker{err: ErrUnavailable},
+				Observe: func(event ShadowEvent) { seen <- event; panic("unavailable observer") },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set("Authorization", "Bearer test.token")
+			w := httptest.NewRecorder()
+			middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("local denial was not preserved") })).ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("local code %d", w.Code)
+			}
+			select {
+			case event := <-seen:
+				if event.LocalAllowed || !event.Unavailable {
+					t.Fatalf("unexpected event %+v", event)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("missing unavailable event")
+			}
+		})
 	}
 }

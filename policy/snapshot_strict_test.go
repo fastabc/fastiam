@@ -238,3 +238,47 @@ func TestOlderSnapshotBuildDoesNotHoldNewerRevision(t *testing.T) {
 		t.Fatalf("older snapshot replaced newer: %d", got)
 	}
 }
+
+func TestSnapshotRegistryGenerationDoesNotJoinOlderBuild(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	old, current := newFixedPolicyTx(31, true), newFixedPolicyTx(31, true)
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseOld := sync.OnceFunc(func() { close(release) })
+	defer releaseOld()
+	old.onBuild = func(ctx context.Context) error {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+			return nil
+		}
+	}
+	reg := NewRegistry()
+	e := NewEngine(nil, reg)
+	completed := make(chan error, 1)
+	go func() { _, _, err := e.loadSnapshotObserved(ctx, old, true); completed <- err }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("old build did not start")
+	}
+	reg.RegisterPlatformReservedResourcePrefixes("reports:admin.")
+	snap, _, err := e.loadSnapshotObserved(ctx, current, true)
+	if err != nil || snap == nil || snap.reservedVersion != reg.reservedRev() || current.builds.Load() != 1 {
+		t.Fatalf("current registry build did not complete independently: builds=%d err=%v", current.builds.Load(), err)
+	}
+	releaseOld()
+	select {
+	case err := <-completed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("old build did not finish")
+	}
+	if got := e.cache.Load(); got == nil || got.reservedVersion != reg.reservedRev() {
+		t.Fatal("old build displaced newer registry generation")
+	}
+}

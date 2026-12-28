@@ -17,20 +17,22 @@ const (
 )
 
 func (s *Store) writeOp(ctx context.Context, mode writeMode, fn func(store.Store) error) (int64, error) {
-	if err := ctx.Err(); err != nil {
+	if err := s.acquireWriter(ctx); err != nil {
 		return 0, err
 	}
-	if s.initErr != nil {
-		return 0, s.initErr
-	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	defer s.writer.Release()
+	return s.writeLocked(ctx, mode, fn)
+}
 
-	baseState, baseVersions, err := s.consistentState(ctx)
+// writeLocked is used by callbacks and by optimized direct writes when
+// initializing a namespace. The caller holds the local writer gate.
+func (s *Store) writeLocked(ctx context.Context, mode writeMode, fn func(store.Store) error) (int64, error) {
+	base, err := s.consistentState(ctx)
 	if err != nil {
 		return 0, err
 	}
 
+	baseState, baseVersions := base.state, base.versions
 	draft := baseState.CloneShallow()
 	dirty := make(map[string]bool)
 	hook := func(col, key string, deleted bool) {
@@ -47,7 +49,6 @@ func (s *Store) writeOp(ctx context.Context, mode writeMode, fn func(store.Store
 	case writePolicyTx:
 		base := draft.PolicyVersion
 		draft.PolicyVersion++
-		rev = draft.PolicyVersion
 		txStore = &kvTx{st: draft, fenceDirty: &fenceDirty, fenceBase: base, hasFence: true, onChange: hook}
 	case writePolicyFence:
 		base := draft.PolicyVersion
@@ -64,6 +65,8 @@ func (s *Store) writeOp(ctx context.Context, mode writeMode, fn func(store.Store
 	}
 	if mode == writePolicyFence && fenceDirty {
 		draft.PolicyVersion++
+	}
+	if mode == writePolicyTx || (mode == writePolicyFence && fenceDirty) {
 		rev = draft.PolicyVersion
 	}
 	if draft.PolicyVersion < baseState.PolicyVersion {
@@ -115,7 +118,7 @@ func (s *Store) writeOp(ctx context.Context, mode writeMode, fn func(store.Store
 		expected[full] = 0
 		changes[full] = raw
 	}
-	if err := s.backend.CommitCAS(ctx, s.prefix, expected, changes); err != nil {
+	if err := s.commitAtEpoch(ctx, base.epoch, expected, changes); err != nil {
 		return 0, err
 	}
 	// Drain our own committed Watch events immediately so the local mirror is fresh.
@@ -135,11 +138,14 @@ func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
 }
 
 func (s *Store) WithSnapshot(ctx context.Context, fn func(store.Store) error) error {
-	st, _, err := s.consistentState(ctx)
+	snap, err := s.consistentState(ctx)
 	if err != nil {
 		return err
 	}
-	return fn(&kvTx{st: st, readOnly: true})
+	if err := fn(&kvTx{st: snap.state, readOnly: true}); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (int64, error) {

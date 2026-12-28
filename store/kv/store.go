@@ -2,7 +2,6 @@ package kv
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/internal/memstate"
+	"github.com/fastabc/fastkit/syncx"
 )
 
 const (
@@ -61,7 +61,7 @@ func ValidatePrefix(raw string) (string, error) {
 }
 
 // Store adapts any versioned Backend to the full 12-port store.Store contract
-// using authoritative snapshots, indexed credential/session reads and key-set CAS.
+// using authoritative snapshots, indexed credential/session reads and epoch-guarded key-set CAS.
 // Only the built-in synchronous memory backend can serve its watch mirror as
 // a committed snapshot.
 type Store struct {
@@ -69,20 +69,18 @@ type Store struct {
 	prefix  string
 	initErr error
 
-	writeMu sync.Mutex
+	writer syncx.Gate
 
 	// Frozen, version-verified decode cache for authoritative backend Lists.
-	viewMu       sync.Mutex
-	view         *memstate.State
-	viewVersions map[string]int64
+	viewMu sync.Mutex
+	view   *committedView
 
-	mirrorMu       sync.Mutex
-	mirror         *memstate.State
-	mirrorVersions map[string]int64
-	mirrorWatch    <-chan WatchEvent
-	mirrorCancel   context.CancelFunc
-	mirrorSynced   bool
-	closed         bool
+	mirrorMu     sync.Mutex
+	mirror       *committedView
+	mirrorWatch  <-chan WatchEvent
+	mirrorCancel context.CancelFunc
+	mirrorSynced bool
+	closed       bool
 }
 
 var _ store.Store = (*Store)(nil)
@@ -121,7 +119,7 @@ func NewStore(backend Backend, opts ...Option) *Store {
 }
 
 func newStore(backend Backend, opts ...Option) *Store {
-	s := &Store{backend: backend, prefix: DefaultPrefix}
+	s := &Store{backend: backend, prefix: DefaultPrefix, writer: syncx.NewGate()}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -141,11 +139,11 @@ func (s *Store) revKey() string { return s.prefix + policyVersionSuffix }
 func (s *Store) readOp(ctx context.Context, fn func(store.Store) error) error {
 	// A watch can lag or expose only part of a committed batch. Only the
 	// built-in synchronous backend can prove its mirror is current.
-	snap, _, err := s.consistentState(ctx)
+	snap, err := s.consistentState(ctx)
 	if err != nil {
 		return err
 	}
-	return fn(&kvTx{st: snap, readOnly: true})
+	return fn(&kvTx{st: snap.state, readOnly: true})
 }
 
 func (s *Store) readRevision(ctx context.Context) (revision, cursor int64, err error) {
@@ -243,84 +241,6 @@ func (s *Store) GetCredentialBySecretHash(ctx context.Context, credType domainid
 		return domainid.Credential{}, domain.ErrNotFound
 	}
 	return cred.Clone(), nil
-}
-
-func (s *Store) TouchSession(ctx context.Context, id string, at, cutoff time.Time) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.initErr != nil {
-		return s.initErr
-	}
-	if id == "" {
-		return nil
-	}
-	key := s.prefix + "sessions/" + id
-	entry, err := s.backend.Get(ctx, key)
-	if errors.Is(err, domain.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	sess, err := decodeSession(entry.Value)
-	if err != nil {
-		return err
-	}
-	if sess.RevokedAt != nil || !at.Before(sess.ExpiresAt) {
-		return nil
-	}
-	if sess.LastSeenAt != nil && !sess.LastSeenAt.Before(cutoff) {
-		return nil
-	}
-	ts := at.UTC()
-	sess.LastSeenAt = &ts
-	raw, err := encodeSession(sess)
-	if err != nil {
-		return err
-	}
-	err = s.backend.CommitCAS(ctx, s.prefix, map[string]int64{key: entry.Version}, map[string][]byte{key: raw})
-	if errors.Is(err, domain.ErrConflict) {
-		// Concurrent touch or revoke won; touching activity is best-effort.
-		return nil
-	}
-	return err
-}
-
-func (s *Store) AppendAudit(ctx context.Context, ev domainaudit.Event) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.initErr != nil {
-		return s.initErr
-	}
-	if ev.OccurredAt.IsZero() {
-		ev.OccurredAt = time.Now().UTC()
-	}
-	raw, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	key := s.prefix + "audits/" + ev.ID
-	return s.backend.CommitCAS(ctx, s.prefix, map[string]int64{key: 0}, map[string][]byte{key: raw})
-}
-
-func (s *Store) AppendLoginEvent(ctx context.Context, ev domainaudit.LoginEvent) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.initErr != nil {
-		return s.initErr
-	}
-	if ev.OccurredAt.IsZero() {
-		ev.OccurredAt = time.Now().UTC()
-	}
-	raw, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	key := s.prefix + "login_events/" + ev.ID
-	return s.backend.CommitCAS(ctx, s.prefix, map[string]int64{key: 0}, map[string][]byte{key: raw})
 }
 
 // --- Delegated 12-port methods ---

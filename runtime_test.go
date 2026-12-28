@@ -10,6 +10,7 @@ import (
 
 	"github.com/fastabc/fastiam"
 	"github.com/fastabc/fastiam/authkit/password"
+	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
@@ -119,5 +120,27 @@ func TestRuntimeCloseSharesStoreResult(t *testing.T) {
 	wg.Wait()
 	if got := st.calls.Load(); got != 1 {
 		t.Fatalf("underlying close calls = %d, want 1", got)
+	}
+}
+
+func TestRuntimeInvalidAuthConfigDoesNotSeedStore(t *testing.T) {
+	st := memory.New()
+	t.Cleanup(func() { _ = st.Close() })
+	before, err := st.PolicyVersion(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := fastiam.NewMultiRealm(st, fastiam.MultiRealmConfig{
+		SigningSecret: []byte("0123456789abcdef0123456789abcdef"),
+		Hasher:        password.PBKDF2Hasher{Iterations: 1},
+	})
+	if rt != nil || !errors.Is(err, password.ErrInvalidIterations) {
+		t.Fatalf("runtime=%v, err=%v", rt, err)
+	}
+	if _, err := st.GetRealm(t.Context(), domainid.SystemRealmID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("invalid config seeded realm: %v", err)
+	}
+	if rev, err := st.PolicyVersion(t.Context()); err != nil || rev != before {
+		t.Fatalf("unexpected policy revision %d -> %d, err=%v", before, rev, err)
 	}
 }

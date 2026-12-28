@@ -34,7 +34,7 @@ type Config struct {
 	AvatarHosts              []string // exact HTTPS authorities; empty allows only preset avatars
 	GeoLookup                func(ip string) *domainid.SessionGeo
 	OAuthLinkCallbackBaseURL string // optional base URL up to the handler mount prefix (e.g. "https://example.com/auth") used to build /oauth/links/{provider}/callback
-	OAuthLinkReturnURL       string   // optional default relative return path after OAuth link callback (default "/account?tab=security")
+	OAuthLinkReturnURL       string // optional default relative return path after OAuth link callback (default "/account?tab=security")
 }
 
 // Handler serves the core /auth/* endpoints on a pure net/http ServeMux.
@@ -43,12 +43,18 @@ type Handler struct {
 	invitations              *iam.InvitationService
 	cookieOnly               bool
 	disableSelfRegister      bool
-	avatarHosts              []string
-	geoLookup                func(ip string) *domainid.SessionGeo
+	profile                  *profileOptions
 	realmID                  string
 	oauthLinkCallbackBaseURL string
 	oauthLinkReturnURL       string
 	mux                      *http.ServeMux
+}
+
+// Keep the immutable, non-comparable settings behind a pointer: Handler values
+// remain comparable, as they were before the optional profile features.
+type profileOptions struct {
+	avatarHosts []string
+	geoLookup   func(ip string) *domainid.SessionGeo
 }
 
 type sessionResponse struct {
@@ -77,8 +83,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		invitations:              cfg.Invitations,
 		cookieOnly:               cfg.CookieOnly,
 		disableSelfRegister:      cfg.DisableSelfRegister,
-		avatarHosts:              append([]string(nil), cfg.AvatarHosts...),
-		geoLookup:                cfg.GeoLookup,
+		profile:                  &profileOptions{avatarHosts: append([]string(nil), cfg.AvatarHosts...), geoLookup: cfg.GeoLookup},
 		realmID:                  strings.TrimSpace(cfg.RealmID),
 		oauthLinkCallbackBaseURL: strings.TrimRight(strings.TrimSpace(cfg.OAuthLinkCallbackBaseURL), "/"),
 		oauthLinkReturnURL:       returnURL,
@@ -226,8 +231,8 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	views := make([]selfSessionView, 0, len(list))
 	for _, s := range list {
 		var geo *domainid.SessionGeo
-		if h.geoLookup != nil && s.IP != "" {
-			geo = h.geoLookup(s.IP)
+		if h.profile.geoLookup != nil && s.IP != "" {
+			geo = h.profile.geoLookup(s.IP)
 		}
 		views = append(views, selfSessionView{
 			Session: s,

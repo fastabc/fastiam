@@ -9,10 +9,10 @@ import (
 	"github.com/fastabc/fastiam/audit"
 	"github.com/fastabc/fastiam/store/memory"
 
+	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
-	"github.com/fastabc/fastiam/domain"
 	storage "github.com/fastabc/fastiam/store"
 )
 
@@ -231,5 +231,45 @@ func TestAuditSinkPanicIsolation(t *testing.T) {
 	}
 	if len(healthy.events) != 1 || healthy.events[0].Action != "sink.panic.test" {
 		t.Fatalf("healthy sink missed event after panic: %+v", healthy.events)
+	}
+}
+
+func TestRecordFromContextActorAttribution(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	if err := st.CreateRealm(ctx, domainid.Realm{ID: domainid.SystemRealmID, RootScopeID: authz.RootScopeID, System: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRealm(ctx, domainid.Realm{ID: "customers", RootScopeID: authz.RootScopeID}); err != nil {
+		t.Fatal(err)
+	}
+	for _, acc := range []domainid.Account{
+		{ID: "admin", RealmID: domainid.SystemRealmID, Email: "admin@example.test", DisplayName: "System Admin"},
+		{ID: "customer", RealmID: "customers", Email: "customer@example.test", DisplayName: "Customer"},
+	} {
+		if err := st.CreateAccount(ctx, acc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := audit.NewRecorder(st)
+	actorCtx := domainid.WithPrincipal(ctx, domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: "admin"})
+	for _, tc := range []struct{ action, actor, explicitName, wantActor, wantName string }{
+		{"inherited", "", "", "admin", "System Admin"},
+		{"explicit", "customer", "", "customer", "Customer"},
+		{"explicit-name", "customer", "Custom Name", "customer", "Custom Name"},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			if err := rec.RecordFromContext(actorCtx, domainaudit.Input{RealmID: "customers", ActorID: tc.actor, ActorName: tc.explicitName, Action: tc.action}); err != nil {
+				t.Fatal(err)
+			}
+			page, err := rec.Page(ctx, storage.AuditEventFilter{RealmID: "customers", Action: tc.action})
+			if err != nil || len(page.Items) != 1 {
+				t.Fatalf("page=%+v err=%v", page, err)
+			}
+			ev := page.Items[0]
+			if ev.ActorID != tc.wantActor || ev.ActorName != tc.wantName {
+				t.Fatalf("actor=(%q,%q), want=(%q,%q)", ev.ActorID, ev.ActorName, tc.wantActor, tc.wantName)
+			}
+		})
 	}
 }

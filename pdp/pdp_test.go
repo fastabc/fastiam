@@ -168,6 +168,43 @@ func TestPDPRealmIsolationRevisionLagAndForwardRoute(t *testing.T) {
 	if recExp.Code != http.StatusUnauthorized {
 		t.Fatalf("expired cert expected 401, got %d", recExp.Code)
 	}
+
+	t.Run("batch uses same configured clock as embedded engine", func(t *testing.T) {
+		// For deterministic tests and host-injected clocks, PDP must not replace
+		// the engine's configured time with the process wall clock.
+		instant := now.Add(-time.Hour)
+		expires := instant.Add(time.Minute)
+		account, err := st.GetAccount(ctx, "r1", "u1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		account.ExpiresAt = &expires
+		if err := st.UpdateAccount(ctx, account); err != nil {
+			t.Fatal(err)
+		}
+		samples := 0
+		engine := policy.NewEngine(st, nil, policy.WithClock(func() time.Time {
+			samples++
+			return instant.Add(time.Duration(samples-1) * 2 * time.Minute)
+		}))
+		clocked, err := pdp.NewStoreService(st, engine, staticStoreAuthn{tokens: map[string]domainid.Principal{
+			"tok_r1": {RealmID: "r1", AccountID: "u1"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := decision.CheckInput{ScopeID: authz.RootScopeID, Permission: "app:doc.read"}
+		got, err := clocked.BatchCheck(ctx, uri, "tok_r1", []decision.CheckInput{q, q})
+		if err != nil || len(got) != 2 || got[0].Decision != decision.Allow || got[1].Decision != decision.Allow || samples != 1 {
+			t.Fatalf("expected one time sample and two consistent decisions: %+v samples=%d err=%v", got, samples, err)
+		}
+
+		// The next request sees the clock cross the expiration boundary.
+		out, err := clocked.Check(ctx, uri, "tok_r1", q)
+		if err != nil || out.Decision != decision.Deny || samples != 2 {
+			t.Fatalf("expected next decision after expiration: %+v samples=%d err=%v", out, samples, err)
+		}
+	})
 }
 
 type recordingRouteAuthority struct{ values []string }

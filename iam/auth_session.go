@@ -259,9 +259,15 @@ func (s *AuthService) Logout(ctx context.Context, realmID, rawToken string, http
 	prefix := s.sessionTokenPrefix(rm.ID)
 	if strings.HasPrefix(strings.TrimSpace(rawToken), prefix) {
 		if hash, err := s.tokens.Hash(prefix, sessionTokenDomain(rm.ID), strings.TrimSpace(rawToken)); err == nil {
-			_ = s.withAuditTx(ctx, func(tx storage.Store) error {
+			if err := s.withAuditTx(ctx, func(tx storage.Store) error {
 				sess, err := tx.GetSessionByTokenHash(ctx, hash)
-				if err != nil || sess.RealmID != rm.ID {
+				if errors.Is(err, domain.ErrNotFound) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if sess.RealmID != rm.ID || sess.RevokedAt != nil {
 					return nil
 				}
 				if err := tx.RevokeSession(ctx, rm.ID, sess.ID); err != nil {
@@ -278,7 +284,11 @@ func (s *AuthService) Logout(ctx context.Context, realmID, rawToken string, http
 					Result:       domainaudit.OutcomeSuccess,
 					OccurredAt:   s.now().UTC(),
 				})
-			})
+			}); err != nil {
+				// A clearing cookie must not imply successful revocation when
+				// the authoritative transaction or audit write failed.
+				return nil, err
+			}
 		}
 	}
 	return s.BuildLogoutCookieForContext(ctx, rm, https), nil
@@ -318,7 +328,7 @@ func (s *AuthService) authenticateAllowedRealms(r *http.Request, st storage.Stor
 				continue
 			}
 			tried[rid] = struct{}{}
-			if p, present, err := s.authenticateRealmCookie(r, st, rid, https); present {
+			if p, present, err := s.authenticateRealmCookie(r, st, rid, https); present || err != nil {
 				return p, present, err
 			}
 		}
@@ -327,7 +337,7 @@ func (s *AuthService) authenticateAllowedRealms(r *http.Request, st storage.Stor
 		if _, seen := tried[realmID]; seen {
 			continue
 		}
-		if p, found, err := s.authenticateRealmCookie(r, st, realmID, https); found {
+		if p, found, err := s.authenticateRealmCookie(r, st, realmID, https); found || err != nil {
 			return p, found, err
 		}
 	}
@@ -337,7 +347,13 @@ func (s *AuthService) authenticateAllowedRealms(r *http.Request, st storage.Stor
 func (s *AuthService) authenticateRealmCookie(r *http.Request, st storage.Store, realmID string, https bool) (domainid.Principal, bool, error) {
 	ctx := r.Context()
 	rm, err := s.getRealmOnStore(ctx, st, realmID)
-	if err != nil || !rm.Enabled {
+	if errors.Is(err, ErrRealmNotFound) || errors.Is(err, domain.ErrNotFound) {
+		return domainid.Principal{}, false, nil
+	}
+	if err != nil {
+		return domainid.Principal{}, false, err
+	}
+	if !rm.Enabled {
 		return domainid.Principal{}, false, nil
 	}
 	tok := readSessionCookie(ctx, r, s.sessionBinding, rm, https)

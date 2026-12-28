@@ -54,9 +54,6 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 	if cfg.AnchorGuard != nil {
 		scopes.AddAnchorGuard(cfg.AnchorGuard)
 	}
-	if _, err := scopes.EnsureRoot(context.Background(), "Root"); err != nil {
-		return nil, err
-	}
 
 	eng := policy.NewEngine(st, cfg.Permissions,
 		policy.WithClock(cfg.Now),
@@ -77,6 +74,35 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 	realms.SetAudit(aud)
 	if cfg.RealmGuard != nil {
 		realms.AddUpdateGuard(cfg.RealmGuard)
+	}
+
+	authCfg := iam.AuthConfig{
+		ClientGrants:   cfg.ClientGrants,
+		SessionBinding: cfg.SessionBinding,
+		RealmPriority:  cfg.RealmPriority,
+		TokenPolicy:    cfg.TokenPolicy,
+		SecretBox:      cfg.SecretBox,
+		SigningKeyID:   cfg.SigningKeyID,
+		SigningSecret:  cfg.SigningSecret,
+		TOTPIssuer:     cfg.TOTPIssuer,
+		Audit:          aud,
+		Ephemeral:      cfg.Ephemeral,
+		Limiter:        cfg.Limiter,
+		Hasher:         cfg.Hasher,
+		Now:            cfg.Now,
+	}
+	// Validate all local service configuration before writing realm state or
+	// starting background subscriptions. A bad hasher or key must not seed the store.
+	authSvc, err := iam.NewAuthService(st, realms, authCfg)
+	if err != nil {
+		return nil, err
+	}
+	pdpSvc, err := pdp.NewStoreService(st, eng, authSvc)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := scopes.EnsureRoot(context.Background(), "Root"); err != nil {
+		return nil, err
 	}
 	if _, err := realms.EnsureSystemRealm(context.Background(), cfg.BasePath); err != nil {
 		return nil, err
@@ -99,42 +125,6 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 		}
 		stopSync = cancel
 		syncDone = done
-	}
-
-	authCfg := iam.AuthConfig{
-		ClientGrants:   cfg.ClientGrants,
-		SessionBinding: cfg.SessionBinding,
-		RealmPriority:  cfg.RealmPriority,
-		TokenPolicy:    cfg.TokenPolicy,
-		SecretBox:      cfg.SecretBox,
-		SigningKeyID:   cfg.SigningKeyID,
-		SigningSecret:  cfg.SigningSecret,
-		TOTPIssuer:     cfg.TOTPIssuer,
-		Audit:          aud,
-		Ephemeral:      cfg.Ephemeral,
-		Limiter:        cfg.Limiter,
-		Hasher:         cfg.Hasher,
-		Now:            cfg.Now,
-	}
-	authSvc, err := iam.NewAuthService(st, realms, authCfg)
-	if err != nil {
-		if stopSync != nil {
-			stopSync()
-			if syncDone != nil {
-				<-syncDone
-			}
-		}
-		return nil, err
-	}
-	pdpSvc, err := pdp.NewStoreService(st, eng, authSvc)
-	if err != nil {
-		if stopSync != nil {
-			stopSync()
-			if syncDone != nil {
-				<-syncDone
-			}
-		}
-		return nil, err
 	}
 
 	return &Runtime{

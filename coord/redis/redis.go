@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,7 @@ type Coordinator struct {
 
 	hubMu sync.Mutex
 	hubs  map[coord.RevisionChannel]*channelHub
+	hubWG sync.WaitGroup
 }
 
 var _ coord.Coordinator = (*Coordinator)(nil)
@@ -154,6 +156,7 @@ func (c *Coordinator) Close() error {
 		if c.owned && c.db != nil {
 			c.closeErr = c.db.Close()
 		}
+		c.hubWG.Wait()
 	})
 	return c.closeErr
 }
@@ -168,7 +171,9 @@ func (c *Coordinator) check(ctx context.Context) error {
 	return nil
 }
 
-func valid(k string) bool { return len(k) > 0 && len(k) <= coord.MaxKeyBytes }
+func valid(k string) bool {
+	return len(k) > 0 && len(k) <= coord.MaxKeyBytes && !strings.ContainsRune(k, 0)
+}
 
 // Length-prefix the namespace before hashing to prevent (a, b:c) / (a:b, c) collisions.
 func (c *Coordinator) key(kind, ns, k string) string {
@@ -320,9 +325,9 @@ func (c *Coordinator) SubscribeRevisions(ctx context.Context, channel coord.Revi
 
 	sub := make(chan int64, 1)
 	c.hubMu.Lock()
-	if c.ctx.Err() != nil {
+	if err := c.check(ctx); err != nil {
 		c.hubMu.Unlock()
-		return nil, coord.ErrClosed
+		return nil, err
 	}
 	hub, exists := c.hubs[channel]
 	if !exists {
@@ -333,7 +338,7 @@ func (c *Coordinator) SubscribeRevisions(ctx context.Context, channel coord.Revi
 			cancel: cancel,
 		}
 		c.hubs[channel] = hub
-		go c.runChannelHub(hubCtx, channel, hub)
+		c.hubWG.Go(func() { c.runChannelHub(hubCtx, channel, hub) })
 	}
 	hub.subscribe(sub, initial)
 	c.hubMu.Unlock()

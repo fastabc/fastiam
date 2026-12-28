@@ -45,8 +45,16 @@ full lossless mode via a standalone parallel job):
 make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.1 FASTRELEASE_API_VERSION=v0.3.5 FASTRELEASE_API_GO=/path/to/go1.27.5
 ```
 
-Pass `API_SKIP_PIN_ONLY=1` only for fast local iteration when satellites only
-bumped same-repository version pins; CI always runs the full lossless diff.
+**API baseline transition:** v0.3.5 establishes the baseline for subsequent
+releases, once all seven tags are published. It does not compare against itself:
+its candidate is compared against the complete v0.3.1 cohort. Consumers must
+replace `Runtime.IAM` with `Runtime.Identity`. The only accepted native
+FastRelease rejection is the [reviewed root API diff](../tools/reviewed_api.py);
+the six satellites must have no public API changes. The gate checks every
+module and its exact commits, preserves the native JSON report, and rejects
+missing/extra changes, skipped modules and execution errors. Do not use
+`--base none`, partial targets or `API_SKIP_PIN_ONLY=1` for this transition.
+Later versions use the standard FastRelease decision without an exception.
 
 Freeze a signed commit, maintain a unique `## [vX.Y.Z]` CHANGELOG section,
 verify the native OS/Go matrix and mandatory PostgreSQL, MySQL and Redis

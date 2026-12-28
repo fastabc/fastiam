@@ -151,22 +151,30 @@ func (r *Recorder) RecordFromContext(ctx context.Context, in domainaudit.Input) 
 	}
 	actorID := strings.TrimSpace(in.ActorID)
 	actorName := strings.TrimSpace(in.ActorName)
+	actorRealm := realmID
 	if p, ok := domainid.PrincipalFrom(ctx); ok {
 		if strings.TrimSpace(in.RealmID) == "" && p.RealmID != "" {
 			realmID = p.RealmID
 		}
+		actorRealm = realmID
 		if actorID == "" {
 			actorID = p.AccountID
 		}
-		if actorName == "" {
-			actorName = p.AccountID
-			if r.dirStore != nil && p.AccountID != "" {
-				if acc, err := r.dirStore.GetAccount(ctx, realmID, p.AccountID); err == nil {
-					if dn := strings.TrimSpace(acc.DisplayName); dn != "" {
-						actorName = dn
-					} else if em := strings.TrimSpace(acc.Email); em != "" {
-						actorName = em
-					}
+		// The event realm can differ from the authenticated actor realm. Resolve
+		// a principal-derived actor against its own realm; never enrich an
+		// explicitly different actor ID using the authenticated principal.
+		if actorID == p.AccountID && p.RealmID != "" {
+			actorRealm = p.RealmID
+		}
+	}
+	if actorName == "" && actorID != "" {
+		actorName = actorID
+		if r.dirStore != nil {
+			if acc, err := r.dirStore.GetAccount(ctx, actorRealm, actorID); err == nil {
+				if dn := strings.TrimSpace(acc.DisplayName); dn != "" {
+					actorName = dn
+				} else if em := strings.TrimSpace(acc.Email); em != "" {
+					actorName = em
 				}
 			}
 		}

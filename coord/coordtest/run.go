@@ -25,6 +25,9 @@ func Run(t *testing.T, newCoord func(t *testing.T) coord.Coordinator) {
 		if err := eph.Set(ctx, "", "k", []byte("v"), time.Minute); !errors.Is(err, coord.ErrInvalidInput) {
 			t.Fatalf("empty ns = %v, want ErrInvalidInput", err)
 		}
+		if err := eph.Set(ctx, "ns", "bad\x00key", []byte("v"), time.Minute); !errors.Is(err, coord.ErrInvalidInput) {
+			t.Fatalf("invalid key = %v, want ErrInvalidInput", err)
+		}
 		if err := eph.Set(ctx, "ns", "k", make([]byte, coord.MaxValueBytes+1), time.Minute); !errors.Is(err, coord.ErrInvalidInput) {
 			t.Fatalf("oversized value = %v, want ErrInvalidInput", err)
 		}

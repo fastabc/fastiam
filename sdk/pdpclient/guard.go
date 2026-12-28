@@ -35,10 +35,15 @@ type GuardOptions struct {
 	Resolve        func(*http.Request) (*pb.CheckRequest, error)
 	Timeout        time.Duration
 	DecisionHeader string // defaults to DefaultDecisionHeader ("X-FastIAM-Decision-ID")
-	Observe        func(ShadowEvent)
+	// Observe receives best-effort shadow events off the request path. It may
+	// be called concurrently and out of order; events are dropped if observer
+	// capacity is full.
+	Observe func(ShadowEvent)
 }
 
-// Guard enforces ModeLocal, non-blocking ModeShadow (16-slot queue), or fail-closed ModeEnforce.
+// Guard enforces ModeLocal, asynchronous ModeShadow (up to 16 active checks
+// and 16 active observations), or fail-closed ModeEnforce. Local and Resolve
+// callbacks run on the request path.
 func Guard(o GuardOptions) (func(http.Handler) http.Handler, error) {
 	if o.Timeout < 0 {
 		return nil, ErrInvalid
@@ -54,7 +59,23 @@ func Guard(o GuardOptions) (func(http.Handler) http.Handler, error) {
 	if (!local && o.Mode != ModeEnforce) || (local && o.Local == nil) || (o.Mode != ModeLocal && (o.Client == nil || o.Resolve == nil)) || (o.Mode == ModeShadow && o.Observe == nil) {
 		return nil, ErrInvalid
 	}
-	slots := make(chan struct{}, 16)
+	var slots, observations chan struct{}
+	if o.Mode == ModeShadow {
+		slots = make(chan struct{}, 16)
+		observations = make(chan struct{}, 16)
+	}
+	emit := func(event ShadowEvent) {
+		select {
+		case observations <- struct{}{}:
+			go func() {
+				defer func() { <-observations }()
+				defer func() { _ = recover() }()
+				o.Observe(event)
+			}()
+		default:
+			// Observability cannot delay local authorization or create unbounded work.
+		}
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if local {
@@ -64,31 +85,29 @@ func Guard(o GuardOptions) (func(http.Handler) http.Handler, error) {
 					return
 				}
 				if o.Mode == ModeShadow {
-					q, token, err := query(o, r)
+					q, token, err := shadowQuery(o, r)
 					if err != nil {
-						o.Observe(ShadowEvent{LocalAllowed: allowed, Unavailable: true})
+						emit(ShadowEvent{LocalAllowed: allowed, Unavailable: true})
 					} else {
 						select {
 						case slots <- struct{}{}:
 							snapshot := proto.CloneOf(q)
 							go func() {
+								defer func() { <-slots }()
+								event := ShadowEvent{LocalAllowed: allowed, Unavailable: true}
 								defer func() {
-									<-slots
-									if rec := recover(); rec != nil {
-										func() {
-											defer func() { _ = recover() }()
-											o.Observe(ShadowEvent{LocalAllowed: allowed, Unavailable: true})
-										}()
-									}
+									_ = recover() // checker panic leaves the default unavailable event
+									emit(event)
 								}()
 								ctx, cancel := context.WithTimeout(context.Background(), o.Timeout)
 								defer cancel()
+								floor := snapshot.AtLeastRevision
 								out, err := o.Client.Check(ctx, token, snapshot)
-								failed := err != nil || ctx.Err() != nil || !verified(out, snapshot.AtLeastRevision)
-								o.Observe(ShadowEvent{LocalAllowed: allowed, RemoteAllowed: !failed && out.Decision == pb.Decision_DECISION_ALLOW, Unavailable: failed})
+								event.Unavailable = err != nil || ctx.Err() != nil || !verified(out, floor)
+								event.RemoteAllowed = !event.Unavailable && out.Decision == pb.Decision_DECISION_ALLOW
 							}()
 						default:
-							o.Observe(ShadowEvent{LocalAllowed: allowed, Dropped: true})
+							emit(ShadowEvent{LocalAllowed: allowed, Dropped: true})
 						}
 					}
 				}
@@ -104,12 +123,13 @@ func Guard(o GuardOptions) (func(http.Handler) http.Handler, error) {
 				}
 				ctx, cancel := context.WithTimeout(r.Context(), o.Timeout)
 				defer cancel()
+				floor := q.AtLeastRevision
 				out, err := o.Client.Check(ctx, token, q)
 				if err != nil {
 					fail(w, err)
 					return
 				}
-				if ctx.Err() != nil || !verified(out, q.AtLeastRevision) {
+				if ctx.Err() != nil || !verified(out, floor) {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}
@@ -149,4 +169,15 @@ func query(o GuardOptions, r *http.Request) (*pb.CheckRequest, string, error) {
 		return nil, "", ErrInvalid
 	}
 	return q, tok, nil
+}
+
+// Shadow query preparation is observational; a resolver panic must not
+// replace the independently computed local decision with a handler failure.
+func shadowQuery(o GuardOptions, r *http.Request) (q *pb.CheckRequest, token string, err error) {
+	defer func() {
+		if recover() != nil {
+			q, token, err = nil, "", ErrUnavailable
+		}
+	}()
+	return query(o, r)
 }

@@ -90,7 +90,7 @@ func decodeCredential(raw []byte) (domainid.Credential, error) {
 // isOwnedRelKey reports whether relKey belongs to one of this Store's own KV collections,
 // ensuring keys from nested prefixes (e.g. "tenant/realms/x" under "iam/") are never touched.
 func isOwnedRelKey(relKey string) bool {
-	if relKey == policyVersionSuffix {
+	if relKey == policyVersionSuffix || relKey == transactionEpochSuffix {
 		return true
 	}
 	if strings.HasPrefix(relKey, "idx/session_token/") {

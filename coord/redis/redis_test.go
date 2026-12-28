@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fastabc/fastiam/coord"
 	"github.com/fastabc/fastiam/coord/coordtest"
@@ -80,5 +81,69 @@ func TestNewSubscriptionReconcilesExistingSubscribers(t *testing.T) {
 		default:
 			t.Fatal("missing reconciled revision")
 		}
+	}
+}
+
+type lifecycleClient struct {
+	goredis.UniversalClient
+	cancelGet     func()
+	subEntered    chan struct{}
+	subTerminated chan struct{}
+}
+
+func (s *lifecycleClient) Get(ctx context.Context, _ string) *goredis.StringCmd {
+	if s.cancelGet != nil {
+		s.cancelGet()
+	}
+	return goredis.NewStringResult("0000000000000000001", nil)
+}
+
+func (*lifecycleClient) Ping(context.Context) *goredis.StatusCmd {
+	return goredis.NewStatusResult("PONG", nil)
+}
+
+func (s *lifecycleClient) Subscribe(ctx context.Context, _ ...string) *goredis.PubSub {
+	if s.subEntered != nil {
+		close(s.subEntered)
+		<-ctx.Done()
+		close(s.subTerminated)
+	}
+	return nil
+}
+
+func TestSubscriptionChecksCancellationAfterInitialRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	c, err := New(t.Context(), Options{Prefix: "test", Client: &lifecycleClient{cancelGet: cancel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.SubscribeRevisions(ctx, coord.PolicyRevision); !errors.Is(err, context.Canceled) {
+		t.Fatalf("subscription after cancelled initial read: %v", err)
+	}
+}
+
+func TestCloseWaitsForRevisionHub(t *testing.T) {
+	s := &lifecycleClient{subEntered: make(chan struct{}), subTerminated: make(chan struct{})}
+	c, err := New(t.Context(), Options{Prefix: "test", Client: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.SubscribeRevisions(t.Context(), coord.PolicyRevision); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.subEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hub did not enter backend subscription")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.subTerminated:
+	default:
+		t.Fatal("Close returned with an active backend subscription")
 	}
 }

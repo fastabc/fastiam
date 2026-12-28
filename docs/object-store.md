@@ -32,6 +32,28 @@ defer iamStore.Close()
   state, then resubscribe. A watch event is not an authorization decision.
   Oversized transactions are rejected atomically, not split. For a driver
   error indicating an uncertain commit, reread authority before retrying.
+* **Strict transaction isolation.** Every non-empty IAM mutation checks and
+  advances the shared namespace transaction generation in the same atomic
+  batch as the record changes. This includes ordinary and policy mutations,
+  so independent stores cannot commit two transactions based on the same
+  outdated view. Policy revision remains separate. An optimistic conflict
+  is returned to the host; the Store does not automatically replay callbacks.
+  Read-only and unchanged transactions do not advance the generation; a
+  `WithPolicyTx` revision increment is itself a mutation. The first
+  actual write initializes it atomically for an existing or fresh namespace,
+  and one additional metadata key participates in the backend transaction budget.
+  The generation is a positive signed 64-bit big-endian counter stored in
+  `meta/transaction_epoch`; its exact backend revision is the CAS precondition.
+  Malformed generation state rejects snapshots and writes; exhaustion allows
+  reads but rejects further mutation. Direct record reads remain authoritative.
+  Best-effort session activity may drop a definite conflict; immutable audit
+  and login appends retry bounded, definite CAS conflicts only (not duplicates,
+  fence loss or uncertain I/O). Direct out-of-band changes to IAM-owned keys
+  are not supported.
+  Upgrade all writers together: stop older SDK writers before enabling v0.3.5
+  writers against an existing namespace. Older writers do not participate in
+  the generation protocol. Back up the namespace first and validate the
+  authoritative records before resuming; do not mix old and new writers.
 * **Lifecycle.** Cancel users of the store, stop the IAM runtime, close the
   KV store and adapter, then close the underlying object store. The adapter
   cancels its watches but does not close the host store.

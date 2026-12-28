@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -45,6 +46,50 @@ func checkParityMatrix(t *testing.T, newStore func(t *testing.T) store.Store) {
 		must(t, err)
 		if len(page.Items) != 1 || page.Items[0].ID != "outer-write" {
 			t.Fatalf("unexpected persisted audit rows: %+v", page.Items)
+		}
+	})
+
+	t.Run("SnapshotCancellation", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		check := func(tx store.Store) {
+			snapshotCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			err := tx.WithSnapshot(snapshotCtx, func(store.Store) error {
+				cancel()
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("canceled successful snapshot returned %v, want context.Canceled", err)
+			}
+		}
+		check(st)
+		must(t, st.WithTx(ctx, func(tx store.Store) error {
+			check(tx)
+			return nil
+		}))
+	})
+
+	t.Run("NestedPolicyRevisionReceipt", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		for _, tc := range []struct {
+			name  string
+			write func(context.Context, func(store.Store) error) (int64, error)
+		}{
+			{"PolicyTx", st.WithPolicyTx},
+			{"PolicyFence", st.WithPolicyFence},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rev, err := tc.write(ctx, func(tx store.Store) error {
+					_, err := tx.BumpPolicyVersion(ctx)
+					return err
+				})
+				must(t, err)
+				committed, err := st.PolicyVersion(ctx)
+				must(t, err)
+				if rev != committed {
+					t.Fatalf("revision receipt %d, committed revision %d", rev, committed)
+				}
+			})
 		}
 	})
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -228,7 +229,10 @@ func svcTokenDomain(realmID string) string     { return (TokenPolicy{}).ServiceK
 func resetTokenDomain(realmID string) string   { return (TokenPolicy{}).ResetDomain(realmID) }
 
 func (s *AuthService) getRealmOnStore(ctx context.Context, st storage.Store, realmID string) (domainid.Realm, error) {
-	if st == s.store {
+	// Host-supplied Store adapters may be values containing maps or slices.
+	// The cache is only an optimization: use an authoritative read when
+	// interface identity is not comparable, including for caller snapshots.
+	if reflect.ValueOf(st).Comparable() && reflect.ValueOf(s.store).Comparable() && st == s.store {
 		return s.realms.Get(ctx, realmID)
 	}
 	rm, err := st.GetRealm(ctx, realmID)

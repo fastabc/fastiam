@@ -100,14 +100,20 @@ func (r *Registry) RegisterPlatformReservedResourcePrefixes(prefixes ...string) 
 	}
 }
 
-// ReservedResourcePrefixes returns a copy of App-scoped platform-reserved resource prefixes.
-func (r *Registry) ReservedResourcePrefixes() []string {
+// reservedSnapshot returns one coherent generation and immutable prefix copy.
+func (r *Registry) reservedSnapshot() (uint64, []string) {
 	if r == nil {
-		return nil
+		return 0, nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return slices.Clone(r.reservedResourcePrefixes)
+	return r.reservedVersion.Load(), slices.Clone(r.reservedResourcePrefixes)
+}
+
+// ReservedResourcePrefixes returns a copy of App-scoped platform-reserved resource prefixes.
+func (r *Registry) ReservedResourcePrefixes() []string {
+	_, prefixes := r.reservedSnapshot()
+	return prefixes
 }
 
 // IsPlatformReserved reports whether pattern touches built-in platform namespaces,

@@ -34,7 +34,7 @@ unset FASTRELEASE_EVIDENCE
 make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.1 FASTRELEASE_API_VERSION=v0.3.5 FASTRELEASE_API_GO=/path/to/go1.27.5
 ```
 
-仅当本地快速迭代且子模块只变更同仓依赖版本钉住时，可追加 `API_SKIP_PIN_ONLY=1`；CI 门禁始终运行无损全量比对。
+**API 基线切换：** 七个标签全部发布后，v0.3.5 才是后续版本的 API 基线。本次候选不与自身比较，而是对比完整的 v0.3.1 发布集合。消费者将 `Runtime.IAM` 改为 `Runtime.Identity`。仅接受[逐项审定的根模块差异](../tools/reviewed_api.py)；六个子模块的公开 API 必须不变。门禁绑定各模块、历史提交及候选 SHA，保留 FastRelease 原始 JSON；增删未审定差异、漏测模块或工具异常均拒绝。本次不允许 `--base none`、部分目标或 `API_SKIP_PIN_ONLY=1`。后续版本恢复 FastRelease 原生判定。
 
 冻结签名候选提交，维护 CHANGELOG 唯一的 `## [vX.Y.Z]` 版本节。
 通过原生系统和 Go 版本矩阵，并确认 PostgreSQL、MySQL、Redis 真实集成测试。

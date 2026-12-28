@@ -26,8 +26,10 @@ func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
 		*s.tx = *draft
 		return nil
 	}
-	s.root.writeMu.Lock()
-	defer s.root.writeMu.Unlock()
+	if err := s.root.writer.Acquire(ctx); err != nil {
+		return err
+	}
+	defer s.root.writer.Release()
 
 	draft := s.root.cur.Load().CloneShallow()
 	txStore := &Store{root: s.root, tx: draft}
@@ -46,12 +48,11 @@ func (s *Store) WithSnapshot(ctx context.Context, fn func(store.Store) error) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.tx != nil {
-		return fn(&Store{root: s.root, tx: s.tx, readOnly: true})
+	// Reuse the active transaction or obtain an O(1) immutable root snapshot.
+	if err := fn(&Store{root: s.root, tx: s.readState(), readOnly: true}); err != nil {
+		return err
 	}
-	// O(1) lock-free immutable snapshot pointer load; writers copy-on-write so snap never mutates.
-	snap := s.root.cur.Load()
-	return fn(&Store{root: s.root, tx: snap, readOnly: true})
+	return ctx.Err()
 }
 
 func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (int64, error) {
@@ -73,13 +74,14 @@ func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (i
 		}
 		return s.tx.PolicyVersion, nil
 	}
-	s.root.writeMu.Lock()
-	defer s.root.writeMu.Unlock()
+	if err := s.root.writer.Acquire(ctx); err != nil {
+		return 0, err
+	}
+	defer s.root.writer.Release()
 
 	draft := s.root.cur.Load().CloneShallow()
 	base := draft.PolicyVersion
 	draft.PolicyVersion++
-	rev := draft.PolicyVersion
 	dirty := false
 	txStore := &Store{root: s.root, tx: draft, fenceDirty: &dirty, fenceBase: base, hasFence: true}
 	if err := fn(txStore); err != nil {
@@ -90,7 +92,7 @@ func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (i
 	}
 	draft.Freeze()
 	s.root.cur.Store(draft)
-	return rev, nil
+	return draft.PolicyVersion, nil
 }
 
 func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error) (int64, error) {
@@ -103,8 +105,10 @@ func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error)
 	if s.tx != nil {
 		return s.WithPolicyTx(ctx, fn)
 	}
-	s.root.writeMu.Lock()
-	defer s.root.writeMu.Unlock()
+	if err := s.root.writer.Acquire(ctx); err != nil {
+		return 0, err
+	}
+	defer s.root.writer.Release()
 
 	draft := s.root.cur.Load().CloneShallow()
 	base := draft.PolicyVersion

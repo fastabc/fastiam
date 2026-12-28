@@ -24,7 +24,7 @@ func VerifiedURI(state *tls.ConnectionState) (string, error) {
 		}
 		good := true
 		for _, cert := range chain {
-			if now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+			if cert == nil || now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
 				good = false
 				break
 			}

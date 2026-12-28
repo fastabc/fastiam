@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/scope"
@@ -74,18 +75,23 @@ type policySnapshot struct {
 	reservedVersion          uint64
 	reservedResourcePrefixes []string
 	realms                   map[string]domainid.Realm
-	realmBoundaryErr    map[string]error
-	scopesByID          map[string]authz.ScopeNode
-	childrenByParent    map[string][]string
-	ancestorsByID       map[string][]authz.ScopeNode
-	rolesByID           map[string]compiledRole
-	groupParents        map[string]map[string]string   // realmID -> groupID -> parentID
-	accountGroups       map[string]map[string][]string // realmID -> accountID -> direct groupIDs
-	bindingIdxBySubject map[subjectIndexKey][]int      // ordinal into allBindings
-	allBindings         []authz.PolicyBinding
+	realmBoundaryErr         map[string]error
+	scopesByID               map[string]authz.ScopeNode
+	childrenByParent         map[string][]string
+	ancestorsByID            map[string][]authz.ScopeNode
+	rolesByID                map[string]compiledRole
+	groupParents             map[string]map[string]string   // realmID -> groupID -> parentID
+	accountGroups            map[string]map[string][]string // realmID -> accountID -> direct groupIDs
+	bindingIdxBySubject      map[subjectIndexKey][]int      // ordinal into allBindings
+	allBindings              []authz.PolicyBinding
 }
 
 const snapshotBuildTimeout = 5 * time.Second
+
+type snapshotKey struct {
+	version         int64
+	reservedVersion uint64
+}
 
 type snapshotFlight struct {
 	done  chan struct{}
@@ -119,7 +125,7 @@ func (e *Engine) loadSnapshotObserved(ctx context.Context, st storage.Store, use
 }
 
 // rebuildSnapshotCoalesced shares a build only between readers that observed
-// exactly the same version in their repeatable-read transactions. A canceled
+// exactly the same policy and registry generations. A canceled
 // leader releases its flight; a live peer can build on its own transaction.
 // Do not open a second transaction here: the current one may hold the only
 // available connection, and a new snapshot could have a different revision.
@@ -128,12 +134,14 @@ func (e *Engine) rebuildSnapshotCoalesced(ctx context.Context, st storage.Store,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		reservedVersion, prefixes := e.registry.reservedSnapshot()
+		key := snapshotKey{version: ver, reservedVersion: reservedVersion}
 		e.flightMu.Lock()
-		if cur := e.cache.Load(); cur != nil && cur.version == ver && cur.reservedVersion == e.registry.reservedRev() {
+		if cur := e.cache.Load(); cur != nil && cur.version == ver && cur.reservedVersion == reservedVersion {
 			e.flightMu.Unlock()
 			return cur, nil
 		}
-		if f := e.inflight[ver]; f != nil {
+		if f := e.inflight[key]; f != nil {
 			e.flightMu.Unlock()
 			select {
 			case <-f.done:
@@ -151,10 +159,10 @@ func (e *Engine) rebuildSnapshotCoalesced(ctx context.Context, st storage.Store,
 			}
 		}
 		if e.inflight == nil {
-			e.inflight = make(map[int64]*snapshotFlight)
+			e.inflight = make(map[snapshotKey]*snapshotFlight)
 		}
 		f := &snapshotFlight{done: make(chan struct{})}
-		e.inflight[ver] = f
+		e.inflight[key] = f
 		e.flightMu.Unlock()
 
 		func() {
@@ -170,14 +178,14 @@ func (e *Engine) rebuildSnapshotCoalesced(ctx context.Context, st storage.Store,
 				if f.err == nil && f.snap == nil {
 					f.err = errors.New("policy: snapshot build did not complete")
 				}
-				delete(e.inflight, ver)
+				delete(e.inflight, key)
 				close(f.done)
 				e.flightMu.Unlock()
 			}()
 			e.observeSnapshotRebuild()
 			buildCtx, cancel := context.WithTimeout(ctx, snapshotBuildTimeout)
 			defer cancel()
-			f.snap, f.err = e.compileSnapshot(buildCtx, st, ver)
+			f.snap, f.err = e.compileSnapshotForRegistry(buildCtx, st, ver, reservedVersion, prefixes)
 			if err := buildCtx.Err(); err != nil {
 				f.snap, f.err, f.retry = nil, err, ctx.Err() != nil
 			}
@@ -224,7 +232,12 @@ func (e *Engine) InvalidateCache() {
 
 // compileSnapshot instruments the work rather than waiting on a single-flight
 // leader, so coalesced waiters and cache hits generate no duplicate spans.
-func (e *Engine) compileSnapshot(ctx context.Context, st storage.Store, ver int64) (snap *policySnapshot, err error) {
+func (e *Engine) compileSnapshot(ctx context.Context, st storage.Store, ver int64) (*policySnapshot, error) {
+	reservedVersion, prefixes := e.registry.reservedSnapshot()
+	return e.compileSnapshotForRegistry(ctx, st, ver, reservedVersion, prefixes)
+}
+
+func (e *Engine) compileSnapshotForRegistry(ctx context.Context, st storage.Store, ver int64, reservedVersion uint64, prefixes []string) (snap *policySnapshot, err error) {
 	if holder := e.tracer.Load(); holder != nil && holder.tracer != nil {
 		spanCtx, finish := holder.tracer.Start(ctx, "policy.snapshot.rebuild")
 		if spanCtx != nil {
@@ -234,10 +247,15 @@ func (e *Engine) compileSnapshot(ctx context.Context, st storage.Store, ver int6
 			defer func() { finish(err) }()
 		}
 	}
-	return buildCompiledSnapshot(ctx, st, ver, e.registry)
+	return buildCompiledSnapshotForRegistry(ctx, st, ver, reservedVersion, prefixes)
 }
 
 func buildCompiledSnapshot(ctx context.Context, st storage.Store, ver int64, reg *Registry) (*policySnapshot, error) {
+	reservedVersion, prefixes := reg.reservedSnapshot()
+	return buildCompiledSnapshotForRegistry(ctx, st, ver, reservedVersion, prefixes)
+}
+
+func buildCompiledSnapshotForRegistry(ctx context.Context, st storage.Store, ver int64, reservedVersion uint64, prefixes []string) (*policySnapshot, error) {
 	realms, err := st.ListRealms(ctx)
 	if err != nil {
 		return nil, err
@@ -261,23 +279,23 @@ func buildCompiledSnapshot(ctx context.Context, st storage.Store, ver int64, reg
 
 	snap := &policySnapshot{
 		version:                  ver,
-		reservedVersion:          reg.reservedRev(),
-		reservedResourcePrefixes: reg.ReservedResourcePrefixes(),
+		reservedVersion:          reservedVersion,
+		reservedResourcePrefixes: prefixes,
 		realms:                   make(map[string]domainid.Realm, len(realms)),
-		realmBoundaryErr:    make(map[string]error, len(realms)),
-		scopesByID:          make(map[string]authz.ScopeNode, len(scopes)),
-		childrenByParent:    make(map[string][]string, len(scopes)),
-		ancestorsByID:       make(map[string][]authz.ScopeNode, len(scopes)),
-		rolesByID:           make(map[string]compiledRole, len(roles)),
-		groupParents:        make(map[string]map[string]string),
-		accountGroups:       make(map[string]map[string][]string),
-		bindingIdxBySubject: make(map[subjectIndexKey][]int),
-		allBindings:         bindings,
+		realmBoundaryErr:         make(map[string]error, len(realms)),
+		scopesByID:               make(map[string]authz.ScopeNode, len(scopes)),
+		childrenByParent:         make(map[string][]string, len(scopes)),
+		ancestorsByID:            make(map[string][]authz.ScopeNode, len(scopes)),
+		rolesByID:                make(map[string]compiledRole, len(roles)),
+		groupParents:             make(map[string]map[string]string),
+		accountGroups:            make(map[string]map[string][]string),
+		bindingIdxBySubject:      make(map[subjectIndexKey][]int),
+		allBindings:              bindings,
 	}
 	for _, r := range realms {
 		snap.realms[r.ID] = r
 		if !r.System {
-			if bErr := reg.ValidateBusinessBoundary(r.Boundary); bErr != nil {
+			if _, bErr := domain.ValidateBusinessBoundaryWith(r.Boundary, prefixes); bErr != nil {
 				snap.realmBoundaryErr[r.ID] = bErr
 			}
 		}

@@ -18,7 +18,7 @@ import (
 	"time"
 
 	pb "github.com/fastabc/fastiam/api/gen/authzv1"
-	"github.com/fastabc/fastkit/iox"
+	"github.com/fastabc/fastkit/jsonx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -211,12 +211,13 @@ func (c *Client) postJSON(ctx context.Context, route, token string, input, outpu
 	default:
 		return ErrUnavailable
 	}
-	typ, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if typ != "application/json" {
+	typ, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || typ != "application/json" {
 		return ErrUnavailable
 	}
-	data, err = iox.ReadAllMax(resp.Body, maxBytes)
-	if err != nil || json.Unmarshal(data, output) != nil {
+	// Reject ambiguous or malformed authority responses without giving up
+	// compatibility with future, unrecognized fields.
+	if err := jsonx.DecodeOne(resp.Body, maxBytes, output, jsonx.Options{RequireObject: true, DuplicateKeys: jsonx.StructFold}); err != nil {
 		return ErrUnavailable
 	}
 	return nil

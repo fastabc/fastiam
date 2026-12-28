@@ -3,6 +3,7 @@ package coord
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -63,7 +64,9 @@ func (m *Memory) check(ctx context.Context) error {
 	return nil
 }
 
-func validKey(k string) bool { return len(k) > 0 && len(k) <= MaxKeyBytes }
+func validKey(k string) bool {
+	return len(k) > 0 && len(k) <= MaxKeyBytes && !strings.ContainsRune(k, 0)
+}
 
 func (m *Memory) Set(ctx context.Context, namespace, name string, value []byte, ttl time.Duration) error {
 	if !validKey(namespace) || !validKey(name) || ttl <= 0 || len(value) > MaxValueBytes {

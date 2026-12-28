@@ -52,9 +52,9 @@ type Coordinator struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu   sync.Mutex
-	subs map[uint64]struct{}
-	wg   sync.WaitGroup
+	mu        sync.Mutex // gates subscription admission against Close
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 var (
@@ -88,7 +88,6 @@ func New(st objstore.Store, cfg Config) (*Coordinator, error) {
 		maxRetries: retries,
 		ctx:        ctx,
 		cancel:     cancel,
-		subs:       make(map[uint64]struct{}),
 	}, nil
 }
 
@@ -99,11 +98,13 @@ func (c *Coordinator) Revisions() coord.RevisionBroadcaster { return c }
 // Close terminates active revision subscriptions and rejects subsequent calls.
 // It never closes the borrowed objstore.Store. Idempotent.
 func (c *Coordinator) Close() error {
-	if c.closed.Swap(true) {
-		return nil
-	}
-	c.cancel()
-	c.wg.Wait()
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed.Store(true)
+		c.cancel()
+		c.mu.Unlock()
+		c.wg.Wait()
+	})
 	return nil
 }
 
@@ -117,7 +118,9 @@ func (c *Coordinator) check(ctx context.Context) error {
 	return nil
 }
 
-func validKey(k string) bool { return len(k) > 0 && len(k) <= coord.MaxKeyBytes }
+func validKey(k string) bool {
+	return len(k) > 0 && len(k) <= coord.MaxKeyBytes && !strings.ContainsRune(k, 0)
+}
 
 func hashedName(parts ...string) string {
 	h := sha256.New()
@@ -147,6 +150,21 @@ type ephemeralRecord struct {
 	Payload       []byte `json:"val"`
 }
 
+// unixNano requires an exact representation; time.Time.UnixNano is undefined
+// outside the int64 nanosecond range.
+func unixNano(t time.Time) (int64, bool) {
+	n := t.UnixNano()
+	return n, time.Unix(0, n).Equal(t)
+}
+
+func decodeEphemeral(data []byte) (ephemeralRecord, error) {
+	var rec ephemeralRecord
+	if err := json.Unmarshal(data, &rec); err != nil || rec.ExpiresAtNano == 0 || len(rec.Payload) > coord.MaxValueBytes {
+		return ephemeralRecord{}, errors.New("objstorecoord: invalid ephemeral record")
+	}
+	return rec, nil
+}
+
 func (c *Coordinator) Set(ctx context.Context, namespace, key string, value []byte, ttl time.Duration) error {
 	if !validKey(namespace) || !validKey(key) || ttl <= 0 || len(value) > coord.MaxValueBytes {
 		return coord.ErrInvalidInput
@@ -154,8 +172,12 @@ func (c *Coordinator) Set(ctx context.Context, namespace, key string, value []by
 	if err := c.check(ctx); err != nil {
 		return err
 	}
+	exp, ok := unixNano(c.nowFn().UTC().Add(ttl))
+	if !ok || exp == 0 {
+		return coord.ErrInvalidInput
+	}
 	raw, err := json.Marshal(ephemeralRecord{
-		ExpiresAtNano: c.nowFn().UTC().Add(ttl).UnixNano(),
+		ExpiresAtNano: exp,
 		Payload:       slices.Clone(value),
 	})
 	if err != nil {
@@ -187,6 +209,10 @@ func (c *Coordinator) GetAndDelete(ctx context.Context, namespace, key string) (
 		if err != nil {
 			return nil, false, err
 		}
+		rec, err := decodeEphemeral(obj.Data)
+		if err != nil {
+			return nil, false, err
+		}
 		// Exact-revision CAS delete ensures at most one replica wins consumption.
 		_, delErr := c.st.Apply(ctx, []objstore.Change{{
 			Object: objstore.Object{Key: k, Revision: obj.Revision},
@@ -201,16 +227,12 @@ func (c *Coordinator) GetAndDelete(ctx context.Context, namespace, key string) (
 		if delErr != nil {
 			return nil, false, delErr
 		}
-		var rec ephemeralRecord
-		if err := json.Unmarshal(obj.Data, &rec); err != nil {
-			return nil, false, nil
-		}
 		if !c.nowFn().UTC().Before(time.Unix(0, rec.ExpiresAtNano).UTC()) {
 			return nil, false, nil
 		}
 		return slices.Clone(rec.Payload), true, nil
 	}
-	return nil, false, nil
+	return nil, false, objstore.ErrConflict
 }
 
 // PruneExpired removes up to limit expired ephemeral and limiter records using
@@ -222,7 +244,7 @@ func (c *Coordinator) PruneExpired(ctx context.Context, limit int) (int, error) 
 	if limit <= 0 {
 		limit = 256
 	}
-	nowNano := c.nowFn().UTC().UnixNano()
+	now := c.nowFn().UTC()
 	pruned := 0
 	for _, kind := range []string{kindEphemeral, kindLimiter} {
 		if pruned >= limit {
@@ -236,24 +258,29 @@ func (c *Coordinator) PruneExpired(ctx context.Context, limit int) (int, error) 
 			if pruned >= limit {
 				break
 			}
-			var expNano int64
-			if kind == kindEphemeral {
-				var rec ephemeralRecord
-				if json.Unmarshal(obj.Data, &rec) == nil {
-					expNano = rec.ExpiresAtNano
-				}
-			} else {
-				var b limiterBucket
-				if json.Unmarshal(obj.Data, &b) == nil {
-					expNano = b.StartNano + b.WindowNano
-				}
+			if err := c.check(ctx); err != nil {
+				return pruned, err
 			}
-			if expNano == 0 || nowNano < expNano {
+			var expiry time.Time
+			if kind == kindEphemeral {
+				rec, err := decodeEphemeral(obj.Data)
+				if err != nil {
+					return pruned, err
+				}
+				expiry = time.Unix(0, rec.ExpiresAtNano)
+			} else {
+				_, end, err := decodeLimiter(obj.Data)
+				if err != nil {
+					return pruned, err
+				}
+				expiry = end
+			}
+			if now.Before(expiry) {
 				continue
 			}
 			if err := c.st.DeleteIfRevision(ctx, obj.Key, obj.Revision); err == nil {
 				pruned++
-			} else if !errors.Is(err, objstore.ErrConflict) && !errors.Is(err, objstore.ErrNotFound) {
+			} else if objstore.IsFenceRejected(err) || (!errors.Is(err, objstore.ErrConflict) && !errors.Is(err, objstore.ErrNotFound)) {
 				return pruned, err
 			}
 		}

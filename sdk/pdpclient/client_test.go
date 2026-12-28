@@ -369,3 +369,45 @@ func TestHTTPResponseRequiresExplicitRevision(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPResponseContractRejectsAmbiguity(t *testing.T) {
+	pki := makeTestPKI(t)
+	const valid = `{"decision":"DECISION_DENY","decision_id":"d1","evaluated_revision":5,"future_field":true}`
+	for _, tc := range []struct {
+		name, body, contentType string
+		batch, accept           bool
+	}{
+		{name: "forward field", body: valid, contentType: "application/json", accept: true},
+		{name: "duplicate response field", body: `{"decision":"DECISION_DENY","decision_id":"d1","decision_id":"d1","evaluated_revision":5}`, contentType: "application/json"},
+		{name: "ambiguous field spelling", body: `{"decision":"DECISION_DENY","decision_id":"d1","Decision_ID":"d1","evaluated_revision":5}`, contentType: "application/json"},
+		{name: "nested duplicate", body: `{"results":[{"decision":"DECISION_DENY","decision_id":"d1","evaluated_revision":5,"evaluated_revision":5}]}`, contentType: "application/json", batch: true},
+		{name: "malformed content type", body: valid, contentType: "application/json; broken"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pki.serverCert}, ClientCAs: pki.roots, ClientAuth: tls.RequireAndVerifyClientCert}
+			srv.StartTLS()
+			defer srv.Close()
+			client, err := New(Options{Transport: TransportHTTP, Endpoint: srv.URL, Roots: pki.roots, Certificate: pki.clientCert})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			q := &pb.CheckRequest{ScopeId: "root", Permission: "app:doc.read", AtLeastRevision: 5}
+			if tc.batch {
+				_, err = client.BatchCheck(t.Context(), "test.token", []*pb.CheckRequest{q})
+			} else {
+				_, err = client.Check(t.Context(), "test.token", q)
+			}
+			if tc.accept && err != nil {
+				t.Fatal(err)
+			}
+			if !tc.accept && !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("ambiguous response must be unavailable; got %v", err)
+			}
+		})
+	}
+}

@@ -17,6 +17,18 @@ type limiterBucket struct {
 	Count      int   `json:"cnt"`
 }
 
+func decodeLimiter(data []byte) (limiterBucket, time.Time, error) {
+	var b limiterBucket
+	if err := json.Unmarshal(data, &b); err != nil || b.WindowNano <= 0 || b.Limit <= 0 || b.Count <= 0 || b.Count > b.Limit {
+		return limiterBucket{}, time.Time{}, errors.New("objstorecoord: invalid limiter record")
+	}
+	end := time.Unix(0, b.StartNano).Add(time.Duration(b.WindowNano))
+	if exp, ok := unixNano(end); !ok || exp == 0 {
+		return limiterBucket{}, time.Time{}, errors.New("objstorecoord: invalid limiter expiry")
+	}
+	return b, end, nil
+}
+
 func (c *Coordinator) Take(ctx context.Context, key string, limit int, window time.Duration) (bool, time.Duration, error) {
 	if !validKey(key) || limit <= 0 || window <= 0 {
 		return false, 0, coord.ErrInvalidInput
@@ -30,21 +42,30 @@ func (c *Coordinator) Take(ctx context.Context, key string, limit int, window ti
 			return false, 0, err
 		}
 		now := c.nowFn().UTC()
+		startNano, ok := unixNano(now)
+		if !ok {
+			return false, 0, coord.ErrInvalidInput
+		}
+		if exp, ok := unixNano(now.Add(window)); !ok || exp == 0 {
+			return false, 0, coord.ErrInvalidInput
+		}
 		var curRev int64
 		var bucket limiterBucket
+		var winEnd time.Time
 		exists := false
 
 		obj, err := c.st.Get(ctx, k)
 		if err == nil {
 			curRev = obj.Revision
-			if json.Unmarshal(obj.Data, &bucket) == nil {
-				exists = true
+			bucket, winEnd, err = decodeLimiter(obj.Data)
+			if err != nil {
+				return false, 0, err
 			}
+			exists = true
 		} else if !errors.Is(err, objstore.ErrNotFound) {
 			return false, 0, err
 		}
 
-		winEnd := time.Unix(0, bucket.StartNano).UTC().Add(time.Duration(bucket.WindowNano))
 		active := exists && now.Before(winEnd) && time.Duration(bucket.WindowNano) == window && bucket.Limit == limit
 		if active && bucket.Count >= limit {
 			retryAfter := winEnd.Sub(now)
@@ -57,7 +78,7 @@ func (c *Coordinator) Take(ctx context.Context, key string, limit int, window ti
 		next := bucket
 		if !active {
 			next = limiterBucket{
-				StartNano:  now.UnixNano(),
+				StartNano:  startNano,
 				WindowNano: int64(window),
 				Limit:      limit,
 				Count:      1,
@@ -101,6 +122,14 @@ type revisionRecord struct {
 	Revision int64 `json:"rev"`
 }
 
+func decodeRevision(data []byte) (int64, error) {
+	var rec revisionRecord
+	if err := json.Unmarshal(data, &rec); err != nil || rec.Revision <= 0 {
+		return 0, errors.New("objstorecoord: invalid revision record")
+	}
+	return rec.Revision, nil
+}
+
 func (c *Coordinator) PublishRevision(ctx context.Context, channel coord.RevisionChannel, rev int64) error {
 	if !channel.Valid() || rev <= 0 {
 		return coord.ErrInvalidInput
@@ -118,9 +147,9 @@ func (c *Coordinator) PublishRevision(ctx context.Context, channel coord.Revisio
 		obj, err := c.st.Get(ctx, k)
 		if err == nil {
 			curObjRev = obj.Revision
-			var rec revisionRecord
-			if json.Unmarshal(obj.Data, &rec) == nil {
-				curVal = rec.Revision
+			curVal, err = decodeRevision(obj.Data)
+			if err != nil {
+				return err
 			}
 		} else if !errors.Is(err, objstore.ErrNotFound) {
 			return err
@@ -150,45 +179,23 @@ func (c *Coordinator) SubscribeRevisions(ctx context.Context, channel coord.Revi
 	if !channel.Valid() {
 		return nil, coord.ErrInvalidInput
 	}
-	if err := c.check(ctx); err != nil {
-		return nil, err
-	}
-	target := c.revisionKey(channel)
-	r := objstore.Range{Scope: target.Scope, Kind: target.Kind, NamePrefix: target.Name}
 
-	view, err := c.st.View(ctx, []objstore.Range{r})
-	if err != nil {
+	// Register before touching the backend. Close cannot return while an
+	// admitted subscription is opening, nor race Wait with a later Add.
+	c.mu.Lock()
+	if err := c.check(ctx); err != nil {
+		c.mu.Unlock()
 		return nil, err
 	}
-	var initial int64
-	for _, obj := range view.Objects[r] {
-		if obj.Key == target {
-			var rec revisionRecord
-			if json.Unmarshal(obj.Data, &rec) == nil && rec.Revision > initial {
-				initial = rec.Revision
-			}
-		}
-	}
+	c.wg.Add(1)
+	c.mu.Unlock()
 
 	subCtx, cancel := context.WithCancel(ctx)
 	stopParent := context.AfterFunc(c.ctx, cancel)
-
-	watchCh, err := objstore.WatchFrom(subCtx, c.st, view.Revision, r)
-	if errors.Is(err, errors.ErrUnsupported) {
-		watchCh, err = c.st.Watch(subCtx, r)
-	}
-	if err != nil {
-		stopParent()
-		cancel()
-		return nil, err
-	}
-
 	out := make(chan int64, 1)
-	if initial > 0 {
-		out <- initial
-	}
-
-	c.wg.Add(1)
+	ready := make(chan error, 1)
+	target := c.revisionKey(channel)
+	r := objstore.Range{Scope: target.Scope, Kind: target.Kind, NamePrefix: target.Name}
 	go func() {
 		defer func() {
 			stopParent()
@@ -196,7 +203,16 @@ func (c *Coordinator) SubscribeRevisions(ctx context.Context, channel coord.Revi
 			close(out)
 			c.wg.Done()
 		}()
-		last := initial
+		// Keep Subscribe's synchronous initialization error contract, but
+		// allow Follow to reconnect with backoff after a successful baseline.
+		initialized := false
+		signalReady := func(err error) {
+			if !initialized {
+				initialized = true
+				ready <- err
+			}
+		}
+		var last int64
 		push := func(v int64) {
 			if v <= last {
 				return
@@ -208,49 +224,52 @@ func (c *Coordinator) SubscribeRevisions(ctx context.Context, channel coord.Revi
 			}
 			out <- v
 		}
-		for {
-			select {
-			case <-subCtx.Done():
-				return
-			case batch, ok := <-watchCh:
-				if !ok {
-					// Watch history compacted or stream reset: resync current value once and resubscribe.
-					if subCtx.Err() != nil || c.closed.Load() {
-						return
+		err := objstore.Follow(subCtx, c.st, objstore.FollowOptions{
+			Ranges: []objstore.Range{r},
+			OnReset: func(_ context.Context, view objstore.View) error {
+				for _, obj := range view.Objects[r] {
+					if obj.Key != target {
+						continue
 					}
-					v2, rErr := c.st.View(subCtx, []objstore.Range{r})
-					if rErr != nil {
-						return
+					rev, err := decodeRevision(obj.Data)
+					if err != nil {
+						return err
 					}
-					for _, obj := range v2.Objects[r] {
-						if obj.Key == target {
-							var rec revisionRecord
-							if json.Unmarshal(obj.Data, &rec) == nil {
-								push(rec.Revision)
-							}
-						}
-					}
-					nextCh, wErr := objstore.WatchFrom(subCtx, c.st, v2.Revision, r)
-					if errors.Is(wErr, errors.ErrUnsupported) {
-						nextCh, wErr = c.st.Watch(subCtx, r)
-					}
-					if wErr != nil {
-						return
-					}
-					watchCh = nextCh
-					continue
+					push(rev)
 				}
+				signalReady(nil)
+				return nil
+			},
+			OnBatch: func(_ context.Context, batch objstore.RevisionBatch) error {
 				for _, ev := range batch.Events {
 					if ev.Type != objstore.EventPut || ev.Object.Key != target {
 						continue
 					}
-					var rec revisionRecord
-					if json.Unmarshal(ev.Object.Data, &rec) == nil {
-						push(rec.Revision)
+					rev, err := decodeRevision(ev.Object.Data)
+					if err != nil {
+						return err
 					}
+					push(rev)
 				}
-			}
-		}
+				return nil
+			},
+			OnDisconnect: func(err error) {
+				if !initialized {
+					signalReady(err)
+					cancel()
+				}
+			},
+		})
+		signalReady(err)
 	}()
+	initErr := <-ready
+	if err := c.check(ctx); err != nil {
+		cancel()
+		return nil, err
+	}
+	if initErr != nil {
+		cancel()
+		return nil, initErr
+	}
 	return out, nil
 }

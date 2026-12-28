@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastabc/fastiam/pdp/decision"
 	pb "github.com/fastabc/fastiam/api/gen/authzv1"
+	"github.com/fastabc/fastiam/pdp/decision"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -31,16 +31,28 @@ type Server struct{ server *grpc.Server }
 
 type options struct {
 	trustedDomains []string
+	invalid        bool
 }
 
 // Option configures Server construction.
 type Option func(*options)
 
 // WithTrustedDomains restricts accepted SPIFFE workload trust domains.
+// Omit the option to rely on CA and workload registration checks alone;
+// an explicitly provided allowlist must be nonempty and valid.
 func WithTrustedDomains(domains ...string) Option {
+	domains = slices.Clone(domains)
 	return func(o *options) {
+		if len(domains) == 0 {
+			o.invalid = true
+		}
 		for _, d := range domains {
-			if clean := strings.ToLower(strings.TrimSpace(d)); clean != "" && !slices.Contains(o.trustedDomains, clean) {
+			clean := strings.ToLower(strings.TrimSpace(d))
+			if strings.ContainsAny(clean, "/:?#@") || !decision.ValidWorkloadURI("spiffe://"+clean+"/workload") {
+				o.invalid = true
+				continue
+			}
+			if !slices.Contains(o.trustedDomains, clean) {
 				o.trustedDomains = append(o.trustedDomains, clean)
 			}
 		}
@@ -63,6 +75,9 @@ func New(svc decision.Decider, cert tls.Certificate, clients *x509.CertPool, opt
 		if opt != nil {
 			opt(&o)
 		}
+	}
+	if o.invalid {
+		return nil, decision.ErrInvalid
 	}
 	cfg := &tls.Config{
 		Certificates: []tls.Certificate{cert},
@@ -94,7 +109,7 @@ func New(svc decision.Decider, cert tls.Certificate, clients *x509.CertPool, opt
 
 // Serve accepts connections from a pre-bound loopback, RFC1918/ULA private, or RFC 6598 CGNAT TCP listener.
 func (s *Server) Serve(l *net.TCPListener) error {
-	if l == nil {
+	if s == nil || s.server == nil || l == nil {
 		return decision.ErrInvalid
 	}
 	addr, ok := l.Addr().(*net.TCPAddr)
@@ -112,8 +127,16 @@ func (s *Server) Serve(l *net.TCPListener) error {
 	return s.server.Serve(l)
 }
 
-func (s *Server) GracefulStop() { s.server.GracefulStop() }
-func (s *Server) Stop()         { s.server.Stop() }
+func (s *Server) GracefulStop() {
+	if s != nil && s.server != nil {
+		s.server.GracefulStop()
+	}
+}
+func (s *Server) Stop() {
+	if s != nil && s.server != nil {
+		s.server.Stop()
+	}
+}
 
 func rpcError(err error) error {
 	switch {
@@ -168,6 +191,7 @@ func (a *adapter) BatchCheck(ctx context.Context, b *pb.BatchCheckRequest) (*pb.
 		return nil, rpcError(decision.ErrInvalid)
 	}
 	checks := make([]decision.CheckInput, len(b.Checks))
+	var floor int64
 	for i, q := range b.Checks {
 		if q == nil {
 			return nil, rpcError(decision.ErrInvalid)
@@ -180,8 +204,18 @@ func (a *adapter) BatchCheck(ctx context.Context, b *pb.BatchCheckRequest) (*pb.
 			ResourceAttributes: q.ResourceAttributes,
 			AtLeastRevision:    q.AtLeastRevision,
 		}
+		if !checks[i].Valid() {
+			return nil, rpcError(decision.ErrInvalid)
+		}
+		floor = max(floor, q.AtLeastRevision)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, rpcError(err)
 	}
 	out, err := a.service.BatchCheck(ctx, uri, token, checks)
+	if cause := ctx.Err(); cause != nil {
+		return nil, rpcError(cause)
+	}
 	if err != nil {
 		return nil, rpcError(err)
 	}
@@ -190,6 +224,12 @@ func (a *adapter) BatchCheck(ctx context.Context, b *pb.BatchCheckRequest) (*pb.
 	}
 	results := make([]*pb.CheckResponse, len(out))
 	for i, d := range out {
+		// A host may inject an alternative Decider. The transport must still
+		// uphold the wire contract instead of relaying incomplete results.
+		if d.EvaluatedRevision < floor || d.EvaluatedRevision != out[0].EvaluatedRevision ||
+			d.DecisionID == "" || len(d.DecisionID) > 128 || strings.ContainsAny(d.DecisionID, "\r\n") {
+			return nil, rpcError(decision.ErrUnavailable)
+		}
 		var verdict pb.Decision
 		switch d.Decision {
 		case decision.Allow:

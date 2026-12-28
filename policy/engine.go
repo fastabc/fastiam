@@ -82,7 +82,7 @@ type Engine struct {
 	constraints atomic.Pointer[map[string]ResourceConstraint]
 
 	flightMu sync.Mutex
-	inflight map[int64]*snapshotFlight
+	inflight map[snapshotKey]*snapshotFlight
 }
 
 func (e *Engine) nowTime() time.Time {
@@ -345,10 +345,14 @@ func (e *Engine) evaluateBatch(ctx context.Context, tx storage.Store, committed,
 	}
 	out := make([]authz.PolicyDecision, len(reqs))
 	accounts := make(map[accountCacheKey]*domainid.Account)
+	batchNow := e.nowTime()
 	for i, req := range reqs {
 		if err := ctx.Err(); err != nil {
 			e.observeEvaluation("error", cacheState)
 			return nil, 0, err
+		}
+		if req.Now.IsZero() {
+			req.Now = batchNow
 		}
 		dec, err := e.evaluateWithSnapshot(ctx, tx, snap, req, nil, accounts, wantTrace, wantTrace)
 		e.observeDecision(dec, err, cacheState)

@@ -16,8 +16,11 @@ FASTRELEASE_POLICY_PATH ?= tools/release-policy.json
 FASTRELEASE_POLICY_REF ?=
 FASTRELEASE_VERSION ?= $(VERSION)
 FASTRELEASE_BASE ?=
-FASTRELEASE_BASE_VERSION ?= v0.3.1
 FASTRELEASE_API_VERSION ?= $(VERSION)
+FASTRELEASE_BASE_VERSION ?= v0.3.5
+# The one-time migration still compares against the previous published cohort;
+# never compare the v0.3.5 candidate against itself.
+FASTRELEASE_API_COMPARE_BASE = $(if $(and $(filter v0.3.5,$(FASTRELEASE_API_VERSION)),$(filter v0.3.5,$(FASTRELEASE_BASE_VERSION))),v0.3.1,$(FASTRELEASE_BASE_VERSION))
 FASTRELEASE_API_GO ?= $(GO)
 FASTRELEASE_APIDIFF ?=
 FASTRELEASE_EVIDENCE ?=
@@ -121,12 +124,12 @@ fastrelease-api-check:
 	if [ "$(API_PREFETCH)" = "1" ]; then \
 		GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" prefetch --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
 			$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
-			--base "$(FASTRELEASE_BASE_VERSION)" $(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--target all) \
+			--base "$(FASTRELEASE_API_COMPARE_BASE)" $(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--target all) \
 			--network --go "$(FASTRELEASE_API_GO)"; \
 	fi; \
-	GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" api-check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
+	GOWORK=off GOTOOLCHAIN=local "$(PYTHON)" -B tools/reviewed_api.py "$(FASTRELEASE)" api-check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
 		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
-		--base "$(FASTRELEASE_BASE_VERSION)" --version "$(FASTRELEASE_API_VERSION)" \
+		--base "$(FASTRELEASE_API_COMPARE_BASE)" --version "$(FASTRELEASE_API_VERSION)" \
 		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)") \
 		$(if $(filter-out 0,$(API_JOBS)),--jobs "$(API_JOBS)") \
 		$(if $(filter 1,$(API_SKIP_PIN_ONLY)),--skip-pin-only) \

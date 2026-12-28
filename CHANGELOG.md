@@ -2,7 +2,7 @@
 
 All notable changes to `fastiam` are documented in this file.
 
-## [v0.3.5] (candidate)
+## [v0.3.5]
 
 ### SDK and dependencies
 
@@ -32,6 +32,30 @@ All notable changes to `fastiam` are documented in this file.
   watch-backed revision broadcasts so shared-objstore HA deployments do not
   require a separate Redis cluster. Preserve `objstore.ErrFenceRejected` across
   `store/kv.ObjectStoreBackend` and map fenced write loss to HTTP 503.
+
+
+### Review and reliability
+
+- Validate the new API baseline against the complete v0.3.1 cohort. Keep the
+  explicitly reviewed root migration and additions, preserve handler
+  comparability, and reject unexpected changes in any of the seven modules.
+- Align audit actor attribution with identity and realm; separate concurrent
+  policy snapshot builds by both policy and registry generation. Use the
+  configured clock consistently for batched PDP decisions.
+- Tighten authentication startup, logout error propagation, authoritative
+  realm reads, and password encoding validation. Harden HTTP and gRPC PDP
+  response boundaries, trust-domain configuration, shadow observation
+  lifecycle, and cancellation semantics.
+- Reuse FastKit watch recovery for object-store coordination, preserve fencing
+  errors, and close subscription/transaction cancellation gaps. Keep nested
+  transaction revision results consistent and bound storage watch lifetimes.
+- Make every non-empty KV mutation participate in a separate namespace-wide
+  transaction generation for strict cross-instance isolation. Upgrade all
+  namespace writers together; do not mix older and new writers.
+- Pin the GORM graph to the latest Go 1.25-compatible fixed x/text v0.41.0;
+  retain isolated SQL drivers and separate native Go-floor regression gates.
+- Recheck the native FastUI identity/admin contract and actual HTTPS browser
+  flows; no standalone UI or additional production dependency is introduced.
 
 ## [v0.3.1]
 

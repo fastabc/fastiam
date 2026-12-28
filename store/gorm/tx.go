@@ -146,10 +146,14 @@ func (s *Store) WithSnapshot(ctx context.Context, fn func(store.Store) error) er
 	}
 	// Reuse the transaction's snapshot, not its ability to write.
 	if s.transaction {
-		if !s.writeTx {
-			return fn(s)
+		view := s
+		if s.writeTx {
+			view = s.snapshotView(ctx, s.db)
 		}
-		return fn(s.snapshotView(ctx, s.db))
+		if err := fn(view); err != nil {
+			return err
+		}
+		return ctx.Err()
 	}
 	if s.dialect == TiDB {
 		return s.tidbSnapshot(ctx, fn)
@@ -212,7 +216,12 @@ func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (i
 		} else {
 			tx.markPolicyDirty()
 		}
-		return fn(st)
+		if err := fn(st); err != nil {
+			return err
+		}
+		// Nested policy transactions may also advance the revision.
+		rev, err = tx.PolicyVersion(ctx)
+		return err
 	}
 	var err error
 	if s.dialect == SQLite && !s.transaction {

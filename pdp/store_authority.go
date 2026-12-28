@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"time"
 
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
@@ -155,7 +154,6 @@ func (a *storeAuthority) Evaluate(ctx context.Context, clientURI, token string, 
 		}
 		principal.ClientID = client.ID
 
-		now := time.Now().UTC()
 		reqs := make([]authz.PolicyRequest, len(checks))
 		for i, q := range checks {
 			target := authz.EvalTarget{ScopeID: q.ScopeID}
@@ -170,7 +168,6 @@ func (a *storeAuthority) Evaluate(ctx context.Context, clientURI, token string, 
 				Principal:  principal,
 				Target:     target,
 				Permission: q.Permission,
-				Now:        now,
 			}
 		}
 

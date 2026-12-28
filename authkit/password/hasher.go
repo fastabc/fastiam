@@ -24,6 +24,8 @@ const (
 
 	pbkdf2Scheme   = "pbkdf2_sha256"
 	pbkdf2SaltSize = 16
+	// Canonical encoding of the maximum work factor and fixed-size salt/key.
+	maxPBKDF2EncodedLen = len(pbkdf2Scheme) + 3 + 7 + (pbkdf2SaltSize*8+5)/6 + (sha256.Size*8+5)/6
 )
 
 // ErrInvalidIterations is returned when PBKDF2Hasher is configured outside [MinPBKDF2Iterations, MaxPBKDF2Iterations].
@@ -114,7 +116,9 @@ func (h PBKDF2Hasher) NeedsRehash(encoded string) bool {
 	if err != nil {
 		return true
 	}
-	iters, _, _, ok := parsePBKDF2Hash(encoded)
+	iters, salt, dk, ok := parsePBKDF2Hash(encoded)
+	defer clear(salt)
+	defer clear(dk)
 	if !ok {
 		return true
 	}
@@ -122,6 +126,9 @@ func (h PBKDF2Hasher) NeedsRehash(encoded string) bool {
 }
 
 func parsePBKDF2Hash(encoded string) (iters int, salt, dk []byte, ok bool) {
+	if len(encoded) > maxPBKDF2EncodedLen {
+		return 0, nil, nil, false
+	}
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 4 || parts[0] != pbkdf2Scheme {
 		return 0, nil, nil, false
@@ -133,12 +140,19 @@ func parsePBKDF2Hash(encoded string) (iters int, salt, dk []byte, ok bool) {
 	if parsedIters < MinPBKDF2Iterations || parsedIters > MaxPBKDF2Iterations {
 		return 0, nil, nil, false
 	}
-	salt, err = base64.RawStdEncoding.DecodeString(parts[2])
-	if err != nil || len(salt) != pbkdf2SaltSize {
+	encoding := base64.RawStdEncoding.Strict()
+	if len(parts[2]) != encoding.EncodedLen(pbkdf2SaltSize) || len(parts[3]) != encoding.EncodedLen(sha256.Size) {
 		return 0, nil, nil, false
 	}
-	dk, err = base64.RawStdEncoding.DecodeString(parts[3])
+	salt, err = encoding.DecodeString(parts[2])
+	if err != nil || len(salt) != pbkdf2SaltSize {
+		clear(salt)
+		return 0, nil, nil, false
+	}
+	dk, err = encoding.DecodeString(parts[3])
 	if err != nil || len(dk) != sha256.Size {
+		clear(salt)
+		clear(dk)
 		return 0, nil, nil, false
 	}
 	return parsedIters, salt, dk, true

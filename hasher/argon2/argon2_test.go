@@ -41,12 +41,15 @@ func TestArgon2PHCAndCompositeHasher(t *testing.T) {
 	if _, err := nilHasher.Hash("pw"); !errors.Is(err, ErrInvalidParams) {
 		t.Fatalf("nil Hasher.Hash = %v, want ErrInvalidParams", err)
 	}
-	if nilHasher.Verify("pw", hash) {
+	if nilHasher.Verify("Str0ng!Password", hash) {
 		t.Fatal("nil Hasher.Verify must return false")
 	}
 	zeroHasher := &Hasher{}
 	if _, err := zeroHasher.Hash("pw"); !errors.Is(err, ErrInvalidParams) {
 		t.Fatalf("zero Hasher.Hash = %v, want ErrInvalidParams", err)
+	}
+	if zeroHasher.Verify("Str0ng!Password", hash) {
+		t.Fatal("zero Hasher.Verify must return false")
 	}
 	if !zeroHasher.NeedsRehash(hash) {
 		t.Fatal("zero Hasher.NeedsRehash must return true")
@@ -106,5 +109,34 @@ func TestArgon2PHCAndCompositeHasher(t *testing.T) {
 	comp.RehashOnLogin = true
 	if !comp.ShouldRehashOnLogin(legacyHash) {
 		t.Fatal("RehashOnLogin=true should upgrade legacy PBKDF2 hash")
+	}
+}
+
+// Exercise parsing directly so an unrelated password mismatch cannot conceal
+// acceptance of noncanonical or oversized persisted credential encodings.
+func TestPHCParserBoundsAndCanonicalFormat(t *testing.T) {
+	h, err := New(Params{Memory: minMemoryKiB, Time: 1, Threads: 1, SaltLen: maxSaltLen, KeyLen: maxKeyLen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := h.Hash("SyntheticCredential!1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, ok := parsePHC(raw); !ok {
+		t.Fatal("canonical digest rejected")
+	}
+	for _, bad := range []string{
+		strings.Replace(raw, "m=8192", "m=08192", 1),
+		strings.Replace(raw, "m=8192,t=1,p=1", "t=1,m=8192,p=1", 1),
+		strings.Replace(raw, "v=19", "v=019", 1),
+	} {
+		if _, _, _, ok := parsePHC(bad); ok {
+			t.Fatal("noncanonical digest accepted")
+		}
+	}
+	large := strings.Repeat("x", 4096)
+	if n := testing.AllocsPerRun(20, func() { _, _, _, _ = parsePHC(large) }); n != 0 {
+		t.Fatalf("oversized digest allocated %v times", n)
 	}
 }

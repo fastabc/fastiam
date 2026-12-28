@@ -20,6 +20,9 @@ import (
 	"github.com/fastabc/fastiam/store/memory"
 )
 
+// A consumer can still use a Handler value as a map key on the v0.3 API.
+var _ map[httpid.Handler]struct{}
+
 func TestIdentityHandlerLoginMeSessionTokenFlow(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()

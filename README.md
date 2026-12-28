@@ -222,8 +222,10 @@ are unavailable).
   external backends consult authority even for ordinary reads.
   Authentication-critical reads, snapshots and transaction/fence checks
   never use an asynchronous mirror for authorization. Commits use
-  atomic compare-and-set (CAS) on affected keys and the policy revision
-  where applicable. A distributed backend must supply authoritative reads,
+  atomic compare-and-set (CAS) on affected keys and a namespace-wide transaction
+  generation, plus the policy revision where applicable. The transaction
+  generation serializes mutations across independent Store instances without
+  conflating storage writes with policy changes. A distributed backend must supply authoritative reads,
   consistent List snapshots and atomic key-set CAS; Watch notifications alone
   do not establish current authorization.
 - **FastKit object store:** [attach a memory, file or etcd store](docs/object-store.md) using an explicit physical namespace. Shared storage alone does not share one-time proofs across replicas.

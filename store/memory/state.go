@@ -4,11 +4,11 @@ package memory
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/internal/memstate"
+	"github.com/fastabc/fastkit/syncx"
 )
 
 // Store implements store.Store in memory with full transactional rollback and snapshot isolation.
@@ -22,15 +22,15 @@ type Store struct {
 }
 
 type rootState struct {
-	writeMu sync.Mutex
-	cur     atomic.Pointer[memstate.State]
+	writer syncx.Gate
+	cur    atomic.Pointer[memstate.State]
 }
 
 var _ store.Store = (*Store)(nil)
 
 // New creates an empty transactional in-memory store seeded with root scope and PolicyVersion=1.
 func New() *Store {
-	rs := &rootState{}
+	rs := &rootState{writer: syncx.NewGate()}
 	init := memstate.New()
 	init.Freeze()
 	rs.cur.Store(init)
@@ -77,8 +77,10 @@ func (s *Store) mutate(ctx context.Context, dirtyPolicy bool, fn func(*memstate.
 		}
 		return nil
 	}
-	s.root.writeMu.Lock()
-	defer s.root.writeMu.Unlock()
+	if err := s.root.writer.Acquire(ctx); err != nil {
+		return err
+	}
+	defer s.root.writer.Release()
 	draft := s.root.cur.Load().CloneShallow()
 	if err := fn(draft); err != nil {
 		return err

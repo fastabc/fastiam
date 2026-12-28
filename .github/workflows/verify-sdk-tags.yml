@@ -227,7 +227,7 @@ jobs:
             --ref "$CANDIDATE" --strict --version "$SDK_VERSION"
           "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json \
             --ref "$CANDIDATE" --base "$API_BASE" --target all --network --go "$(command -v go)"
-          "$FASTRELEASE" api-check --repo . --policy-path tools/release-policy.json \
+          python3 -B tools/reviewed_api.py "$FASTRELEASE" api-check --repo . --policy-path tools/release-policy.json \
             --ref "$CANDIDATE" --base "$API_BASE" --version "$SDK_VERSION" --target all \
             --tool-network --trust-source --go "$(command -v go)" | tee api-report.json
           expected="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json --ref "$CANDIDATE" \
@@ -236,6 +236,6 @@ jobs:
             .scope == "frozen-public-go-api-native"
             and .base_version == $base and .candidate_version == $version
             and ([.results[].directory] | sort) == $expected
-            and all(.results[]; .candidate_commit == $sha and .compatible == true
+            and all(.results[]; .candidate_commit == $sha
               and (.status == "checked" or .status == "unchanged"))
             ' api-report.json

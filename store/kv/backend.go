@@ -67,8 +67,10 @@ type MemoryBackend struct {
 }
 
 type watchSub struct {
-	prefix string
-	ch     chan WatchEvent
+	prefix       string
+	afterVersion int64
+	ch           chan WatchEvent
+	stop         func() bool
 }
 
 var _ Backend = (*MemoryBackend)(nil)
@@ -89,8 +91,7 @@ func (b *MemoryBackend) Close() error {
 	}
 	b.closed = true
 	for sub := range b.subs {
-		delete(b.subs, sub)
-		close(sub.ch)
+		b.removeSubLocked(sub)
 	}
 	return nil
 }
@@ -143,8 +144,17 @@ func (b *MemoryBackend) deleteLocked(key string) {
 }
 
 func (b *MemoryBackend) CommitCAS(ctx context.Context, prefix string, expected map[string]int64, changes map[string][]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.closed {
+		return domain.ErrConflict
+	}
 	for key, wantVer := range expected {
 		if !strings.HasPrefix(key, prefix) {
 			return domain.ErrInvalid
@@ -167,6 +177,9 @@ func (b *MemoryBackend) CommitCAS(ctx context.Context, prefix string, expected m
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, key := range keys {
 		value := changes[key]
 		if value != nil {
@@ -183,6 +196,10 @@ func (b *MemoryBackend) Watch(ctx context.Context, prefix string, afterVersion i
 		return nil, err
 	}
 	b.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		b.mu.Unlock()
+		return nil, err
+	}
 	if b.closed {
 		b.mu.Unlock()
 		ch := make(chan WatchEvent)
@@ -197,7 +214,7 @@ func (b *MemoryBackend) Watch(ctx context.Context, prefix string, afterVersion i
 		close(ch)
 		return ch, nil
 	}
-	sub := &watchSub{prefix: prefix, ch: make(chan WatchEvent, max(64, len(b.history)))}
+	sub := &watchSub{prefix: prefix, afterVersion: afterVersion, ch: make(chan WatchEvent, max(64, len(b.history)))}
 	for _, ev := range b.history {
 		if ev.Entry.Version > afterVersion && strings.HasPrefix(ev.Entry.Key, prefix) {
 			cp := ev
@@ -206,18 +223,22 @@ func (b *MemoryBackend) Watch(ctx context.Context, prefix string, afterVersion i
 		}
 	}
 	b.subs[sub] = struct{}{}
-	b.mu.Unlock()
-
-	go func() {
-		<-ctx.Done()
+	sub.stop = context.AfterFunc(ctx, func() {
 		b.mu.Lock()
-		if _, ok := b.subs[sub]; ok {
-			delete(b.subs, sub)
-			close(sub.ch)
-		}
+		b.removeSubLocked(sub)
 		b.mu.Unlock()
-	}()
+	})
+	b.mu.Unlock()
 	return sub.ch, nil
+}
+
+func (b *MemoryBackend) removeSubLocked(sub *watchSub) {
+	if _, ok := b.subs[sub]; !ok {
+		return
+	}
+	delete(b.subs, sub)
+	sub.stop()
+	close(sub.ch)
 }
 
 func (b *MemoryBackend) appendHistoryAndBroadcastLocked(ev WatchEvent) {
@@ -229,7 +250,7 @@ func (b *MemoryBackend) appendHistoryAndBroadcastLocked(ev WatchEvent) {
 		b.history = b.history[:maxMemoryHistory]
 	}
 	for sub := range b.subs {
-		if !strings.HasPrefix(ev.Entry.Key, sub.prefix) {
+		if ev.Entry.Version <= sub.afterVersion || !strings.HasPrefix(ev.Entry.Key, sub.prefix) {
 			continue
 		}
 		cp := ev
@@ -237,8 +258,7 @@ func (b *MemoryBackend) appendHistoryAndBroadcastLocked(ev WatchEvent) {
 		select {
 		case sub.ch <- cp:
 		default:
-			delete(b.subs, sub)
-			close(sub.ch)
+			b.removeSubLocked(sub)
 		}
 	}
 }
