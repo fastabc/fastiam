@@ -8,26 +8,30 @@ FastIAM 有 7 个可发布的 Go 模块；内部集成测试模块不打标签�
 ## 1. 候选验收
 
 ```sh
-make test-all check tools-check
+make test-all test-source check tools-check
 make fastrelease-check fastrelease-plan fastrelease-status
 ```
 
-按 `make module-matrix` 输出的各 SDK 最低 Go 版本（当前为 Go 1.25.0），先预热外部缓存再执行离线独立消费者验收。如需携带经公开 SumDB 认证的外部依赖证据，将证据文件保存在私有临时目录，并将可信 `prefetch` 报告中的 `evidence_sha256` 传给同提交、同策略、同版本、同目标、同 Go 工具链的离线 `candidate`：
+按 `make module-matrix` 输出的各 SDK 最低 Go 版本（目前为 Go 1.25.0、Go 1.26.0），先预热外部缓存再执行离线独立消费者验收。如需携带经公开 SumDB 认证的外部依赖证据，将证据文件保存在私有临时目录，并将可信 `prefetch` 报告中的 `evidence_sha256` 传给同提交、同策略、同版本、同目标、同 Go 工具链的离线 `candidate`：
 
 ```sh
+set -eu
 evidence_dir="$(mktemp -d)"
-export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
-report="$(make fastrelease-prefetch GO=/path/to/go1.25.0)"
-digest="$(printf '%s' "$report" | jq -er '.evidence_sha256')"
-make fastrelease-candidate GO=/path/to/go1.25.0 FASTRELEASE_EVIDENCE_SHA256="$digest"
-rm -rf "$evidence_dir"
+trap 'rm -rf "$evidence_dir"' EXIT
+for floor in 1.25.0 1.26.0; do
+  go_bin="/path/to/go$floor"
+  export FASTRELEASE_EVIDENCE="$evidence_dir/$floor.json"
+  report="$(make -s fastrelease-prefetch GO="$go_bin")"
+  digest="$(printf '%s' "$report" | jq -er '.evidence_sha256')"
+  make fastrelease-candidate GO="$go_bin" FASTRELEASE_EVIDENCE_SHA256="$digest"
+done
 unset FASTRELEASE_EVIDENCE
 ```
 
 使用 Go 1.26+（CI 独立并行作业使用 Go 1.27.5 无损全量模式）执行公开 API 兼容性检查：
 
 ```sh
-make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.0 FASTRELEASE_API_VERSION=v0.3.1 FASTRELEASE_API_GO=/path/to/go1.27.5
+make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.1 FASTRELEASE_API_VERSION=v0.3.5 FASTRELEASE_API_GO=/path/to/go1.27.5
 ```
 
 仅当本地快速迭代且子模块只变更同仓依赖版本钉住时，可追加 `API_SKIP_PIN_ONLY=1`；CI 门禁始终运行无损全量比对。
@@ -55,16 +59,16 @@ FastIAM 按模块依赖 DAG 分阶段发版（不声明 `same_commit`），因�
 通过公开 Go Proxy/SumDB 与直连源码验证实际已发布归档。临时候选归档的校验和
 不能写入提交。准备卫星模块时保持根归档不变，严禁重打根标签。
 
-v0.3.1 实际 DAG 按 2+3+2 分三批推送：根 + wire；Redis + Argon2 + gRPC
+v0.3.5 实际 DAG 按 2+3+2 分三批推送：根 + wire；Redis + Argon2 + gRPC
 服务端；PDP 客户端 + GORM。后两批同属一个依赖层；每批最多三个标签，并须等
 对应冻结候选与 CI 验收通过后才推送。
 
 以根模块为例，执行严格检查和只读状态预览：
 
 ```sh
-make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.1
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.5
 fastrelease status --repo . --policy-path tools/release-policy.json \
-  --version v0.3.1 --target . --remote-readback
+  --version v0.3.5 --target . --remote-readback
 ```
 
 若未配置远端，先经授权确认远端。检查候选提交、签名、现有引用与 CI 证据。
@@ -74,12 +78,12 @@ fastrelease status --repo . --policy-path tools/release-policy.json \
 不得删除或移动公开标签来重触发 CI。发布后验证真实独立消费者：
 
 ```sh
-make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.1 GO=/path/to/go1.25.0
+make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.5 GO=/path/to/go1.25.0
 ```
 
-子模块将目标 `.` 替换为相应目录。全部标签存在后，执行
-`make fastrelease-check PUBLISHED=1 VERSION=v0.3.1` 与
-`make fastrelease-verify VERSION=v0.3.1 GO=/path/to/go1.25.0`，按根版本标签枚举 SDK，
+子模块将目标 `.` 替换为相应目录，工具链使用该标签声明的 Go 最低版本。全部标签存在后，执行
+`make fastrelease-check PUBLISHED=1 VERSION=v0.3.5`，再分别使用 Go 1.25.0 和 1.26.0 运行
+`make fastrelease-verify VERSION=v0.3.5 GO=/path/to/go<floor>`，按工具链覆盖所有 SDK，
 逐个验证准确的标签依赖闭包、祖先关系、标签内测试 fixture、公开代理独立消费及直连源码校验和一致性。
 
 对于 `v0.2.0` 这类早于策略文件的旧标签，在已审核的检出版本中执行上述两条 Make 命令时增加 `FASTRELEASE_POLICY_REF=HEAD`。只借用策略，模块源码与独立消费者 fixture 仍来自原标签。手动运行 **Verify SDK Tags** 时，仅在旧标签缺少策略文件时才这样处理，不需要重打旧标签。
@@ -95,7 +99,7 @@ make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.1 GO=/path/to/go1.25.0
 
 ```sh
 fastrelease publish --repo . --policy-path tools/release-policy.json \
-  --version v0.3.1 --remote-readback
+  --version v0.3.5 --remote-readback
 ```
 
 只有全部目标标签、真实消费者及准确标签 CI 均验证通过后，再创建 Release。

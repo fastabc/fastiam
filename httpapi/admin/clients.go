@@ -107,7 +107,7 @@ func (c *request) createClient() (any, error) {
 		spec.Kind = id.ClientKindM2M
 	}
 	spec.RequirePKCE = spec.Kind == id.ClientKindSPA || spec.Kind == id.ClientKindWeb
-	v, secret, err := c.rt.IAM.Clients().CreateClientOnTx(c.ctx, c.tx, spec)
+	v, secret, err := c.rt.Identity.Clients().CreateClientOnTx(c.ctx, c.tx, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -128,14 +128,14 @@ func (c *request) updateClient() (any, error) {
 	if err := c.currentClientAuthority(); err != nil {
 		return nil, err
 	}
-	_, v, err := c.rt.IAM.Clients().UpdateClientOnTx(c.ctx, c.tx, c.realm.ID, c.id, iam.ClientPatch{
+	_, v, err := c.rt.Identity.Clients().UpdateClientOnTx(c.ctx, c.tx, c.realm.ID, c.id, iam.ClientPatch{
 		Name: in.Name, Enabled: in.Enabled, RedirectURIs: in.Redirects, AllowedPermissions: in.Permissions, WorkloadSPIFFEURI: in.Workload,
 	})
 	return publicClient(v), err
 }
 
 func (c *request) deleteClient() (any, error) {
-	_, err := c.rt.IAM.Clients().DeleteClientOnTx(c.ctx, c.tx, c.realm.ID, c.id)
+	_, err := c.rt.Identity.Clients().DeleteClientOnTx(c.ctx, c.tx, c.realm.ID, c.id)
 	return nil, err
 }
 
@@ -146,7 +146,7 @@ func (c *request) rotateClientSecret() (any, error) {
 	if err := c.currentClientAuthority(); err != nil {
 		return nil, err
 	}
-	_, secret, err := c.rt.IAM.Clients().RotateSecretOnTx(c.ctx, c.tx, c.realm.ID, c.id)
+	_, secret, err := c.rt.Identity.Clients().RotateSecretOnTx(c.ctx, c.tx, c.realm.ID, c.id)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +154,7 @@ func (c *request) rotateClientSecret() (any, error) {
 }
 
 func (c *request) listIdPPresets() (any, error) {
-	return domain.NewPage(c.rt.IAM.IdPs().OAuthProviderCatalog()), nil
+	return domain.NewPage(c.rt.Identity.IdPs().OAuthProviderCatalog()), nil
 }
 
 func publicProvider(p id.IdentityProvider) map[string]any {
@@ -236,7 +236,7 @@ func (c *request) saveIdP() (any, error) {
 		in.ID = string(in.Kind)
 	}
 	in.ID = strings.ToLower(strings.TrimSpace(in.ID))
-	svc := c.rt.IAM.IdPs()
+	svc := c.rt.Identity.IdPs()
 	ldapCfg := ldap.DefaultConfig()
 	ldapCfg.Port, ldapCfg.UseTLS = 636, true
 	existing, err := c.tx.GetIdentityProvider(c.ctx, c.realm.ID, in.ID)
@@ -314,6 +314,6 @@ func (c *request) saveIdP() (any, error) {
 }
 
 func (c *request) deleteIdP() (any, error) {
-	_, err := c.rt.IAM.IdPs().DeleteOnTx(c.ctx, c.tx, c.realm.ID, c.id)
+	_, err := c.rt.Identity.IdPs().DeleteOnTx(c.ctx, c.tx, c.realm.ID, c.id)
 	return nil, err
 }

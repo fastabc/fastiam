@@ -123,7 +123,7 @@ func (b *ObjectStoreBackend) CommitCAS(ctx context.Context, prefix string, expec
 		ops = append(ops, op)
 	}
 	_, err := b.st.Apply(ctx, ops)
-	if errors.Is(err, objstore.ErrConflict) && !objstore.IsNotFenced(err) {
+	if errors.Is(err, objstore.ErrConflict) && !objstore.IsFenceRejected(err) {
 		return domain.ErrConflict
 	}
 	return err

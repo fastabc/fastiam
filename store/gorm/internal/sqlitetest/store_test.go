@@ -270,7 +270,7 @@ func TestGORMStore_R6_SQLiteSingleConnPDPNoDeadlock(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	loginRes, err := rt.IAM.Login(ctx, domainid.LoginInput{
+	loginRes, err := rt.Identity.Login(ctx, domainid.LoginInput{
 		RealmID: realmID, Identifier: "u@r6.test", Password: pw, IP: "127.0.0.1",
 	})
 	if err != nil {
@@ -319,7 +319,7 @@ func TestGORMStore_R6_SQLiteSingleConnPDPNoDeadlock(t *testing.T) {
 	// SLO benchmark. A race-instrumented CI machine can queue 56 readers
 	// behind the only connection for longer than the normal 2s PDP budget.
 	// Keep the actual production service deadline unchanged.
-	stress, err := pdp.NewStoreService(st, rt.Policy, rt.IAM, pdp.WithTimeout(10*time.Second))
+	stress, err := pdp.NewStoreService(st, rt.Policy, rt.Identity, pdp.WithTimeout(10*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -20,14 +20,14 @@ import (
 	"github.com/fastabc/fastkit/lifecycle"
 )
 
-// Runtime bundles Store, Scope, Policy, Audit, Realms, IAM, Invitations, OIDC, and PDP services under one facade.
+// Runtime bundles Store, Scope, Policy, Audit, Realms, Identity, Invitations, OIDC, and PDP services under one facade.
 type Runtime struct {
 	Store       store.Store
 	Scopes      *scope.Service
 	Policy      *policy.Engine
 	Audit       *audit.Recorder
 	Realms      *iam.RealmRegistry
-	IAM         *iam.AuthService
+	Identity    *iam.AuthService
 	Invitations *iam.InvitationService
 	OIDC        *iam.OIDCServer
 	PDP         *pdp.DecisionService
@@ -143,7 +143,7 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 		Policy:      eng,
 		Audit:       aud,
 		Realms:      realms,
-		IAM:         authSvc,
+		Identity:    authSvc,
 		Invitations: iam.NewInvitationService(authSvc),
 		OIDC:        iam.NewOIDCServer(authSvc),
 		PDP:         pdpSvc,
@@ -253,7 +253,7 @@ func (r *Runtime) ConsumeStepUp(ctx context.Context, req *http.Request, action, 
 	if req != nil {
 		proof = strings.TrimSpace(req.Header.Get(iam.StepUpHeader))
 	}
-	return r.IAM.ConsumeStepUpToken(ctx, p.SessionID, p.RealmID, p.AccountID, action, targetID, proof)
+	return r.Identity.ConsumeStepUpToken(ctx, p.SessionID, p.RealmID, p.AccountID, action, targetID, proof)
 }
 
 // RecordAudit persists an operational audit event for principal.

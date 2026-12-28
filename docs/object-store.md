@@ -19,10 +19,10 @@ defer iamStore.Close()
 ```
 
 * **Keep three coordinates stable:** object scope, kind (default
-  `iam.KVEntry`), and KV name prefix (default `iam/`). The existing Mesh
-  bridge uses `system / iam.KVEntry / iam/`. There is **no default scope**;
+  `iam.KVEntry`), and KV name prefix (default `iam/`). The FastMesh host's IAM
+  store uses `system / iam.KVEntry / iam/`. There is **no default scope**;
   `_system` and `system` refer to different physical records. Before
-  replacing a host bridge, read back a known account, its policy revision
+  changing a host binding, read back a known account, its policy revision
   and a revoked credential/session. Do not bootstrap another directory of
   identities on a namespace mismatch. An encryption policy's AAD scope is
   separate from both this storage namespace and IAM authorization scopes.

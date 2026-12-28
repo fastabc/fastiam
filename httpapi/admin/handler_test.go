@@ -16,6 +16,7 @@ import (
 	"github.com/fastabc/fastiam/authkit/password"
 	id "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/httpapi/middleware"
+	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/memory"
 )
 
@@ -31,7 +32,12 @@ type fixture struct {
 
 func newFixture(t *testing.T, cfg *Config) *fixture {
 	t.Helper()
-	rt, err := fastiam.NewSingleRealm(memory.New(), fastiam.SingleRealmConfig{SigningSecret: bytes.Repeat([]byte{0x42}, 48), Hasher: password.PBKDF2Hasher{Iterations: 1000}})
+	return newFixtureStore(t, cfg, memory.New())
+}
+
+func newFixtureStore(t *testing.T, cfg *Config, st store.Store) *fixture {
+	t.Helper()
+	rt, err := fastiam.NewSingleRealm(st, fastiam.SingleRealmConfig{SigningSecret: bytes.Repeat([]byte{0x42}, 48), Hasher: password.PBKDF2Hasher{Iterations: 1000}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,11 +47,11 @@ func newFixture(t *testing.T, cfg *Config) *fixture {
 		}
 	})
 	ctx := context.Background()
-	owner, _, err := rt.IAM.BootstrapSystemOwner(ctx, "admin@test.invalid", fixturePassword, "Admin")
+	owner, _, err := rt.Identity.BootstrapSystemOwner(ctx, "admin@test.invalid", fixturePassword, "Admin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := rt.IAM.Login(ctx, id.LoginInput{RealmID: id.SystemRealmID, Identifier: owner.Email, Password: fixturePassword, HTTPS: true})
+	res, err := rt.Identity.Login(ctx, id.LoginInput{RealmID: id.SystemRealmID, Identifier: owner.Email, Password: fixturePassword, HTTPS: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,18 +133,18 @@ func TestAdminMountsAndCredentialBoundaries(t *testing.T) {
 		headers            map[string]string
 		want               int
 	}{
-		{"GET", "/users", "", nil, 200},
-		{"GET", "/users", "", map[string]string{"Authorization": ""}, 401},
-		{"GET", "/users", "", map[string]string{"X-FastUI-Realm": "other"}, 403},
-		{"GET", "/users?realm_id=other", "", nil, 403},
-		{"GET", "/users?limit=201", "", nil, 400},
+		{"GET", "/accounts", "", nil, 200},
+		{"GET", "/accounts", "", map[string]string{"Authorization": ""}, 401},
+		{"GET", "/accounts", "", map[string]string{"X-FastUI-Realm": "other"}, 403},
+		{"GET", "/accounts?realm_id=other", "", nil, 403},
+		{"GET", "/accounts?limit=201", "", nil, 400},
 		{"GET", "/realms", "", nil, 404},
 		{"GET", "/groups", "", nil, 404},
 		{"POST", "/scopes", "{}", nil, 405},
 		{"GET", "/scopes", "", nil, 200},
-		{"POST", "/users", `{"unexpected":true}`, nil, 400},
-		{"POST", "/users", "{}", map[string]string{"Authorization": "", "Cookie": f.cookie.Name + "=" + f.token}, 403},
-		{"GET", "/users", "", map[string]string{"Authorization": "", "Cookie": f.cookie.Name + "=" + f.token}, 200},
+		{"POST", "/accounts", `{"unexpected":true}`, nil, 400},
+		{"POST", "/accounts", "{}", map[string]string{"Authorization": "", "Cookie": f.cookie.Name + "=" + f.token}, 403},
+		{"GET", "/accounts", "", map[string]string{"Authorization": "", "Cookie": f.cookie.Name + "=" + f.token}, 200},
 	}
 	for _, tc := range cases {
 		r := f.do(tc.method, tc.path, tc.body, tc.headers)
@@ -169,20 +175,20 @@ func TestAdminMountsAndCredentialBoundaries(t *testing.T) {
 	}
 	f.h = h
 	p = id.Principal{AccountID: f.owner.ID, RealmID: id.SystemRealmID}
-	if r := f.do("GET", "/users", "", nil); r.Code != 401 {
+	if r := f.do("GET", "/accounts", "", nil); r.Code != 401 {
 		t.Fatalf("incomplete: %d", r.Code)
 	}
-	p, _, err = rt.IAM.AuthenticateSession(context.Background(), id.SystemRealmID, f.token)
+	p, _, err = rt.Identity.AuthenticateSession(context.Background(), id.SystemRealmID, f.token)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := f.do("GET", "/users", "", nil); r.Code != 200 {
+	if r := f.do("GET", "/accounts", "", nil); r.Code != 200 {
 		t.Fatalf("verified host session: %d %s", r.Code, r.Body.String())
 	}
 	if err := rt.Store.RevokeSession(context.Background(), id.SystemRealmID, p.SessionID); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.do("GET", "/users", "", nil); r.Code != 401 {
+	if r := f.do("GET", "/accounts", "", nil); r.Code != 401 {
 		t.Fatalf("retired host session: %d", r.Code)
 	}
 }
@@ -196,7 +202,7 @@ func TestAdminRealmRoutingAndCommitEvents(t *testing.T) {
 			if _, _, err := f.rt.Realms.SeedRealmIfAbsent(context.Background(), id.RealmSpec{ID: realm, Name: realm, RootScopeID: "root", Boundary: []string{"app:docs.*"}}); err != nil {
 				t.Fatal(err)
 			}
-			path := "/users"
+			path := "/accounts"
 			hdr := map[string]string{"X-FastUI-Realm": realm}
 			if routing == RealmRoutingPath {
 				path = "/realms/" + realm + path
@@ -206,7 +212,7 @@ func TestAdminRealmRoutingAndCommitEvents(t *testing.T) {
 			if r.Code != 201 {
 				t.Fatalf("create: %d %s", r.Code, r.Body.String())
 			}
-			var created userView
+			var created accountView
 			if err := json.Unmarshal(r.Body.Bytes(), &created); err != nil || created.ID == "" {
 				t.Fatalf("response: %v", err)
 			}
@@ -218,7 +224,7 @@ func TestAdminRealmRoutingAndCommitEvents(t *testing.T) {
 			}
 			r = f.do("GET", path, "", hdr)
 			if r.Code != 200 || !strings.Contains(r.Body.String(), created.ID) || strings.Contains(r.Body.String(), f.owner.Email) {
-				t.Fatalf("realm users: %d %s", r.Code, r.Body.String())
+				t.Fatalf("realm accounts: %d %s", r.Code, r.Body.String())
 			}
 			if routing == RealmRoutingPath {
 				if r = f.do("GET", path, "", map[string]string{"X-FastUI-Realm": "system"}); r.Code != 403 {
@@ -240,12 +246,12 @@ func TestHostSecurityNativeComposition(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.h, err = NewHandler(Config{Runtime: f.rt, HostSecurity: func(next http.Handler) http.Handler {
-		return csrf(middleware.Authenticate(f.rt.IAM, id.NewRealmSet(id.SystemRealmID), true)(next))
+		return csrf(middleware.Authenticate(f.rt.Identity, id.NewRealmSet(id.SystemRealmID), true)(next))
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := f.do("GET", "/users", "", nil); r.Code != 200 {
+	if r := f.do("GET", "/accounts", "", nil); r.Code != 200 {
 		t.Fatalf("composed auth: %d %s", r.Code, r.Body.String())
 	}
 }
@@ -258,11 +264,11 @@ func TestFrozenFeaturesAndPostCommitNotification(t *testing.T) {
 	if f.h.Invitations() == nil {
 		t.Fatal("mutating caller flags changed installed capabilities")
 	}
-	got := f.do("POST", "/users", `{"email":"observer@test.invalid","display_name":"Observer"}`, nil)
+	got := f.do("POST", "/accounts", `{"email":"observer@test.invalid","display_name":"Observer"}`, nil)
 	if got.Code != 201 || calls != 1 {
 		t.Fatalf("post-commit signal: code %d, count %d", got.Code, calls)
 	}
-	if list := f.do("GET", "/users", "", nil); list.Code != 200 || !strings.Contains(list.Body.String(), "observer@test.invalid") {
+	if list := f.do("GET", "/accounts", "", nil); list.Code != 200 || !strings.Contains(list.Body.String(), "observer@test.invalid") {
 		t.Fatalf("committed user not found: %d", list.Code)
 	}
 }

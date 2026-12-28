@@ -9,9 +9,9 @@ type route struct {
 }
 
 var routes = []route{
-	{"GET /users", "listUsers", "iam:accounts.read", 200, (*request).listUsers},
-	{"POST /users", "createUser", "iam:accounts.write", 201, (*request).createUser},
-	{"PATCH /users/{id}", "updateUser", "iam:accounts.write", 200, (*request).updateUser},
+	{"GET /accounts", "listAccounts", "iam:accounts.read", 200, (*request).listAccounts},
+	{"POST /accounts", "createAccount", "iam:accounts.write", 201, (*request).createAccount},
+	{"PATCH /accounts/{id}", "updateAccount", "iam:accounts.write", 200, (*request).updateAccount},
 	{"POST /accounts/{id}/unlock", "unlockAccount", "iam:accounts.write", 200, (*request).unlockAccount},
 	{"POST /accounts/{id}/reset-password", "resetAccountPassword", "iam:accounts.write", 200, (*request).resetAccountPassword},
 	{"DELETE /accounts/{id}/mfa", "resetAccountMFA", "iam:accounts.write", 204, (*request).resetAccountMFA},

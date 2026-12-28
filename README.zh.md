@@ -47,9 +47,9 @@ FastIAM 是可嵌入的库，而非完整的独立后台应用。业务资源、
 
 ## 快速接入
 
-已发布的 v0.3.1 SDK 依赖 FastKit v0.3.2。当前源码依赖 FastKit v0.3.3；
-下文的原生管理接口、新增自助功能和对象存储适配器**尚未发版**。两者最低 Go
-版本均为 1.25.0。安装当前已发布的根 SDK：
+已发布的 v0.3.1 SDK 依赖 FastKit v0.3.2。当前源码为 **v0.3.5 候选**，依赖 FastKit v0.3.5。
+根 SDK 保持 Go 1.25.0；Redis、Argon2 与 gRPC 模块需要 Go 1.26.0。下文的原生管理接口、
+新增自助功能和对象存储适配器属于候选版本，安装前请核对相应标签。安装当前已发布的根 SDK：
 
 ```sh
 go get github.com/fastabc/fastiam@v0.3.1
@@ -104,7 +104,7 @@ func main() {
 
     handler, err := identity.NewHandler(identity.Config{
         RealmID: "system",
-        Auth:    rt.IAM,
+        Auth:    rt.Identity,
     })
     if err != nil {
         log.Fatal(err)
@@ -142,6 +142,10 @@ mux.Handle("/api/v1/iam/", http.StripPrefix("/api/v1/iam", management))
 ```
 
 [管理面 OpenAPI](api/openapi/v1/admin.json) 列出账户、组、授权、审计、会话吊销等操作。
+用 `management.Operations()` 可查询当前功能开关与 Realm 模式下实际挂载的操作，路径相对挂载点。
+列出操作不代表当前用户有权调用；标记为写操作也不代表本副本有写权限。
+单系统域的宿主完成认证后，可调用 `management.SelfDisplayPermissions(ctx)`，获取当前用户可展示的已挂载权限码；
+它在同一权威快照中重新验证原始凭据及策略。展示结果不替代请求鉴权、Step-Up 或 HA 写入门禁。
 浏览器使用 HTTPS 时，身份处理器可设置 `CookieOnly: true`，防止会话令牌出现在 JSON。
 资料和密码更新须显式启用；需要邀请注册时，把 `management.Invitations()` 传给身份处理器。
 Realm 选择器不是授权凭据。自定义 `HostSecurity` 时必须同时处理认证和 CSRF；
@@ -227,9 +231,10 @@ SQL 适配器也支持 MariaDB、TiDB 方言，实际部署仍需对应环境验
 ## 开发与发版
 
 ```sh
-make test-all check
+make test-all test-source check GO=/path/to/go1.27.5
 # 通过 fastrelease v0.1.5 执行离线只读发版门禁（需安装 fastrelease，不创建标签或发布）
 make release-check GO=/path/to/go1.25.0
+make release-check GO=/path/to/go1.26.0
 ```
 
 详见 [维护工具](tools/README.md)、[发版流程](docs/releasing.zh.md)、

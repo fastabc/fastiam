@@ -1,6 +1,6 @@
 # FastIAM release policy and maintenance tools
 
-Use Go 1.25.0 or newer, `fastrelease` v0.1.5 (for read-only release gates), and
+Use the module’s declared Go floor (root: 1.25.0) or Go 1.27.5 for all modules, `fastrelease` v0.1.5 (for read-only release gates), and
 Python 3 (for Go test JSON evidence and Markdown link checks). Invoke commands
 from the repository root.
 
@@ -17,6 +17,7 @@ from the repository root.
 - [check-imports.go](check-imports.go) — parses non-test Go files across all
   platforms and build tags to reject cross-module `/internal/` imports and
   verify module path prefixes.
+- [source_go.py](source_go.py) — runs satellite source tests with a temporary manifest that resolves same-repository SDKs to the checkout. Keeps tracked pins intact; does not qualify public packages.
 - [doc_links.py](doc_links.py) — validates local file links and GitHub-style
   Markdown heading anchors across tracked and unignored Markdown files
   (excluding `docs/archive/**`).
@@ -26,6 +27,8 @@ from the repository root.
 | Command | Purpose |
 | --- | --- |
 | `make check` | Run `check-zero-deps`, `check-no-reverse-deps`, `check-imports`, `check-contracts`, `tidy-check`, `docs-check`, and `test-tools` |
+| `make test-source` | Vet and race-test satellites against the current root/wire source with temporary manifests; add `MATCH_GO=1 GO=/path/to/go1.26.0` to restrict this lane to its exact floor |
+| `make test-minimum GO=/path/to/go1.26.0` | Vet and race-test all modules (including test-only modules) declaring this exact Go release |
 | `make check-imports` | Reject cross-module `/internal/` imports and module path mismatches across all build tags |
 | `make tidy-check` | Verify `go mod tidy -diff` across the root and all submodules without mutating manifests |
 | `make docs-check` | Validate local Markdown links and heading anchors via `tools/doc_links.py` |
@@ -37,7 +40,7 @@ from the repository root.
 | `make fastrelease-prefetch GO=/path/to/go1.25.0` | Warm external caches for SDKs matching `--go` (`--match-go`, or override via `RELEASE_TARGET`; set `FASTRELEASE_EVIDENCE` to record public SumDB evidence and `FASTRELEASE_BASE` to warm a baseline tag) |
 | `make fastrelease-candidate GO=/path/to/go1.25.0` | Offline independent consumer verification for matching SDKs (`--match-go`, or `RELEASE_TARGET=all`; pass `FASTRELEASE_EVIDENCE` + `FASTRELEASE_EVIDENCE_SHA256` to supply authenticated external checksum evidence) |
 | `make fastrelease-verify VERSION=vX.Y.Z GO=/path/to/go1.25.0` | Published proxy + SumDB + direct VCS provenance check (`--match-go`, or override via `RELEASE_TARGET`) |
-| `make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_API_GO=/path/to/go1.27.5` | Concurrent offline public Go API compatibility check against `latest` (`next-minor` / `next-patch`, requires Go 1.26+; optional `API_SKIP_PIN_ONLY=1`, `API_JOBS=N`, `FASTRELEASE_APIDIFF=/path/to/apidiff`) |
+| `make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_API_GO=/path/to/go1.27.5` | Concurrent offline public Go API compatibility check against the previous complete v0.3.1 SDK cohort (requires Go 1.26+; optional `API_SKIP_PIN_ONLY=1`, `API_JOBS=N`, `FASTRELEASE_APIDIFF=/path/to/apidiff`) |
 | `make release-check GO=/path/to/go1.25.0` | Root dependency purity, reverse-dependency and import checks + `fastrelease-check` + `fastrelease-candidate` |
 | `make module-matrix` | Print module inventory and Go floors JSON via `fastrelease modules` |
 | `python3 -B tools/assert_tests.py FILE SUITE [SUITE/CASE ...]` | Require named test execution and passing evidence from Go JSON |
@@ -53,7 +56,7 @@ three pins in both workflows. Do not copy the installer here.
 
 CI splits release gates into dedicated jobs:
 
-- `modules` discovers distinct SDK Go floors from `go.mod` via `fastrelease modules` without installing Go.
+- `modules` discovers SDK and internal-test Go floors from the committed module inventory. Native Linux/macOS/Windows test every module at its exact minimum and repeat all modules on Go 1.27.5. Service jobs use the actual Redis or SQL test module’s own Go version.
 - `release-gates` runs toolchain-free `fastrelease check`, `plan`, and `status`.
 - `checks` runs `make check` and `make tools-check` (`actionlint`).
 - `fastrelease` runs once per discovered SDK Go floor, acquiring authenticated external checksum evidence into a private directory (`make fastrelease-prefetch`) and passing its trusted `evidence_sha256` to the offline `make fastrelease-candidate` step.

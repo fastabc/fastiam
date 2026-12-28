@@ -49,8 +49,10 @@ vocabulary. The host owns business objects and resource relationships.
 ## Getting started
 
 The published v0.3.1 SDK uses FastKit v0.3.2. The checkout described here
-uses FastKit v0.3.3; the native admin handler, extended self-service and
-object-store adapter below are **unreleased**. Both require Go 1.25.0 or newer.
+is the **v0.3.5 candidate** and uses FastKit v0.3.5. The root SDK stays on
+Go 1.25.0; the Redis, Argon2 and gRPC modules require Go 1.26.0. The native
+admin handler, extended self-service and object-store adapter below belong to
+the candidate; check its tag before installing.
 To install the currently published SDK:
 
 ```sh
@@ -107,7 +109,7 @@ func main() {
 
     handler, err := identity.NewHandler(identity.Config{
         RealmID: "system",
-        Auth:    rt.IAM,
+        Auth:    rt.Identity,
     })
     if err != nil {
         log.Fatal(err)
@@ -148,6 +150,14 @@ mux.Handle("/api/v1/iam/", http.StripPrefix("/api/v1/iam", management))
 
 The [admin OpenAPI contract](api/openapi/v1/admin.json) lists operations,
 including account and group management, grants, audit and session revocation.
+Use `management.Operations()` for the routes actually mounted with the chosen
+features and realm mode. Paths are relative to the mount. A listed route is
+not permission to invoke it, and a mutating route does not make this replica
+an authorized writer. For a single system realm, an already-authenticated host
+can call `management.SelfDisplayPermissions(ctx)` to get the current caller's
+eligible mounted permission codes. It revalidates the original credential
+and policy against one authority snapshot. Do not use this presentation result
+to bypass request authorization, step-up, or HA writer fencing.
 Use the identity handler's `CookieOnly: true` on HTTPS when browsers must
 never receive session tokens in JSON. Profile/password updates are opt-in;
 to enable invitation redemption, pass `management.Invitations()` to the
@@ -240,9 +250,10 @@ includes credential kind and optional human-session MFA status.
 ## Development
 
 ```sh
-make test-all check
+make test-all test-source check GO=/path/to/go1.27.5
 # Offline read-only release gate via fastrelease v0.1.5 (requires fastrelease; no tags or publication)
 make release-check GO=/path/to/go1.25.0
+make release-check GO=/path/to/go1.26.0
 ```
 
 See [maintenance tools](tools/README.md), [release workflow](docs/releasing.md)

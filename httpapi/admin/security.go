@@ -192,7 +192,7 @@ func (h *Handler) authorizeInvitation(ctx context.Context, tx store.Store, actor
 		return iam.ErrRealmDisabled
 	}
 	if actor.CredentialID != "" {
-		actor, err = h.rt.IAM.VerifyDeferredCredentialOnStore(ctx, tx, actor, "")
+		actor, err = h.rt.Identity.VerifyDeferredCredentialOnStore(ctx, tx, actor, "")
 		if err != nil {
 			return err
 		}

@@ -50,11 +50,11 @@ func TestAdminWriteUnderLostFenceReturns503(t *testing.T) {
 	}
 	defer rt.Close()
 
-	_, _, err = rt.IAM.BootstrapSystemOwnerWithOptions(ctx, "admin@example.test", "StrongPass!2026", "admin", iam.BootstrapOptions{})
+	_, _, err = rt.Identity.BootstrapSystemOwnerWithOptions(ctx, "admin@example.test", "StrongPass!2026", "admin", iam.BootstrapOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	login, err := rt.IAM.Login(ctx, identity.LoginInput{
+	login, err := rt.Identity.Login(ctx, identity.LoginInput{
 		RealmID:    identity.SystemRealmID,
 		Identifier: "admin@example.test",
 		Password:   "StrongPass!2026",
@@ -82,7 +82,7 @@ func TestAdminWriteUnderLostFenceReturns503(t *testing.T) {
 		t.Fatalf("AcquireLease r2: ok=%v err=%v", ok, err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "https://console.test/users", bytes.NewReader([]byte(`{"email":"u2@example.test","username":"u2","display_name":"U2"}`)))
+	req := httptest.NewRequest(http.MethodPost, "https://console.test/accounts", bytes.NewReader([]byte(`{"email":"u2@example.test","username":"u2","display_name":"U2"}`)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+login.Token)
 	rec := httptest.NewRecorder()

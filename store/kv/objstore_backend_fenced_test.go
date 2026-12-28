@@ -38,8 +38,8 @@ func TestObjectStoreBackendPreservesNotFencedError(t *testing.T) {
 	defer backend.Close()
 
 	err = backend.CommitCAS(ctx, "iam/", nil, map[string][]byte{"iam/accounts/a1": []byte(`{"id":"a1"}`)})
-	if !objstore.IsNotFenced(err) {
-		t.Fatalf("CommitCAS under lost fence = %v, want objstore.ErrNotFenced", err)
+	if !objstore.IsFenceRejected(err) {
+		t.Fatalf("CommitCAS under lost fence = %v, want objstore.ErrFenceRejected", err)
 	}
 	if errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("lost fence must not be downgraded to domain.ErrConflict: %v", err)

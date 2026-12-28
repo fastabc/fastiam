@@ -304,7 +304,7 @@ func TestAdminInviteToCookieOnlyIdentity(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	owner, _, err := rt.IAM.BootstrapSystemOwner(ctx, "owner@self.test", selfPass, "Owner")
+	owner, _, err := rt.Identity.BootstrapSystemOwner(ctx, "owner@self.test", selfPass, "Owner")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestAdminInviteToCookieOnlyIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := selfFixture{t: t, st: rt.Store, auth: rt.IAM, owner: owner, cfg: httpid.Config{Auth: rt.IAM, RealmID: id.SystemRealmID, CookieOnly: true, DisableSelfRegister: true, Invitations: a.Invitations()}}
+	f := selfFixture{t: t, st: rt.Store, auth: rt.Identity, owner: owner, cfg: httpid.Config{Auth: rt.Identity, RealmID: id.SystemRealmID, CookieOnly: true, DisableSelfRegister: true, Invitations: a.Invitations()}}
 	h := f.handler()
 	ownerCookie := selfCookie(t, f.call(h, "POST", selfOrigin+"/auth/login", "", selfLogin, nil, "", 200))
 	r := f.call(a, "POST", selfOrigin+"/invitations", selfOrigin, `{"scope_id":"root","email":"member@self.test","max_uses":1}`, ownerCookie, "", 201)

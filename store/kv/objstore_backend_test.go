@@ -1,7 +1,9 @@
 package kv_test
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -136,6 +138,70 @@ func TestObjectStoreBackend(t *testing.T) {
 	closed(ch, nil)
 	if _, err := objects.Get(ctx, objstore.Key{Scope: "system", Kind: kv.DefaultObjStoreKind, Name: "p/a"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// recordingWatchStore exposes the upstream watch lifetime, allowing the test
+// to keep its subscriber stalled until the adapter has detected overflow.
+type recordingWatchStore struct {
+	*memory.Store
+	watchCtx context.Context
+}
+
+func (s *recordingWatchStore) WatchFrom(ctx context.Context, after int64, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
+	s.watchCtx = ctx
+	return s.Store.WatchFrom(ctx, after, ranges...)
+}
+
+func TestObjectStoreSlowSubscriberResnapshots(t *testing.T) {
+	ctx := t.Context()
+	objects := &recordingWatchStore{Store: memory.New()}
+	defer objects.Close()
+	b := objectBackend(t, objects, "system", "")
+	defer b.Close()
+	ch, err := b.Watch(ctx, "p/", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := make(map[string][]byte)
+	for i := 0; i < 2*cap(ch)+1; i++ {
+		batch[fmt.Sprintf("p/%d", i)] = []byte("live")
+	}
+	if err := b.CommitCAS(ctx, "p/", nil, batch); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-objects.watchCtx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled subscriber was not disconnected")
+	}
+	var n int
+	for range ch {
+		n++
+	}
+	if n >= len(batch) || n > cap(ch) {
+		t.Fatalf("stalled subscriber retained %d of %d events; capacity %d", n, len(batch), cap(ch))
+	}
+	// Never treat the last partial notification as an authoritative snapshot.
+	snapshot, err := b.List(ctx, "p/")
+	if err != nil || len(snapshot) != len(batch) {
+		t.Fatalf("resnapshot: %d records, error %v", len(snapshot), err)
+	}
+	revision := snapshot[0].Version // all records in this fixture share one commit
+	ch, err = b.Watch(ctx, "p/", revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CommitCAS(ctx, "p/", nil, map[string][]byte{"p/next": []byte("ok")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event, ok := <-ch:
+		if !ok || event.Entry.Key != "p/next" || event.Entry.Version <= revision {
+			t.Fatalf("resubscribe did not observe fresh commit: %+v (open=%v)", event, ok)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("resubscribe missed fresh commit")
 	}
 }
 

@@ -2,4 +2,4 @@ module github.com/fastabc/fastiam
 
 go 1.25.0
 
-require github.com/fastabc/fastkit v0.3.3
+require github.com/fastabc/fastkit v0.3.5

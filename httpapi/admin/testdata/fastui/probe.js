@@ -20,19 +20,19 @@ const expectedStatus = async (status, op) => {
   throw new Error('Expected HTTP ' + status + ', got success')
 }
 window.probe = {
-  unauthenticated: () => expectedStatus(401, () => admin.listUsers()),
+  unauthenticated: () => expectedStatus(401, () => admin.listAccounts()),
   login: async () => {
     const result = await auth.login({
       identifier: 'fixture-admin@example.test', password: 'Fixture-Only-Strong123!',
     })
     return { account: result.account, hasToken: !!result.token || !!client.getToken() }
   },
-  list: () => admin.listUsers(),
-  create: () => admin.createUser({ email: 'fixture-user@example.test', display_name: 'Fixture 用户' }),
+  list: () => admin.listAccounts(),
+  create: () => admin.createAccount({ email: 'fixture-user@example.test', display_name: 'Fixture 用户' }),
   wrongRealm: async () => {
     client.setRealm('fixture-other')
     try {
-      return await expectedStatus(403, () => admin.listUsers())
+      return await expectedStatus(403, () => admin.listAccounts())
     } finally {
       client.setRealm(undefined)
     }

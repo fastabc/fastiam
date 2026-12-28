@@ -33,6 +33,50 @@ func operation(t *testing.T, f *fixture, method, path string, input any, want in
 	return response
 }
 
+// The admin directory contains both human and service accounts. The retired
+// /users route must never become a second path around the same policy.
+func TestAccountDirectoryHumanAndService(t *testing.T) {
+	f := newFixture(t, nil)
+	for _, kind := range []string{"human", "service"} {
+		t.Run(kind, func(t *testing.T) {
+			a := operation(t, f, "POST", "/accounts", map[string]any{
+				"kind": kind, "email": kind + "@account.test", "display_name": "Directory " + kind,
+			}, 201)
+			key, ok := a["id"].(string)
+			if !ok || key == "" || a["kind"] != kind {
+				t.Fatalf("create %s: %v", kind, a)
+			}
+			patched := operation(t, f, "PATCH", "/accounts/"+key, map[string]any{"display_name": "Updated " + kind}, 200)
+			if patched["id"] != key || patched["kind"] != kind {
+				t.Fatalf("patch %s: %v", kind, patched)
+			}
+			page := operation(t, f, "GET", "/accounts?kind="+kind, nil, 200)
+			rows, ok := page["items"].([]any)
+			if !ok {
+				t.Fatalf("list %s: %v", kind, page)
+			}
+			found := false
+			for _, row := range rows {
+				account, ok := row.(map[string]any)
+				if !ok || account["kind"] != kind {
+					t.Fatalf("foreign kind in filtered account list: %v", row)
+				}
+				if account["id"] == key {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("created %s account absent from directory", kind)
+			}
+		})
+	}
+	for _, tc := range [][2]string{{"GET", "/users"}, {"POST", "/users"}, {"PATCH", "/users/old"}} {
+		if w := f.do(tc[0], tc[1], "{}", nil); w.Code != 404 {
+			t.Errorf("retired %s %s: %d", tc[0], tc[1], w.Code)
+		}
+	}
+}
+
 func TestOperationsIdPMetadataPatch(t *testing.T) {
 	f := newFixture(t, nil)
 	ldapPath := "/idps/testdirectory"
@@ -50,7 +94,7 @@ func TestOperationsIdPMetadataPatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := f.rt.IAM.IdPs().DecryptLDAPConfig(saved)
+	cfg, err := f.rt.Identity.IdPs().DecryptLDAPConfig(saved)
 	if err != nil || cfg.BindPassword != synthetic || cfg.BindDN != bindDN || !cfg.UseTLS || cfg.Port != 636 || !cfg.Enabled {
 		t.Fatal("stored LDAP configuration did not survive metadata patch")
 	}
@@ -66,7 +110,7 @@ func TestOperationsIdPMetadataPatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oauth, err := f.rt.IAM.IdPs().DecryptOAuthConfig(saved)
+	oauth, err := f.rt.Identity.IdPs().DecryptOAuthConfig(saved)
 	if err != nil || oauth.ClientID != "fixture-client" || oauth.ClientSecret != "fixture-oauth-secret" || len(oauth.AllowedDomains) != 1 || !saved.AutoRegister {
 		t.Fatal("stored OAuth configuration did not survive metadata patch")
 	}
@@ -75,7 +119,7 @@ func TestOperationsIdPMetadataPatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oauth, err = f.rt.IAM.IdPs().DecryptOAuthConfig(saved)
+	oauth, err = f.rt.Identity.IdPs().DecryptOAuthConfig(saved)
 	if err != nil || len(oauth.AllowedDomains) != 0 || oauth.ClientSecret == "" || saved.AutoRegister {
 		t.Fatal("explicit clearing was not applied")
 	}
@@ -91,7 +135,7 @@ func TestOperationsAssignmentAndMembership(t *testing.T) {
 	root := realm.RootScopeID
 	g := operation(t, f, "POST", "/groups", map[string]any{"scope_id": root, "name": "Editors"}, 201)
 	groupID := g["id"].(string)
-	u := operation(t, f, "POST", "/users", map[string]any{"email": "reader@example.test", "display_name": "Reader", "group_ids": []string{groupID}}, 201)
+	u := operation(t, f, "POST", "/accounts", map[string]any{"email": "reader@example.test", "display_name": "Reader", "group_ids": []string{groupID}}, 201)
 	userID := u["id"].(string)
 	members := operation(t, f, "GET", "/groups/"+groupID+"/members", nil, 200)["items"].([]any)
 	if len(members) != 1 || members[0].(map[string]any)["id"] != userID {

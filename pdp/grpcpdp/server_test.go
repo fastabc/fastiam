@@ -238,7 +238,7 @@ func setupRuntime(t *testing.T) (decision.Decider, http.Handler, string, string)
 		}); err != nil {
 			t.Fatal(err)
 		}
-		res, err := rt.IAM.Login(ctx, domainid.LoginInput{
+		res, err := rt.Identity.Login(ctx, domainid.LoginInput{
 			RealmID: realmID, Identifier: email, Password: pw, IP: "127.0.0.1",
 		})
 		if err != nil {

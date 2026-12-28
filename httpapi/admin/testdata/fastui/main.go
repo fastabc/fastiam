@@ -51,11 +51,11 @@ func run() error {
 	}
 	defer rt.Close()
 	ctx := context.Background()
-	if _, _, err := rt.IAM.BootstrapSystemOwner(ctx, "fixture-admin@example.test", fixturePassword, "Fixture admin"); err != nil {
+	if _, _, err := rt.Identity.BootstrapSystemOwner(ctx, "fixture-admin@example.test", fixturePassword, "Fixture admin"); err != nil {
 		return err
 	}
 	auth, err := identityapi.NewHandler(identityapi.Config{
-		Auth: rt.IAM, RealmID: id.SystemRealmID, CookieOnly: true,
+		Auth: rt.Identity, RealmID: id.SystemRealmID, CookieOnly: true,
 		DisableSelfRegister: true, DisablePersonalTokens: true, EnableProfileWrite: true,
 	})
 	if err != nil {

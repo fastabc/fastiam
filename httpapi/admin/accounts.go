@@ -18,7 +18,7 @@ import (
 
 const RevokeAccessAction = "iam:account.revoke_access"
 
-type userView struct {
+type accountView struct {
 	ID          string             `json:"id"`
 	Email       string             `json:"email"`
 	Username    string             `json:"username,omitempty"`
@@ -32,9 +32,9 @@ type userView struct {
 	CreatedAt   time.Time          `json:"created_at"`
 }
 
-func (c *request) user(a id.Account) (userView, error) {
+func (c *request) accountView(a id.Account) (accountView, error) {
 	v := id.EvaluateAccountAvailability(a, c.now)
-	out := userView{ID: a.ID, Email: a.Email, Username: a.Username, DisplayName: a.DisplayName, Kind: a.Kind,
+	out := accountView{ID: a.ID, Email: a.Email, Username: a.Username, DisplayName: a.DisplayName, Kind: a.Kind,
 		State: v.AdminState, Status: v.EffectiveStatus, LockedUntil: a.LockedUntil, Attributes: a.Attributes, CreatedAt: a.CreatedAt}
 	creds, err := c.tx.ListCredentials(c.ctx, c.realm.ID, a.ID, id.CredentialTypeTOTP)
 	if err != nil {
@@ -49,7 +49,7 @@ func (c *request) user(a id.Account) (userView, error) {
 	return out, nil
 }
 
-func (c *request) listUsers() (any, error) {
+func (c *request) listAccounts() (any, error) {
 	f := store.AccountFilter{RealmID: c.realm.ID, Limit: c.page.Limit, Offset: c.page.Offset, Search: c.query.Get("q"),
 		AdminState: id.AdminState(c.query.Get("admin_state")), Kind: id.AccountKind(c.query.Get("kind"))}
 	if f.AdminState != "" && !f.AdminState.Valid() || f.Kind != "" && !f.Kind.Valid() {
@@ -59,9 +59,9 @@ func (c *request) listUsers() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := domain.Page[userView]{Total: p.Total, Limit: f.Limit, Offset: f.Offset, Items: make([]userView, 0, len(p.Items))}
+	out := domain.Page[accountView]{Total: p.Total, Limit: f.Limit, Offset: f.Offset, Items: make([]accountView, 0, len(p.Items))}
 	for _, a := range p.Items {
-		u, err := c.user(a)
+		u, err := c.accountView(a)
 		if err != nil {
 			return nil, err
 		}
@@ -79,7 +79,7 @@ func validateAccount(a id.Account) error {
 	return nil
 }
 
-func (c *request) createUser() (any, error) {
+func (c *request) createAccount() (any, error) {
 	var in struct {
 		Email       string         `json:"email"`
 		Username    string         `json:"username"`
@@ -150,7 +150,7 @@ func (c *request) createUser() (any, error) {
 		}
 	}
 	c.event.ResourceID = key
-	return c.user(a)
+	return c.accountView(a)
 }
 
 func (c *request) lastAdmin(exclude, binding string) error {
@@ -160,7 +160,7 @@ func (c *request) lastAdmin(exclude, binding string) error {
 	return iam.CheckLastSystemAdminAt(c.ctx, c.tx, exclude, binding, "", "", c.now)
 }
 
-func (c *request) updateUser() (any, error) {
+func (c *request) updateAccount() (any, error) {
 	var in struct {
 		DisplayName *string           `json:"display_name"`
 		Username    *string           `json:"username"`
@@ -205,19 +205,19 @@ func (c *request) updateUser() (any, error) {
 	if err := c.tx.UpdateAccount(c.ctx, a); err != nil {
 		return nil, err
 	}
-	return c.user(a)
+	return c.accountView(a)
 }
 
 func (c *request) unlockAccount() (any, error) {
-	a, err := c.rt.IAM.UnlockAccountOnTx(c.ctx, c.tx, c.realm.ID, c.id)
+	a, err := c.rt.Identity.UnlockAccountOnTx(c.ctx, c.tx, c.realm.ID, c.id)
 	if err != nil {
 		return nil, err
 	}
-	return c.user(a)
+	return c.accountView(a)
 }
 
 func (c *request) resetAccountPassword() (any, error) {
-	raw, _, err := c.rt.IAM.CreatePasswordResetOnTx(c.ctx, c.tx, c.realm.ID, c.id)
+	raw, _, err := c.rt.Identity.CreatePasswordResetOnTx(c.ctx, c.tx, c.realm.ID, c.id)
 	if err != nil {
 		return nil, err
 	}

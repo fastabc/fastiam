@@ -13,24 +13,28 @@ to Make.
 ## 1. Qualify the candidate
 
 ```sh
-make test-all check tools-check
+make test-all test-source check tools-check
 make fastrelease-check fastrelease-plan fastrelease-status
 ```
 
 For each distinct SDK Go floor reported by `make module-matrix` (currently
-Go 1.25.0), warm external caches and run offline consumer qualification. When
+Go 1.25.0 and Go 1.26.0), warm external caches and run offline consumer qualification. When
 passing authenticated external dependency evidence, keep the evidence file in a
 private directory and pass the `evidence_sha256` returned by the trusted
 prefetch report to the offline candidate step with the same commit, policy,
 version, target selection, and Go binary:
 
 ```sh
+set -eu
 evidence_dir="$(mktemp -d)"
-export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
-report="$(make fastrelease-prefetch GO=/path/to/go1.25.0)"
-digest="$(printf '%s' "$report" | jq -er '.evidence_sha256')"
-make fastrelease-candidate GO=/path/to/go1.25.0 FASTRELEASE_EVIDENCE_SHA256="$digest"
-rm -rf "$evidence_dir"
+trap 'rm -rf "$evidence_dir"' EXIT
+for floor in 1.25.0 1.26.0; do
+  go_bin="/path/to/go$floor"
+  export FASTRELEASE_EVIDENCE="$evidence_dir/$floor.json"
+  report="$(make -s fastrelease-prefetch GO="$go_bin")"
+  digest="$(printf '%s' "$report" | jq -er '.evidence_sha256')"
+  make fastrelease-candidate GO="$go_bin" FASTRELEASE_EVIDENCE_SHA256="$digest"
+done
 unset FASTRELEASE_EVIDENCE
 ```
 
@@ -38,7 +42,7 @@ Run public Go API compatibility checks with Go 1.26+ (CI uses Go 1.27.5 in
 full lossless mode via a standalone parallel job):
 
 ```sh
-make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.0 FASTRELEASE_API_VERSION=v0.3.1 FASTRELEASE_API_GO=/path/to/go1.27.5
+make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.1 FASTRELEASE_API_VERSION=v0.3.5 FASTRELEASE_API_GO=/path/to/go1.27.5
 ```
 
 Pass `API_SKIP_PIN_ONLY=1` only for fast local iteration when satellites only
@@ -74,7 +78,7 @@ tag archives via Go proxy/SumDB and direct origin; never copy synthetic
 candidate checksums into a committed manifest. Preserve the root's archive
 while preparing the satellites: do not rewrite the root tag.
 
-For v0.3.1 the actual dependency graph yields three tag-push batches:
+For v0.3.5 the actual dependency graph yields three tag-push batches:
 root + wire; Redis + Argon2 + gRPC server; PDP client + GORM.
 The last two batches share the same dependency layer. Publish only after
 the corresponding freeze and CI pass; each batch has at most three tags.
@@ -82,9 +86,9 @@ the corresponding freeze and CI pass; each batch has at most three tags.
 For each target (example: root), before any authorized Git operation:
 
 ```sh
-make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.1
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.5
 fastrelease status --repo . --policy-path tools/release-policy.json \
-  --version v0.3.1 --target . --remote-readback
+  --version v0.3.5 --target . --remote-readback
 ```
 
 Configure a verified remote first if none exists. Inspect the exact commit,
@@ -97,12 +101,13 @@ workflow was not triggered, use **Verify SDK Tags** with the existing version
 Once a tag is available, validate real downstream use:
 
 ```sh
-make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.1 GO=/path/to/go1.25.0
+make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.5 GO=/path/to/go1.25.0
 ```
 
-For a dependent module, replace `.` with its directory in the same commands.
-After all tags exist, `make fastrelease-check PUBLISHED=1 VERSION=v0.3.1` and
-`make fastrelease-verify VERSION=v0.3.1 GO=/path/to/go1.25.0` validate the
+For a dependent module, replace `.` with its directory and use the Go floor
+declared at its tag. After all tags exist, run `make fastrelease-check
+PUBLISHED=1 VERSION=v0.3.5`, then `make fastrelease-verify VERSION=v0.3.5
+GO=/path/to/go<floor>` once each with Go 1.25.0 and 1.26.0 to validate the
 exact tagged closures, ancestry, and real independent public consumers using
 their committed fixtures and matching public-proxy and direct-source checksums.
 For older tags such as `v0.2.0` that predate the policy file, run those two Make
@@ -128,7 +133,7 @@ metadata read-only via:
 
 ```sh
 fastrelease publish --repo . --policy-path tools/release-policy.json \
-  --version v0.3.1 --remote-readback
+  --version v0.3.5 --remote-readback
 ```
 
 Create the release only after all intended tags, real consumers and exact-tag

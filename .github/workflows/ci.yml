@@ -31,6 +31,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       sdk-floors: ${{ steps.inventory.outputs.sdk-floors }}
+      native-go: ${{ steps.inventory.outputs.native-go }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,6 +47,9 @@ jobs:
           inventory="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json)"
           sdk_floors="$(jq -c '[.modules[] | select(.role == "sdk") | .go] | unique' <<<"$inventory")"
           echo "sdk-floors=$sdk_floors" >> "$GITHUB_OUTPUT"
+          # Include test-only module floors, plus the toolchain for the full suite.
+          native_go="$(jq -c '[.modules[].go, "1.27.5"] | unique' <<<"$inventory")"
+          echo "native-go=$native_go" >> "$GITHUB_OUTPUT"
 
   # check, plan and status read the frozen commit and need no Go toolchain.
   release-gates:
@@ -86,6 +90,7 @@ jobs:
         run: make tools-check
 
   verify-native:
+    needs: modules
     name: Native (${{ matrix.os }}, Go ${{ matrix.go }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -93,7 +98,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        go: ['1.25.0', '1.27.5']
+        go: ${{ fromJSON(needs.modules.outputs.native-go) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -115,8 +120,12 @@ jobs:
             }
             throw 'Windows race detector requires MinGW GCC'
           }
-      - name: Vet and race-test root + all submodules
-        run: make test-all
+      - name: Vet and race-test at each declared minimum
+        if: matrix.go != '1.27.5'
+        run: make test-minimum test-source MATCH_GO=1
+      - name: Vet and race-test all SDK and test modules
+        if: matrix.go == '1.27.5'
+        run: make test-all test-source
 
   integration-backends:
     name: Integration (Redis + Postgres + MySQL)
@@ -149,8 +158,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.25.0'
-          cache-dependency-path: '**/go.sum'
+          go-version-file: coord/redis/go.mod
+          cache-dependency-path: coord/redis/go.sum
       - name: Require live Redis coordinator conformance suite
         env:
           FASTIAM_REDIS_ADDR: '127.0.0.1:6379'
@@ -158,12 +167,16 @@ jobs:
           set -euo pipefail
           : "${FASTIAM_REDIS_ADDR:?required}"
           log="$RUNNER_TEMP/fastiam-redis.json"
-          go -C coord/redis test -mod=readonly -race -count=1 -json -run '^TestRedisCoordinatorLiveConformance$' ./... > "$log"
+          python3 -B tools/source_go.py coord/redis test -race -count=1 -json -run '^TestRedisCoordinatorLiveConformance$' ./... > "$log"
           python3 -B tools/assert_tests.py "$log" TestRedisCoordinatorLiveConformance \
             TestRedisCoordinatorLiveConformance/EphemeralSingleUseAndValidation \
             TestRedisCoordinatorLiveConformance/LimiterAtomicAndConfigReset \
             TestRedisCoordinatorLiveConformance/RevisionsMonotonicAndSpecialChannels \
             TestRedisCoordinatorLiveConformance/CloseRejectsFurtherOps
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: store/gorm/internal/integrationtest/go.mod
+          cache-dependency-path: store/gorm/internal/integrationtest/go.sum
       - name: Require live PostgreSQL and MySQL conformance suites
         env:
           FASTIAM_POSTGRES_DSN: 'postgres://fastiam:fastiam_test_password@127.0.0.1:5432/fastiam_test?sslmode=disable'
@@ -173,7 +186,7 @@ jobs:
           : "${FASTIAM_POSTGRES_DSN:?required}"
           : "${FASTIAM_MYSQL_DSN:?required}"
           log="$RUNNER_TEMP/fastiam-sql.json"
-          go -C store/gorm/internal/integrationtest test -mod=readonly -race -count=1 -json -run '^Test(Postgres|MySQL)Store$' ./... > "$log"
+          python3 -B tools/source_go.py store/gorm/internal/integrationtest test -race -count=1 -json -run '^Test(Postgres|MySQL)Store$' ./... > "$log"
           required=()
           for backend in TestPostgresStore TestMySQLStore; do
             required+=("$backend" "$backend/EngineIdentity" "$backend/MigrationsAndPrefixIsolation" "$backend/ConcurrentPolicyUpdates" "$backend/ConsistentSnapshot")

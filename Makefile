@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := test-root
 .PHONY: help check check-zero-deps check-no-reverse-deps check-imports check-contracts \
 	docs-check tools-check tidy-check release-check \
-	vet-all test-root test-submodules test-all tidy test-tools module-matrix \
+	vet-all test-root test-submodules test-minimum test-source test-all tidy test-tools module-matrix \
 	fastrelease-check fastrelease-plan fastrelease-status fastrelease-prefetch \
 	fastrelease-candidate fastrelease-verify fastrelease-api-check
 
@@ -9,14 +9,14 @@ GO ?= go
 PYTHON ?= python3
 GOPROXY ?= direct
 GOPRIVATE ?= github.com/fastabc/*
-VERSION ?= v0.3.1
+VERSION ?= v0.3.5
 RELEASE_TARGET ?=
 FASTRELEASE ?= fastrelease
 FASTRELEASE_POLICY_PATH ?= tools/release-policy.json
 FASTRELEASE_POLICY_REF ?=
 FASTRELEASE_VERSION ?= $(VERSION)
 FASTRELEASE_BASE ?=
-FASTRELEASE_BASE_VERSION ?= v0.3.0
+FASTRELEASE_BASE_VERSION ?= v0.3.1
 FASTRELEASE_API_VERSION ?= $(VERSION)
 FASTRELEASE_API_GO ?= $(GO)
 FASTRELEASE_APIDIFF ?=
@@ -153,6 +153,28 @@ test-submodules:
 	  echo "=== test $$mod ==="; \
 	  $(GORUN) -C "$$mod" vet -mod=readonly ./...; \
 	  $(GORUN) -C "$$mod" test -mod=readonly -race -count=1 ./...; \
+	done
+
+# Use the exact supplied Go binary and discover floors from the working tree.
+# Includes test-only modules. This tests committed dependency pins, not a go.work.
+test-minimum:
+	@set -eu; version="$$($(GORUN) env GOVERSION)"; floor="$${version#go}"; count=0; \
+	for mod in . $(SUBMODULES); do \
+	  required=$$(awk '$$1 == "go" {print $$2}' "$$mod/go.mod"); \
+	  test "$$required" = "$$floor" || continue; \
+	  echo "=== Go $$floor: $$mod ==="; count=$$((count + 1)); \
+	  $(GORUN) -C "$$mod" vet -mod=readonly ./...; \
+	  $(GORUN) -C "$$mod" test -mod=readonly -race -count=1 ./...; \
+	done; test "$$count" -gt 0 || { echo "no modules declare Go $$floor" >&2; exit 1; }
+
+# Local candidate wiring is an additional gate; never weaken pinned tests.
+# The root is already tested in test-root and has no same-repository requirements.
+test-source:
+	@set -eu; version="$$($(GORUN) env GOVERSION)"; floor="$${version#go}"; \
+	for mod in $(SUBMODULES); do \
+	  if [ "$(MATCH_GO)" = 1 ] && [ "$$(awk '$$1 == "go" {print $$2}' "$$mod/go.mod")" != "$$floor" ]; then continue; fi; \
+	  echo "=== source: $$mod ==="; \
+	  $(GOENV) "$(PYTHON)" -B tools/source_go.py --go "$(GO)" "$$mod" check; \
 	done
 
 test-all: test-root test-submodules

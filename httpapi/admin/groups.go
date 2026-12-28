@@ -216,13 +216,13 @@ func (c *request) listGroupMembers() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]userView, 0, len(ids))
+	out := make([]accountView, 0, len(ids))
 	for _, key := range ids {
 		a, err := c.tx.GetAccount(c.ctx, c.realm.ID, key)
 		if err != nil {
 			return nil, err
 		}
-		v, err := c.user(a)
+		v, err := c.accountView(a)
 		if err != nil {
 			return nil, err
 		}

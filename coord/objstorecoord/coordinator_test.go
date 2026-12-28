@@ -173,11 +173,11 @@ func TestCrossReplicaStepUpSingleUse(t *testing.T) {
 	rtB, closeB := openReplica()
 	defer closeB()
 
-	acc, _, err := rtA.IAM.BootstrapSystemOwnerWithOptions(ctx, "ops@example.test", "StrongPass!2026", "ops", iam.BootstrapOptions{})
+	acc, _, err := rtA.Identity.BootstrapSystemOwnerWithOptions(ctx, "ops@example.test", "StrongPass!2026", "ops", iam.BootstrapOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	loginRes, err := rtA.IAM.Login(ctx, identity.LoginInput{
+	loginRes, err := rtA.Identity.Login(ctx, identity.LoginInput{
 		RealmID:    identity.SystemRealmID,
 		Identifier: "ops@example.test",
 		Password:   "StrongPass!2026",
@@ -185,7 +185,7 @@ func TestCrossReplicaStepUpSingleUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stepUp, err := rtA.IAM.IssueStepUpToken(ctx, iam.StepUpInput{
+	stepUp, err := rtA.Identity.IssueStepUpToken(ctx, iam.StepUpInput{
 		Principal: identity.Principal{
 			RealmID:        identity.SystemRealmID,
 			AccountID:      acc.ID,
@@ -204,11 +204,11 @@ func TestCrossReplicaStepUpSingleUse(t *testing.T) {
 	}
 
 	// Consume the one-time proof on replica B (different process/instance sharing objstore).
-	if err := rtB.IAM.ConsumeStepUpToken(ctx, loginRes.Session.ID, identity.SystemRealmID, acc.ID, "cert.export", "cert-1", stepUp.Proof); err != nil {
+	if err := rtB.Identity.ConsumeStepUpToken(ctx, loginRes.Session.ID, identity.SystemRealmID, acc.ID, "cert.export", "cert-1", stepUp.Proof); err != nil {
 		t.Fatalf("ConsumeStepUpToken on replica B: %v", err)
 	}
 	// Replay on replica A must fail.
-	if err := rtA.IAM.ConsumeStepUpToken(ctx, loginRes.Session.ID, identity.SystemRealmID, acc.ID, "cert.export", "cert-1", stepUp.Proof); !errors.Is(err, iam.ErrStepUpInvalid) && !errors.Is(err, iam.ErrStepUpRequired) {
+	if err := rtA.Identity.ConsumeStepUpToken(ctx, loginRes.Session.ID, identity.SystemRealmID, acc.ID, "cert.export", "cert-1", stepUp.Proof); !errors.Is(err, iam.ErrStepUpInvalid) && !errors.Is(err, iam.ErrStepUpRequired) {
 		t.Fatalf("replay on replica A = %v, want step-up error", err)
 	}
 }

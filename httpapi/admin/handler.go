@@ -66,6 +66,7 @@ type Handler struct {
 	cfg         Config
 	rt          *fastiam.Runtime
 	handler     http.Handler
+	operations  []Operation
 	invitations *iam.InvitationService
 }
 
@@ -91,7 +92,7 @@ func (f FeatureFlags) freeze() FeatureFlags {
 
 func NewHandler(cfg Config) (*Handler, error) {
 	rt := cfg.Runtime
-	if rt == nil || rt.IAM == nil || rt.Store == nil || rt.Realms == nil || rt.Scopes == nil || rt.Policy == nil || rt.Audit == nil || rt.Invitations == nil {
+	if rt == nil || rt.Identity == nil || rt.Store == nil || rt.Realms == nil || rt.Scopes == nil || rt.Policy == nil || rt.Audit == nil || rt.Invitations == nil {
 		return nil, errors.New("httpapi/admin: complete runtime required")
 	}
 	if cfg.Mode == "" {
@@ -123,7 +124,9 @@ func NewHandler(cfg Config) (*Handler, error) {
 		if cfg.RealmRouting == RealmRoutingPath && !slices.Contains([]string{"realms", "scopes", "policy", "permissions"}, group) {
 			path = "/realms/{realmId}" + path
 		}
-		mux.HandleFunc(method+" "+path, func(w http.ResponseWriter, r *http.Request) { h.serve(w, r, op, group) })
+		operation := op.describe(method, path)
+		mux.HandleFunc(method+" "+path, func(w http.ResponseWriter, r *http.Request) { h.serve(w, r, op, group, operation.Mutating) })
+		h.operations = append(h.operations, operation)
 	}
 	h.handler = mux
 	if cfg.HostSecurity != nil {
@@ -139,7 +142,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		if err != nil {
 			return nil, err
 		}
-		h.handler = csrf(middleware.Authenticate(rt.IAM, id.NewRealmSet(id.SystemRealmID), true)(mux))
+		h.handler = csrf(middleware.Authenticate(rt.Identity, id.NewRealmSet(id.SystemRealmID), true)(mux))
 	}
 	return h, nil
 }
@@ -180,22 +183,27 @@ func (c *request) decode(dst any) error {
 	return nil
 }
 
-func (h *Handler) serve(w http.ResponseWriter, r *http.Request, op route, group string) {
-	p, ok := id.PrincipalFrom(r.Context())
+func systemPrincipal(ctx context.Context) (id.Principal, error) {
+	p, ok := id.PrincipalFrom(ctx)
 	if !ok || p.AccountID == "" || p.RealmID == "" || p.CredentialID == "" {
-		writeError(w, iam.ErrUnauthorized)
-		return
+		return id.Principal{}, iam.ErrUnauthorized
 	}
 	// Platform IAM permissions are reserved to system principals even when
 	// the target is a single business realm. Never rewrite the actor's realm.
 	if p.RealmID != id.SystemRealmID {
-		writeError(w, iam.ErrForbidden)
+		return id.Principal{}, iam.ErrForbidden
+	}
+	return p, nil
+}
+
+func (h *Handler) serve(w http.ResponseWriter, r *http.Request, op route, group string, write bool) {
+	p, err := systemPrincipal(r.Context())
+	if err != nil {
+		writeError(w, err)
 		return
 	}
 	ctx := domain.WithRequestMeta(r.Context(), middleware.RequestMetaForRequest(r))
-	c := &request{Handler: h, ctx: ctx, r: r, op: op, group: group, id: r.PathValue("id"), actor: p, query: r.URL.Query(), now: time.Now().UTC()}
-	c.write = r.Method != "GET" && r.Method != "HEAD" && !slices.Contains([]string{"previewBinding", "previewGrant", "dryRunRole", "explainPolicyDecision"}, op.action)
-	var err error
+	c := &request{Handler: h, ctx: ctx, r: r, op: op, group: group, id: r.PathValue("id"), actor: p, query: r.URL.Query(), write: write, now: time.Now().UTC()}
 	c.page, err = pagex.ParseQuery(r, pagex.Policy{})
 	if err != nil {
 		writeError(w, domain.ErrInvalid)
@@ -226,7 +234,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, op route, group 
 		if c.write && !c.realm.Enabled {
 			return iam.ErrRealmDisabled
 		}
-		c.actor, err = h.rt.IAM.VerifyDeferredCredentialOnStore(ctx, tx, p, "")
+		c.actor, err = h.rt.Identity.VerifyDeferredCredentialOnStore(ctx, tx, p, "")
 		if err != nil {
 			return err
 		}
@@ -394,7 +402,7 @@ func (c *request) stepUp(action string) error {
 		return iam.ErrForbidden
 	}
 	if c.cfg.RequireTOTPStepUp {
-		return c.rt.IAM.ConsumeStepUpTokenTOTP(c.ctx, p.SessionID, p.RealmID, p.AccountID, action, c.id, c.r.Header.Get(iam.StepUpHeader))
+		return c.rt.Identity.ConsumeStepUpTokenTOTP(c.ctx, p.SessionID, p.RealmID, p.AccountID, action, c.id, c.r.Header.Get(iam.StepUpHeader))
 	}
 	return c.rt.ConsumeStepUp(c.ctx, c.r, action, c.id)
 }

@@ -32,15 +32,15 @@ func TestOperationsSeparationOfAccountAndRoleAdministration(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := realm.RootScopeID
-	admin := operation(t, f, "POST", "/users", map[string]any{"email": "directory.admin@example.test", "display_name": "Directory admin"}, 201)
+	admin := operation(t, f, "POST", "/accounts", map[string]any{"email": "directory.admin@example.test", "display_name": "Directory admin"}, 201)
 	actorID := admin["id"].(string)
-	if err := f.rt.IAM.SetPassword(ctx, realm.ID, actorID, fixturePassword); err != nil {
+	if err := f.rt.Identity.SetPassword(ctx, realm.ID, actorID, fixturePassword); err != nil {
 		t.Fatal(err)
 	}
 	operatorRole := operation(t, f, "POST", "/roles", map[string]any{"scope_id": root, "name": "Directory administration", "rules": map[string]string{"iam:accounts.read": "ALLOW", "iam:accounts.write": "ALLOW"}}, 201)
 	readerRole := operation(t, f, "POST", "/roles", map[string]any{"scope_id": root, "name": "Reader", "rules": map[string]string{"iam:accounts.read": "ALLOW"}}, 201)
 	operation(t, f, "POST", "/bindings", map[string]any{"scope_id": root, "role_id": operatorRole["id"], "subject_type": "account", "subject_id": actorID}, 201)
-	session, err := f.rt.IAM.Login(ctx, id.LoginInput{RealmID: realm.ID, Identifier: admin["email"].(string), Password: fixturePassword, HTTPS: true})
+	session, err := f.rt.Identity.Login(ctx, id.LoginInput{RealmID: realm.ID, Identifier: admin["email"].(string), Password: fixturePassword, HTTPS: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,9 +49,9 @@ func TestOperationsSeparationOfAccountAndRoleAdministration(t *testing.T) {
 
 	// A directory administrator is authorized to manage a directory account,
 	// not to assign roles without the independent bindings permission.
-	operation(t, &limited, "POST", "/users", map[string]any{"email": "directory.user@example.test", "display_name": "Directory user"}, 201)
+	operation(t, &limited, "POST", "/accounts", map[string]any{"email": "directory.user@example.test", "display_name": "Directory user"}, 201)
 	em := "reader.new@example.test"
-	operation(t, &limited, "POST", "/users", map[string]any{"email": em, "display_name": "Reader", "role_id": readerRole["id"]}, 403)
+	operation(t, &limited, "POST", "/accounts", map[string]any{"email": em, "display_name": "Reader", "role_id": readerRole["id"]}, 403)
 	page, err := f.rt.Store.PageAccounts(ctx, store.AccountFilter{RealmID: realm.ID, Limit: 50, Search: em})
 	if err != nil || page.Total != 0 {
 		t.Fatalf("rejected directory operation persisted account: %d, %v", page.Total, err)
@@ -60,13 +60,13 @@ func TestOperationsSeparationOfAccountAndRoleAdministration(t *testing.T) {
 
 func TestOperationsLastSystemAdminGuard(t *testing.T) {
 	f := newFixture(t, nil)
-	w := f.do("PATCH", "/users/"+f.owner.ID, `{"admin_state":"disabled"}`, nil)
+	w := f.do("PATCH", "/accounts/"+f.owner.ID, `{"admin_state":"disabled"}`, nil)
 	requireOperationCode(t, w, http.StatusConflict, "LAST_SYSTEM_ADMIN")
 	owner, err := f.rt.Store.GetAccount(t.Context(), id.SystemRealmID, f.owner.ID)
 	if err != nil || owner.AdminState != id.AccountAdminEnabled {
 		t.Fatal("last administrator guard did not preserve account")
 	}
-	if w := f.do("GET", "/users", "", nil); w.Code != 200 {
+	if w := f.do("GET", "/accounts", "", nil); w.Code != 200 {
 		t.Fatalf("last administrator session interrupted: %d", w.Code)
 	}
 }
@@ -81,7 +81,7 @@ func TestOperationsNativeSecretRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireOperationCode(t, f.do("POST", path, "", nil), http.StatusForbidden, "STEP_UP_REQUIRED")
-	auth, err := identity.NewHandler(identity.Config{Auth: f.rt.IAM, RealmID: id.SystemRealmID})
+	auth, err := identity.NewHandler(identity.Config{Auth: f.rt.Identity, RealmID: id.SystemRealmID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,14 +133,14 @@ func TestOperationsScopeAndRealmValidation(t *testing.T) {
 
 	header := map[string]string{"X-FastUI-Realm": "first"}
 	body := `{"email":"scope.user@example.test","display_name":"Scope user","scope_id":"` + second.ID + `"}`
-	requireOperationCode(t, f.do("POST", "/users", body, header), http.StatusForbidden, "ERR_FORBIDDEN")
+	requireOperationCode(t, f.do("POST", "/accounts", body, header), http.StatusForbidden, "ERR_FORBIDDEN")
 	body = `{"email":"scope.user@example.test","display_name":"Scope user","scope_id":"` + first.ID + `"}`
-	if w := f.do("POST", "/users", body, header); w.Code != http.StatusCreated {
+	if w := f.do("POST", "/accounts", body, header); w.Code != http.StatusCreated {
 		t.Fatalf("valid realm creation failed: %d %s", w.Code, w.Body.String())
 	}
 	operation(t, f, "PATCH", "/realms/first", map[string]any{"enabled": false}, 200)
 	body = `{"email":"disabled.user@example.test","display_name":"Disabled realm user"}`
-	requireOperationCode(t, f.do("POST", "/users", body, header), http.StatusForbidden, "ERR_FORBIDDEN")
+	requireOperationCode(t, f.do("POST", "/accounts", body, header), http.StatusForbidden, "ERR_FORBIDDEN")
 	page, err := f.rt.Store.PageAccounts(ctx, store.AccountFilter{RealmID: "first", Limit: 50})
 	if err != nil || page.Total != 1 {
 		t.Fatalf("mismatched scope or disabled realm mutated accounts: %d, %v", page.Total, err)

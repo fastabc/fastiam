@@ -75,7 +75,7 @@ func (c *Coordinator) Take(ctx context.Context, key string, limit int, window ti
 		if applyErr == nil {
 			return true, 0, nil
 		}
-		if errors.Is(applyErr, objstore.ErrConflict) && !objstore.IsNotFenced(applyErr) {
+		if errors.Is(applyErr, objstore.ErrConflict) && !objstore.IsFenceRejected(applyErr) {
 			continue
 		}
 		return false, 0, applyErr
@@ -138,7 +138,7 @@ func (c *Coordinator) PublishRevision(ctx context.Context, channel coord.Revisio
 		if applyErr == nil {
 			return nil
 		}
-		if errors.Is(applyErr, objstore.ErrConflict) && !objstore.IsNotFenced(applyErr) {
+		if errors.Is(applyErr, objstore.ErrConflict) && !objstore.IsFenceRejected(applyErr) {
 			continue
 		}
 		return applyErr

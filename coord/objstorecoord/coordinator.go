@@ -193,7 +193,7 @@ func (c *Coordinator) GetAndDelete(ctx context.Context, namespace, key string) (
 			Delete: true,
 		}})
 		if errors.Is(delErr, objstore.ErrConflict) {
-			if objstore.IsNotFenced(delErr) {
+			if objstore.IsFenceRejected(delErr) {
 				return nil, false, delErr
 			}
 			continue

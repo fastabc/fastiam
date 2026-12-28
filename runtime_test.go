@@ -61,7 +61,7 @@ func TestSingleRealmAndMultiRealmFacades(t *testing.T) {
 	}); err == nil {
 		t.Fatal("single-realm MaxDepth=1 must reject nested scope")
 	}
-	owner, _, err := single.IAM.BootstrapSystemOwner(ctx, "root@example.test", "StrongPass-2026!", "Root")
+	owner, _, err := single.Identity.BootstrapSystemOwner(ctx, "root@example.test", "StrongPass-2026!", "Root")
 	if err != nil {
 		t.Fatal(err)
 	}

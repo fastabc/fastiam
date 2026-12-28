@@ -82,10 +82,10 @@ try {
   assert.equal(sessionCookie.sameSite, 'Lax')
   assert.equal(await page.evaluate(() => document.cookie.includes('__Host-')), false)
 
-  const users = await page.evaluate(() => window.probe.list())
-  assert.equal(users.total, 1)
-  assert(users.items.some(u => u.id === login.account.id))
-  const createResponse = page.waitForResponse(r => r.url() === main + '/api/v1/iam/users' && r.request().method() === 'POST')
+  const accounts = await page.evaluate(() => window.probe.list())
+  assert.equal(accounts.total, 1)
+  assert(accounts.items.some(u => u.id === login.account.id))
+  const createResponse = page.waitForResponse(r => r.url() === main + '/api/v1/iam/accounts' && r.request().method() === 'POST')
   const created = await page.evaluate(() => window.probe.create())
   const createHTTP = await createResponse
   assert.equal(createHTTP.status(), 201)
@@ -100,15 +100,15 @@ try {
   const profile = await page.evaluate(() => window.probe.profile())
   assert.equal(profile.display_name, 'Fixture 管理员')
   assert.equal((await page.evaluate(() => window.probe.me())).display_name, 'Fixture 管理员')
-  assert((await page.evaluate(() => window.probe.audit())).items.some(a => a.action === 'iam.createUser'))
+  assert((await page.evaluate(() => window.probe.audit())).items.some(a => a.action === 'iam.createAccount'))
 
   // Same-site but a distinct origin: the real browser sends the secure cookie,
   // and the native server must deny the write before inspecting its body.
   const other = await context.newPage()
   await other.goto(secondary)
-  const crossResponse = other.waitForResponse(r => r.url() === main + '/api/v1/iam/users' && r.request().method() === 'POST')
+  const crossResponse = other.waitForResponse(r => r.url() === main + '/api/v1/iam/accounts' && r.request().method() === 'POST')
   await other.evaluate(async main => {
-    const res = await fetch(main + '/api/v1/iam/users', {
+    const res = await fetch(main + '/api/v1/iam/accounts', {
       method: 'POST', mode: 'no-cors', credentials: 'include',
       headers: { 'Content-Type': 'text/plain' },
       body: JSON.stringify({ email: 'fixture-secondary@example.test', display_name: 'Secondary fixture' }),

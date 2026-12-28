@@ -2,7 +2,23 @@
 
 All notable changes to `fastiam` are documented in this file.
 
-## Unreleased
+## [v0.3.5] (candidate)
+
+### SDK and dependencies
+
+- Adopt FastKit v0.3.5 while keeping the root Go 1.25.0 minimum and
+  FastKit-only dependency graph. FastConf is not an IAM dependency.
+- Update gRPC v1.86.0, protobuf v1.36.12, go-redis v9.24.1 and
+  x/crypto v0.62.0. Their affected SDK modules require Go 1.26.0;
+  the root and GORM SDK retain Go 1.25.0.
+- Update isolated SQL integration drivers to MySQL v1.11.0 and pgx v5.14.1,
+  retaining GORM v1.31.2 and keeping database drivers outside the SDK.
+- Keep published same-repository dependency versions pinned until the
+  staged SDK release. Do not treat candidate archives as published checksums.
+
+- Name the SDK authentication service `Runtime.Identity`. The native admin
+  account directory uses `/accounts` for both human and service accounts;
+  `iam:accounts.read` and `iam:accounts.write` remain the required permissions.
 
 - Mount the native administration handler with transaction-bound authorization,
   server-enforced Step-Up, feature flags and an explicit host security hook.
@@ -14,7 +30,7 @@ All notable changes to `fastiam` are documented in this file.
 - Add `coord/objstorecoord`, an object-store-backed `coord.Coordinator` using
   exact-revision CAS single-use deletes, atomic window limiters, and
   watch-backed revision broadcasts so shared-objstore HA deployments do not
-  require a separate Redis cluster. Preserve `objstore.ErrNotFenced` across
+  require a separate Redis cluster. Preserve `objstore.ErrFenceRejected` across
   `store/kv.ObjectStoreBackend` and map fenced write loss to HTTP 503.
 
 ## [v0.3.1]

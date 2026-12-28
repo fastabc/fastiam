@@ -26,7 +26,7 @@
         "required": ["code", "error"],
         "properties": { "code": { "type": "string" }, "error": { "type": "string" } }
       },
-      "CreateUserRequest": {
+      "CreateAccountRequest": {
         "type": "object",
         "required": ["email", "display_name"],
         "properties": {
@@ -39,7 +39,7 @@
           "scope_id": { "type": "string" }
         }
       },
-      "IAMUser": {
+      "IAMAccount": {
         "type": "object",
         "required": ["id", "email", "display_name", "admin_state"],
         "properties": {
@@ -54,6 +54,22 @@
           "locked_until": { "type": "string", "format": "date-time" },
           "attributes": { "type": "object", "additionalProperties": { "type": "string" } },
           "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AccountPage": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMAccount" } },
+          "total": { "type": "integer" }, "limit": { "type": "integer" }, "offset": { "type": "integer" }
+        }
+      },
+      "UpdateAccountRequest": {
+        "type": "object",
+        "properties": {
+          "display_name": { "type": "string" }, "username": { "type": "string" },
+          "admin_state": { "type": "string", "enum": ["enabled", "disabled", "locked_permanent"] },
+          "attributes": { "type": "object", "additionalProperties": { "type": "string" } }
         }
       },
       "IAMGroup": {
@@ -301,24 +317,38 @@
     }
   },
   "paths": {
-    "/api/v1/users": {
-      "get": { "operationId": "listUsers", "x-fastiam-required-permission": "iam:accounts.read", "summary": "Page accounts in realm", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }, { "$ref": "#/components/parameters/Query" }], "responses": { "200": { "description": "Paged users" } } },
+    "/api/v1/accounts": {
+      "get": {
+        "operationId": "listAccounts", "x-fastiam-required-permission": "iam:accounts.read", "summary": "Page accounts in realm",
+        "parameters": [
+          { "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }, { "$ref": "#/components/parameters/Query" },
+          { "name": "kind", "in": "query", "schema": { "type": "string", "enum": ["human", "service"] } },
+          { "name": "admin_state", "in": "query", "schema": { "type": "string", "enum": ["enabled", "disabled", "locked_permanent"] } }
+        ],
+        "responses": { "200": { "description": "Paged accounts", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AccountPage" } } } } }
+      },
       "post": {
-        "operationId": "createUser", "x-fastiam-required-permission": "iam:accounts.write",
+        "operationId": "createAccount", "x-fastiam-required-permission": "iam:accounts.write",
         "summary": "Create human or service account with any requested initial assignments",
-        "description": "Creating users with assignments requires additional authorization in the same transaction and target realm and scope; account-create permission alone is not authority to grant membership or roles.",
+        "description": "Creating accounts with assignments requires additional authorization in the same transaction and target realm and scope; account-create permission alone is not authority to grant membership or roles.",
         "requestBody": {
           "required": true,
-          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateUserRequest" } } }
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateAccountRequest" } } }
         },
-        "responses": { "201": { "description": "Created user", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMUser" } } } } }
+        "responses": { "201": { "description": "Created account", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMAccount" } } } } }
       }
     },
-    "/api/v1/users/{id}": {
-      "patch": { "operationId": "updateUser", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Update account profile, admin state, or attributes", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated user" } } }
+    "/api/v1/accounts/{id}": {
+      "patch": {
+        "operationId": "updateAccount", "x-fastiam-required-permission": "iam:accounts.write",
+        "summary": "Update account profile, admin state, or attributes",
+        "parameters": [{ "$ref": "#/components/parameters/ID" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateAccountRequest" } } } },
+        "responses": { "200": { "description": "Updated account", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMAccount" } } } } }
+      }
     },
     "/api/v1/accounts/{id}/unlock": {
-      "post": { "operationId": "unlockAccount", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Clear login failure counter and temporary lock", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Unlocked user" } } }
+      "post": { "operationId": "unlockAccount", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Clear login failure counter and temporary lock", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Unlocked account" } } }
     },
     "/api/v1/accounts/{id}/reset-password": {
       "post": { "operationId": "resetAccountPassword", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Generate one-time password reset link", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Reset URL payload" } } }
