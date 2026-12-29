@@ -59,6 +59,23 @@ func New(cfg Config) (*Matcher, error) {
 	return &Matcher{enabled: true, set: ruleset.CompileIPSet(prefixes)}, nil
 }
 
+// NewFromPrefixes compiles pre-parsed netip.Prefix entries (such as output from
+// fastkit/geo.LoadGeoIPPrefixes) into an immutable IPSet allowlist matcher.
+// Invalid or zoned prefixes are rejected regardless of enabled.
+func NewFromPrefixes(enabled bool, prefixes []netip.Prefix) (*Matcher, error) {
+	clean := make([]netip.Prefix, 0, len(prefixes))
+	for _, p := range prefixes {
+		if !p.IsValid() || p.Addr().Zone() != "" {
+			return nil, fmt.Errorf("ipfilter: invalid prefix %q", p.String())
+		}
+		clean = append(clean, p)
+	}
+	if !enabled {
+		return &Matcher{enabled: false}, nil
+	}
+	return &Matcher{enabled: true, set: ruleset.CompileIPSet(clean)}, nil
+}
+
 // Enabled reports whether allowlist enforcement is turned on.
 func (m *Matcher) Enabled() bool {
 	return m != nil && m.enabled

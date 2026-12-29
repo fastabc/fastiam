@@ -10,6 +10,7 @@ import (
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -65,6 +66,9 @@ func insertGroupMembers(db *gorm.DB, groupID string, memberIDs []string, now tim
 // --- Accounts ---
 
 func (s *Store) CreateAccount(ctx context.Context, a domainid.Account) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	a.Email, a.Username = strings.ToLower(strings.TrimSpace(a.Email)), strings.ToLower(strings.TrimSpace(a.Username))
 	if a.Kind == "" {
 		a.Kind = domainid.AccountKindHuman
@@ -141,7 +145,7 @@ func (s *Store) LockAccountForLogin(ctx context.Context, realmID, identifier str
 	return toAccount(m)
 }
 
-func (s *Store) PageAccounts(ctx context.Context, filter store.AccountFilter) (domain.Page[domainid.Account], error) {
+func (s *Store) PageAccounts(ctx context.Context, filter store.AccountFilter) (pagex.Page[domainid.Account], error) {
 	if filter.IDs != nil && len(filter.IDs) == 0 {
 		return makePage[domainid.Account](nil, 0, filter.Limit, filter.Offset), nil
 	}
@@ -174,17 +178,17 @@ func (s *Store) PageAccounts(ctx context.Context, filter store.AccountFilter) (d
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
-		return domain.Page[domainid.Account]{}, err
+		return pagex.Page[domainid.Account]{}, err
 	}
 	var models []accountModel
 	if err := applyPage(q.Order("id ASC"), filter.Limit, filter.Offset).Find(&models).Error; err != nil {
-		return domain.Page[domainid.Account]{}, err
+		return pagex.Page[domainid.Account]{}, err
 	}
 	items := make([]domainid.Account, 0, len(models))
 	for _, m := range models {
 		acc, err := toAccount(m)
 		if err != nil {
-			return domain.Page[domainid.Account]{}, err
+			return pagex.Page[domainid.Account]{}, err
 		}
 		items = append(items, acc)
 	}
@@ -192,6 +196,9 @@ func (s *Store) PageAccounts(ctx context.Context, filter store.AccountFilter) (d
 }
 
 func (s *Store) UpdateAccount(ctx context.Context, a domainid.Account) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(a.RealmID) == "" || strings.TrimSpace(a.ID) == "" {
 		return domain.ErrNotFound
 	}
@@ -208,6 +215,9 @@ func (s *Store) UpdateAccount(ctx context.Context, a domainid.Account) error {
 }
 
 func (s *Store) SetAccountLastLogin(ctx context.Context, realmID, accountID string, at time.Time, ip, method string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	res := s.db.WithContext(ctx).Model(&accountModel{}).Where("realm_id = ? AND id = ?", realmID, accountID).Updates(map[string]any{
 		"last_login_at": &at, "last_login_ip": ip, "last_login_method": method,
 		"failed_login_attempts": 0, "last_login_failure_at": nil, "locked_until": nil, "updated_at": time.Now().UTC(),
@@ -216,6 +226,9 @@ func (s *Store) SetAccountLastLogin(ctx context.Context, realmID, accountID stri
 }
 
 func (s *Store) SetAccountLoginAttempts(ctx context.Context, realmID, accountID string, failures int, failedAt, lockUntil *time.Time) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	res := s.db.WithContext(ctx).Model(&accountModel{}).Where("realm_id = ? AND id = ?", realmID, accountID).Updates(map[string]any{
 		"failed_login_attempts": failures, "last_login_failure_at": failedAt, "locked_until": lockUntil, "updated_at": time.Now().UTC(),
 	})
@@ -223,8 +236,10 @@ func (s *Store) SetAccountLoginAttempts(ctx context.Context, realmID, accountID 
 }
 
 func (s *Store) DeleteAccount(ctx context.Context, realmID, accountID string) error {
-	s.markPolicyDirty()
-	return s.runDBTx(ctx, func(db *gorm.DB) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		if err := s.checkAffected(db.Delete(&accountModel{}, "realm_id = ? AND id = ?", realmID, accountID)); err != nil {
 			return err
 		}
@@ -243,11 +258,18 @@ func (s *Store) DeleteAccount(ctx context.Context, realmID, accountID string) er
 		}
 		return nil
 	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 // --- Password Resets ---
 
 func (s *Store) PutPasswordReset(ctx context.Context, reset domainid.PasswordReset) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if reset.CreatedAt.IsZero() {
 		reset.CreatedAt = time.Now().UTC()
 	}
@@ -264,6 +286,9 @@ func (s *Store) PutPasswordReset(ctx context.Context, reset domainid.PasswordRes
 }
 
 func (s *Store) ConsumePasswordReset(ctx context.Context, realmID, tokenHash string, now time.Time) (string, error) {
+	if err := s.checkWrite(); err != nil {
+		return "", err
+	}
 	var accountID string
 	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		const cond = "realm_id = ? AND token_hash = ? AND kind = ? AND expires_at > ?"
@@ -288,19 +313,24 @@ func (s *Store) ConsumePasswordReset(ctx context.Context, realmID, tokenHash str
 }
 
 func (s *Store) DeletePasswordResets(ctx context.Context, realmID, accountID string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	return s.db.WithContext(ctx).Where("realm_id = ? AND account_id = ? AND kind = ?", realmID, accountID, authTokenKindPasswordReset).Delete(&authTokenModel{}).Error
 }
 
 // --- Groups ---
 
 func (s *Store) CreateGroup(ctx context.Context, g domainid.Group) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	if g.CreatedAt.IsZero() {
 		g.CreatedAt = now
 	}
 	g.UpdatedAt = g.CreatedAt
-	return s.runDBTx(ctx, func(db *gorm.DB) error {
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		m := groupModel{
 			ID: g.ID, RealmID: g.RealmID, ScopeID: g.ScopeID, ParentID: g.ParentID,
 			Name: g.Name, Description: g.Description, CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt,
@@ -310,6 +340,10 @@ func (s *Store) CreateGroup(ctx context.Context, g domainid.Group) error {
 		}
 		return insertGroupMembers(db, g.ID, g.MemberIDs, now)
 	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) GetGroup(ctx context.Context, realmID, groupID string) (domainid.Group, error) {
@@ -369,9 +403,11 @@ func (s *Store) groupsWithMembers(ctx context.Context, rows []groupModel) ([]dom
 }
 
 func (s *Store) UpdateGroup(ctx context.Context, g domainid.Group) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
-	return s.runDBTx(ctx, func(db *gorm.DB) error {
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		if err := s.byRealmAndID(db.Model(&groupModel{}), g.RealmID, g.ID).Updates(map[string]any{
 			"scope_id": g.ScopeID, "parent_id": g.ParentID, "name": g.Name, "description": g.Description, "updated_at": now,
 		}).Error; err != nil {
@@ -389,11 +425,17 @@ func (s *Store) UpdateGroup(ctx context.Context, g domainid.Group) error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) DeleteGroup(ctx context.Context, realmID, groupID string) error {
-	s.markPolicyDirty()
-	return s.runDBTx(ctx, func(db *gorm.DB) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		var group groupModel
 		if err := s.withRowUpdateLock(s.byRealmAndID(db, realmID, groupID)).Select("id", "realm_id").Take(&group).Error; err != nil {
 			return s.mapErr(err)
@@ -423,25 +465,45 @@ func (s *Store) DeleteGroup(ctx context.Context, realmID, groupID string) error 
 		}
 		return db.Delete(&groupMemberModel{}, "group_id = ?", groupID).Error
 	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) AddGroupMember(ctx context.Context, realmID, groupID, accountID string) error {
-	s.markPolicyDirty()
-	var g groupModel
-	if err := s.byRealmAndID(s.db.WithContext(ctx), realmID, groupID).Take(&g).Error; err != nil {
-		return s.mapErr(err)
+	if err := s.checkWrite(); err != nil {
+		return err
 	}
-	mem := groupMemberModel{GroupID: groupID, AccountID: accountID, CreatedAt: time.Now().UTC()}
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&mem).Error
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
+		var g groupModel
+		if err := s.byRealmAndID(db, realmID, groupID).Take(&g).Error; err != nil {
+			return s.mapErr(err)
+		}
+		mem := groupMemberModel{GroupID: groupID, AccountID: accountID, CreatedAt: time.Now().UTC()}
+		return db.Clauses(clause.OnConflict{DoNothing: true}).Create(&mem).Error
+	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) RemoveGroupMember(ctx context.Context, realmID, groupID, accountID string) error {
-	s.markPolicyDirty()
-	var g groupModel
-	if err := s.byRealmAndID(s.db.WithContext(ctx), realmID, groupID).Take(&g).Error; err != nil {
-		return s.mapErr(err)
+	if err := s.checkWrite(); err != nil {
+		return err
 	}
-	return s.checkAffected(s.db.WithContext(ctx).Delete(&groupMemberModel{}, "group_id = ? AND account_id = ?", groupID, accountID))
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
+		var g groupModel
+		if err := s.byRealmAndID(db, realmID, groupID).Take(&g).Error; err != nil {
+			return s.mapErr(err)
+		}
+		return s.checkAffected(db.Delete(&groupMemberModel{}, "group_id = ? AND account_id = ?", groupID, accountID))
+	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) ListGroupMemberIDs(ctx context.Context, realmID, groupID string) ([]string, error) {

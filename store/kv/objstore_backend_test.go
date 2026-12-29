@@ -309,4 +309,7 @@ func TestObjectStoreFileHandoff(t *testing.T) {
 	if _, err := wrong.Get(ctx, "iam/meta/policy_version"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatal(err)
 	}
+	if _, err := next.Get(ctx, "iam/bad\x00key"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("control-char key want ErrNotFound, got %v", err)
+	}
 }

@@ -4,10 +4,10 @@ import (
 	"context"
 	"time"
 
-	"github.com/fastabc/fastiam/domain"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/internal/memstate"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (s *Store) CreateInvitation(ctx context.Context, inv domainid.Invitation) error {
@@ -28,9 +28,9 @@ func (s *Store) GetInvitationByTokenHash(ctx context.Context, tokenHash string) 
 	return s.readState().GetInvitationByTokenHash(tokenHash)
 }
 
-func (s *Store) PageInvitations(ctx context.Context, f store.InvitationFilter, now time.Time) (domain.Page[domainid.Invitation], error) {
+func (s *Store) PageInvitations(ctx context.Context, f store.InvitationFilter, now time.Time) (pagex.Page[domainid.Invitation], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[domainid.Invitation]{}, err
+		return pagex.Page[domainid.Invitation]{}, err
 	}
 	return s.readState().PageInvitations(f, now), nil
 }

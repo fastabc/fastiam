@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/httpapi/middleware"
 	"github.com/fastabc/fastkit/httpx"
 )
 
@@ -35,17 +36,17 @@ type meCeiling struct {
 func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 	p, ok := domainid.PrincipalFrom(r.Context())
 	if !ok {
-		writeErr(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
+		middleware.WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
 		return
 	}
 	if p.RealmID == "" || p.AccountID == "" || !p.Kind.Valid() {
-		writeErr(w, http.StatusInternalServerError, "ERR_INTERNAL", "invalid authenticated identity")
+		middleware.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", "invalid authenticated identity")
 		return
 	}
 	switch p.CredentialKind {
 	case domainid.AuthenticatedSession, domainid.AuthenticatedPAT, domainid.AuthenticatedServiceKey, domainid.AuthenticatedClientCredentials:
 	default:
-		writeErr(w, http.StatusInternalServerError, "ERR_INTERNAL", "invalid authenticated identity")
+		middleware.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", "invalid authenticated identity")
 		return
 	}
 	view := meResponse{
@@ -63,7 +64,7 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 		view.Username = p.Username
 		enabled, err := h.auth.HasActiveTOTP(r.Context(), p.RealmID, p.AccountID)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "ERR_INTERNAL", "failed to read enrollment")
+			writeIAMError(w, err)
 			return
 		}
 		view.TOTPEnabled = &enabled

@@ -23,6 +23,7 @@ const (
 	ActionAccountResetPassword = "iam.account.reset_password"
 	ActionAccountResetLink     = "iam.account.reset_link"
 	ActionAccountUnlock        = "iam.account.unlock"
+	ActionAccountUpdateProfile = "iam.account.update_profile"
 
 	ActionTokenIssue  = "iam.token.issue"
 	ActionTokenRevoke = "iam.token.revoke"

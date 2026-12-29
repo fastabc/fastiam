@@ -3,11 +3,13 @@ package memstate
 import (
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (st *State) AppendAudit(ev domainaudit.Event) error {
@@ -25,7 +27,7 @@ func (st *State) AppendAudit(ev domainaudit.Event) error {
 	return nil
 }
 
-func (st *State) PageAudits(f store.AuditEventFilter) domain.Page[domainaudit.Event] {
+func (st *State) PageAudits(f store.AuditEventFilter) pagex.Page[domainaudit.Event] {
 	var list []domainaudit.Event
 	for _, ev := range st.Audits {
 		if f.RealmID != "" && ev.RealmID != f.RealmID {
@@ -61,7 +63,7 @@ func (st *State) PageAudits(f store.AuditEventFilter) domain.Page[domainaudit.Ev
 		if f.Until != nil && ev.OccurredAt.After(*f.Until) {
 			continue
 		}
-		if f.Search != "" && !(containsFold(ev.Action, f.Search) || containsFold(ev.Target, f.Search) || containsFold(ev.ActorName, f.Search) || containsFold(ev.ActorID, f.Search) || containsFold(ev.IP, f.Search)) {
+		if search := strings.TrimSpace(f.Search); search != "" && !(containsFold(ev.Action, search) || containsFold(ev.Target, search) || containsFold(ev.ActorName, search) || containsFold(ev.ActorID, search) || containsFold(ev.IP, search)) {
 			continue
 		}
 		list = append(list, ev)
@@ -73,7 +75,7 @@ func (st *State) PageAudits(f store.AuditEventFilter) domain.Page[domainaudit.Ev
 		return list[i].ID > list[j].ID
 	})
 	items, total := SlicePage(list, f.Limit, f.Offset)
-	p := domain.NewPage(items)
+	p := pagex.NewPage(items)
 	p.Total = total
 	p.Limit = f.Limit
 	p.Offset = max(0, f.Offset)
@@ -112,7 +114,7 @@ func (st *State) AppendLoginEvent(ev domainaudit.LoginEvent) error {
 	return nil
 }
 
-func (st *State) PageLoginEvents(f store.LoginEventFilter) domain.Page[domainaudit.LoginEvent] {
+func (st *State) PageLoginEvents(f store.LoginEventFilter) pagex.Page[domainaudit.LoginEvent] {
 	var list []domainaudit.LoginEvent
 	for _, ev := range st.LoginEvents {
 		if f.RealmID != "" && ev.RealmID != f.RealmID {
@@ -145,7 +147,7 @@ func (st *State) PageLoginEvents(f store.LoginEventFilter) domain.Page[domainaud
 		return list[i].ID > list[j].ID
 	})
 	items, total := SlicePage(list, f.Limit, f.Offset)
-	p := domain.NewPage(items)
+	p := pagex.NewPage(items)
 	p.Total = total
 	p.Limit = f.Limit
 	p.Offset = max(0, f.Offset)

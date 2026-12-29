@@ -13,6 +13,7 @@ import (
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastkit/httpx"
 	"github.com/fastabc/fastkit/jsonx"
+	"github.com/fastabc/fastkit/netx"
 )
 
 var strictJSON = httpx.WithJSONOptions(jsonx.Options{RequireObject: true, RejectNull: true, DuplicateKeys: jsonx.StructFold, DisallowUnknownFields: true, MaxDepth: 32})
@@ -29,7 +30,7 @@ func (h *Handler) sessionTransport(w http.ResponseWriter, r *http.Request) bool 
 	}
 	c := h.auth.BuildSessionCookieForContext(r.Context(), rm, "check", time.Time{}, middleware.RequestMetaForRequest(r).HTTPS || r.TLS != nil)
 	if !secureCookie(c) {
-		writeErr(w, 503, "ERR_SERVICE_UNAVAILABLE", "secure session cookie unavailable")
+		middleware.WriteError(w, 503, "ERR_SERVICE_UNAVAILABLE", "secure session cookie unavailable")
 		return false
 	}
 	return true
@@ -42,7 +43,7 @@ func secureCookie(c *http.Cookie) bool {
 func (h *Handler) writeSession(w http.ResponseWriter, res iam.SessionResult, status int) {
 	if h.cookieOnly {
 		if !secureCookie(res.Cookie) {
-			writeErr(w, 503, "ERR_SERVICE_UNAVAILABLE", "secure session cookie unavailable")
+			middleware.WriteError(w, 503, "ERR_SERVICE_UNAVAILABLE", "secure session cookie unavailable")
 			return
 		}
 		res.Token = ""
@@ -94,8 +95,12 @@ func (h *Handler) allowedAvatar(raw string) bool {
 	if err != nil || len(raw) > 512 || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.Contains(raw, "\\") {
 		return false
 	}
+	gotAuth, err := netx.ParseAuthority(u.Host, netx.AuthorityOptions{DefaultPort: 443})
+	if err != nil {
+		return false
+	}
 	for _, host := range h.profile.avatarHosts {
-		if strings.EqualFold(host, u.Host) {
+		if wantAuth, err := netx.ParseAuthority(strings.TrimSpace(host), netx.AuthorityOptions{DefaultPort: 443}); err == nil && gotAuth.Canonical == wantAuth.Canonical {
 			return true
 		}
 	}
@@ -118,7 +123,15 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		writeIAMError(w, err)
 		return
 	}
-	_ = httpx.WriteJSON(w, http.StatusOK, acc)
+	totpEnabled, err := h.auth.HasActiveTOTP(r.Context(), p.RealmID, acc.ID)
+	if err != nil {
+		writeIAMError(w, err)
+		return
+	}
+	_ = httpx.WriteJSON(w, http.StatusOK, struct {
+		domainid.Account
+		TOTPEnabled bool `json:"totp_enabled"`
+	}{Account: acc, TOTPEnabled: totpEnabled})
 }
 
 func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {

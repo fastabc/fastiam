@@ -6,14 +6,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (s *Store) UpsertRole(ctx context.Context, r authz.PolicyRole) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	if r.CreatedAt.IsZero() {
 		r.CreatedAt = now
@@ -37,6 +39,7 @@ func (s *Store) UpsertRole(ctx context.Context, r authz.PolicyRole) error {
 		return s.mapErr(result.Error)
 	}
 	if result.RowsAffected != 0 {
+		s.markPolicyDirty()
 		return nil
 	}
 	if s.adapter != nil && s.adapter.NeedsMySQLRowsAffectedRecheck() {
@@ -47,10 +50,15 @@ func (s *Store) UpsertRole(ctx context.Context, r authz.PolicyRole) error {
 			return s.mapErr(err)
 		}
 		if exists {
+			s.markPolicyDirty()
 			return nil
 		}
 	}
-	return s.mapErr(db.Create(&m).Error)
+	err := s.mapErr(db.Create(&m).Error)
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) GetRole(ctx context.Context, id string) (authz.PolicyRole, error) {
@@ -92,7 +100,9 @@ func (s *Store) ListRoles(ctx context.Context, filter store.RoleFilter) ([]authz
 }
 
 func (s *Store) DeleteRole(ctx context.Context, id string) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if !s.transaction {
 		return s.WithTx(ctx, func(tx store.Store) error { return tx.DeleteRole(ctx, id) })
 	}
@@ -119,13 +129,19 @@ func (s *Store) DeleteRole(ctx context.Context, id string) error {
 			return check.err
 		}
 	}
-	return s.checkAffected(db.Delete(&policyRoleModel{}, "id = ?", role.ID))
+	err := s.checkAffected(db.Delete(&policyRoleModel{}, "id = ?", role.ID))
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 // --- Policy Bindings ---
 
 func (s *Store) CreateBinding(ctx context.Context, b authz.PolicyBinding) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if b.CreatedAt.IsZero() {
 		b.CreatedAt = time.Now().UTC()
 	}
@@ -133,7 +149,11 @@ func (s *Store) CreateBinding(ctx context.Context, b authz.PolicyBinding) error 
 		ID: b.ID, ScopeID: b.ScopeID, RealmID: b.RealmID, SubjectType: string(b.SubjectType), SubjectID: b.SubjectID,
 		RoleID: b.RoleID, Inheritable: b.Inheritable, StartsAt: b.StartsAt, ExpiresAt: b.ExpiresAt, Reason: b.Reason, CreatedAt: b.CreatedAt,
 	}
-	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
+	err := s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) GetBinding(ctx context.Context, id string) (authz.PolicyBinding, error) {
@@ -148,8 +168,22 @@ func (s *Store) ListBindingsByScopes(ctx context.Context, realmID string, scopeI
 	if strings.TrimSpace(realmID) == "" || len(scopeIDs) == 0 {
 		return []authz.PolicyBinding{}, nil
 	}
+	seen := make(map[string]struct{}, len(scopeIDs))
+	unique := make([]string, 0, len(scopeIDs))
+	for _, id := range scopeIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return []authz.PolicyBinding{}, nil
+	}
 	out := make([]authz.PolicyBinding, 0)
-	for batch := range slices.Chunk(scopeIDs, 500) {
+	for batch := range slices.Chunk(unique, 500) {
 		q := s.db.WithContext(ctx).Model(&policyBindingModel{}).Where("realm_id = ? AND scope_id IN ?", realmID, batch)
 		var models []policyBindingModel
 		if err := q.Order("id ASC").Find(&models).Error; err != nil {
@@ -175,7 +209,7 @@ func (s *Store) ListAllBindings(ctx context.Context) ([]authz.PolicyBinding, err
 	return out, nil
 }
 
-func (s *Store) PageBindings(ctx context.Context, filter store.BindingFilter) (domain.Page[authz.PolicyBinding], error) {
+func (s *Store) PageBindings(ctx context.Context, filter store.BindingFilter) (pagex.Page[authz.PolicyBinding], error) {
 	if filter.ScopeIDs != nil && len(filter.ScopeIDs) == 0 {
 		return makePage[authz.PolicyBinding](nil, 0, filter.Limit, filter.Offset), nil
 	}
@@ -200,11 +234,11 @@ func (s *Store) PageBindings(ctx context.Context, filter store.BindingFilter) (d
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
-		return domain.Page[authz.PolicyBinding]{}, err
+		return pagex.Page[authz.PolicyBinding]{}, err
 	}
 	var models []policyBindingModel
 	if err := applyPage(q.Order("id ASC"), filter.Limit, filter.Offset).Find(&models).Error; err != nil {
-		return domain.Page[authz.PolicyBinding]{}, err
+		return pagex.Page[authz.PolicyBinding]{}, err
 	}
 	items := make([]authz.PolicyBinding, 0, len(models))
 	for _, m := range models {
@@ -214,14 +248,22 @@ func (s *Store) PageBindings(ctx context.Context, filter store.BindingFilter) (d
 }
 
 func (s *Store) DeleteBinding(ctx context.Context, id string) error {
-	s.markPolicyDirty()
-	return s.checkAffected(s.db.WithContext(ctx).Delete(&policyBindingModel{}, "id = ?", id))
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
+	err := s.checkAffected(s.db.WithContext(ctx).Delete(&policyBindingModel{}, "id = ?", id))
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 // --- Resource Grants ---
 
 func (s *Store) CreateGrant(ctx context.Context, g authz.ResourceGrant) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if g.CreatedAt.IsZero() {
 		g.CreatedAt = time.Now().UTC()
 	}
@@ -235,7 +277,11 @@ func (s *Store) CreateGrant(ctx context.Context, g authz.ResourceGrant) error {
 		SubjectType: string(g.SubjectType), SubjectID: g.SubjectID, Action: g.Action, Effect: string(g.Effect),
 		ConstraintJSON: cj, StartsAt: g.StartsAt, ExpiresAt: g.ExpiresAt, Reason: g.Reason, CreatedAt: g.CreatedAt,
 	}
-	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
+	err := s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) GetGrant(ctx context.Context, id string) (authz.ResourceGrant, error) {
@@ -267,7 +313,7 @@ func (s *Store) ListGrantsForResource(ctx context.Context, realmID, scopeID, res
 	return out, nil
 }
 
-func (s *Store) PageGrants(ctx context.Context, filter store.GrantFilter) (domain.Page[authz.ResourceGrant], error) {
+func (s *Store) PageGrants(ctx context.Context, filter store.GrantFilter) (pagex.Page[authz.ResourceGrant], error) {
 	if filter.ScopeIDs != nil && len(filter.ScopeIDs) == 0 {
 		return makePage[authz.ResourceGrant](nil, 0, filter.Limit, filter.Offset), nil
 	}
@@ -298,17 +344,17 @@ func (s *Store) PageGrants(ctx context.Context, filter store.GrantFilter) (domai
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
-		return domain.Page[authz.ResourceGrant]{}, err
+		return pagex.Page[authz.ResourceGrant]{}, err
 	}
 	var models []resourceGrantModel
 	if err := applyPage(q.Order("id ASC"), filter.Limit, filter.Offset).Find(&models).Error; err != nil {
-		return domain.Page[authz.ResourceGrant]{}, err
+		return pagex.Page[authz.ResourceGrant]{}, err
 	}
 	items := make([]authz.ResourceGrant, 0, len(models))
 	for _, m := range models {
 		g, err := toResourceGrant(m)
 		if err != nil {
-			return domain.Page[authz.ResourceGrant]{}, err
+			return pagex.Page[authz.ResourceGrant]{}, err
 		}
 		items = append(items, g)
 	}
@@ -316,6 +362,12 @@ func (s *Store) PageGrants(ctx context.Context, filter store.GrantFilter) (domai
 }
 
 func (s *Store) DeleteGrant(ctx context.Context, id string) error {
-	s.markPolicyDirty()
-	return s.checkAffected(s.db.WithContext(ctx).Delete(&resourceGrantModel{}, "id = ?", id))
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
+	err := s.checkAffected(s.db.WithContext(ctx).Delete(&resourceGrantModel{}, "id = ?", id))
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }

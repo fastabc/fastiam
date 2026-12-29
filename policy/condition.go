@@ -9,10 +9,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fastabc/fastiam/domain/authz"
+	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastkit/ruleset"
 )
 
 const (
+	maxConditionBytes  = 64 << 10
 	maxConditionDepth  = 16
 	maxConditionNodes  = 128
 	maxConditionValues = 64
@@ -40,6 +43,10 @@ type EvalContext struct {
 	Scope    map[string]string
 	Env      map[string]string
 	Now      time.Time
+
+	account   *domainid.Account
+	scopeNode *authz.ScopeNode
+	resource  *authz.ResourceRef
 }
 
 // Lookup resolves a dotted attribute path across subject.*, resource.*, scope.*, and env.*.
@@ -50,12 +57,59 @@ func (ctx EvalContext) Lookup(path string) (string, bool) {
 	}
 	switch ns {
 	case "subject":
+		if ctx.account != nil {
+			switch key {
+			case "id":
+				return ctx.account.ID, true
+			case "realm_id":
+				return ctx.account.RealmID, true
+			case "kind":
+				return string(ctx.account.Kind), true
+			case "email":
+				return ctx.account.Email, true
+			case "username":
+				return ctx.account.Username, true
+			}
+			v, exists := ctx.account.Attributes[key]
+			return v, exists
+		}
 		v, exists := ctx.Subject[key]
 		return v, exists
 	case "resource":
+		if ctx.resource != nil {
+			switch key {
+			case "type":
+				return ctx.resource.Type, true
+			case "id":
+				return ctx.resource.ID, true
+			case "owner_id":
+				if ctx.resource.OwnerID == "" {
+					return "", false
+				}
+				return ctx.resource.OwnerID, true
+			}
+			v, exists := ctx.resource.Attributes[key]
+			return v, exists
+		}
 		v, exists := ctx.Resource[key]
 		return v, exists
 	case "scope":
+		if ctx.scopeNode != nil {
+			switch key {
+			case "id":
+				return ctx.scopeNode.ID, true
+			case "kind":
+				return string(ctx.scopeNode.Kind), true
+			case "slug":
+				return ctx.scopeNode.Slug, true
+			case "path":
+				return ctx.scopeNode.Path, true
+			case "owner_id":
+				return ctx.scopeNode.OwnerID, true
+			}
+			v, exists := ctx.scopeNode.Attributes[key]
+			return v, exists
+		}
 		v, exists := ctx.Scope[key]
 		return v, exists
 	case "env":
@@ -70,6 +124,9 @@ func (ctx EvalContext) Lookup(path string) (string, bool) {
 // Empty/null/{} root returns (nil, nil) representing an unconditional policy.
 // Malformed JSON, unknown fields, duplicate keys, excessive nesting (>16), or trailing data are rejected.
 func ParseCondition(raw string) (*Condition, error) {
+	if len(raw) > maxConditionBytes {
+		return nil, fmt.Errorf("policy: condition size exceeds %d bytes", maxConditionBytes)
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
 		return nil, nil
@@ -133,12 +190,26 @@ func readCondition(dec *json.Decoder, depth int, nodes *int) (*Condition, error)
 				return nil, err
 			}
 		case "values":
-			if err := dec.Decode(&c.Values); err != nil || len(c.Values) == 0 {
+			tok, err := dec.Token()
+			if err != nil || tok != json.Delim('[') {
+				return nil, fmt.Errorf("expected values array")
+			}
+			var vals []string
+			for dec.More() {
+				elem, err := dec.Token()
+				s, ok := elem.(string)
+				if err != nil || !ok {
+					return nil, fmt.Errorf("values elements must be strings")
+				}
+				if len(vals) >= maxConditionValues {
+					return nil, fmt.Errorf("values length exceeds %d", maxConditionValues)
+				}
+				vals = append(vals, s)
+			}
+			if tok, err := dec.Token(); err != nil || tok != json.Delim(']') || len(vals) == 0 {
 				return nil, fmt.Errorf("expected nonempty values")
 			}
-			if len(c.Values) > maxConditionValues {
-				return nil, fmt.Errorf("values length exceeds %d", maxConditionValues)
-			}
+			c.Values = vals
 		case "field", "op", "value", "value_ref":
 			token, err := dec.Token()
 			value, ok := token.(string)
@@ -225,8 +296,15 @@ func (c *Condition) validateLeaf(hasValue, hasValueRef bool) error {
 		if !hasScalar || c.Values != nil {
 			return fmt.Errorf("%s requires a scalar value or value_ref", op)
 		}
-		if hasValue && strings.HasPrefix(c.Value, "$") && !isValidAttrPath(strings.TrimPrefix(c.Value, "$")) {
-			return fmt.Errorf("invalid variable reference %q", c.Value)
+		if hasValue && strings.HasPrefix(c.Value, "$") {
+			if !isValidAttrPath(strings.TrimPrefix(c.Value, "$")) {
+				return fmt.Errorf("invalid variable reference %q", c.Value)
+			}
+		} else if hasValue && (op == "gte" || op == "lte") {
+			v, err := strconv.ParseFloat(c.Value, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return fmt.Errorf("%s requires a finite numeric value, got %q", op, c.Value)
+			}
 		}
 	case "in", "not_in":
 		if hasScalar || len(c.Values) == 0 {
@@ -333,18 +411,17 @@ func (c *Condition) Evaluate(ctx EvalContext) (bool, string) {
 		ok := lhsOK && lhs != ""
 		return ok, fmt.Sprintf("%s exists -> %v", c.Field, ok)
 	case "eq":
+		ok := lhsOK && (!isRef || rhsOK) && lhs == rhs
 		if isRef {
-			ok := lhsOK && rhsOK && lhs == rhs
 			return ok, fmt.Sprintf("%s (%q) == ref(%q) -> %v", c.Field, lhs, rhs, ok)
 		}
-		ok := (lhsOK && lhs == rhs) || (!lhsOK && rhs == "")
 		return ok, fmt.Sprintf("%s (%q) == %q -> %v", c.Field, lhs, rhs, ok)
 	case "neq":
+		// Fail closed when either the left attribute or a referenced right operand is absent.
+		ok := lhsOK && (!isRef || rhsOK) && lhs != rhs
 		if isRef {
-			ok := !lhsOK || !rhsOK || lhs != rhs
 			return ok, fmt.Sprintf("%s (%q) != ref(%q) -> %v", c.Field, lhs, rhs, ok)
 		}
-		ok := !lhsOK || lhs != rhs
 		return ok, fmt.Sprintf("%s (%q) != %q -> %v", c.Field, lhs, rhs, ok)
 	case "prefix":
 		ok := lhsOK && (!isRef || rhsOK) && strings.HasPrefix(lhs, rhs)
@@ -365,12 +442,12 @@ func (c *Condition) Evaluate(ctx EvalContext) (bool, string) {
 		return false, fmt.Sprintf("%s (%q) not in %v", c.Field, lhs, c.Values)
 	case "not_in":
 		if !lhsOK {
-			return true, fmt.Sprintf("%s missing not_in %v -> true", c.Field, c.Values)
+			return false, fmt.Sprintf("%s missing for not_in %v -> false", c.Field, c.Values)
 		}
 		for _, raw := range c.Values {
 			cand, candOK, candRef := resolveScalarOperand(raw, "", ctx)
 			if candRef && !candOK {
-				continue
+				return false, fmt.Sprintf("%s excluded ref %q missing -> false", c.Field, raw)
 			}
 			if lhs == cand {
 				return false, fmt.Sprintf("%s (%q) in excluded %v", c.Field, lhs, c.Values)
@@ -423,6 +500,134 @@ func (c *Condition) Evaluate(ctx EvalContext) (bool, string) {
 		return ok, fmt.Sprintf("%s (%v) %s %v -> %v", c.Field, lf, op, rf, ok)
 	default:
 		return false, fmt.Sprintf("unsupported op %q", c.Op)
+	}
+}
+
+// matches evaluates the Condition AST without allocating trace/reason strings.
+// Semantics must stay identical to Evaluate.
+func (c *Condition) matches(ctx EvalContext) bool {
+	if c == nil {
+		return true
+	}
+	if len(c.And) > 0 {
+		for i := range c.And {
+			if !c.And[i].matches(ctx) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(c.Or) > 0 {
+		for i := range c.Or {
+			if c.Or[i].matches(ctx) {
+				return true
+			}
+		}
+		return false
+	}
+	if c.Not != nil {
+		return !c.Not.matches(ctx)
+	}
+	if c.Field == "" && c.Op == "" {
+		return false
+	}
+
+	op := strings.ToLower(strings.TrimSpace(c.Op))
+	if op == "time_between" {
+		if len(c.Values) != 2 {
+			return false
+		}
+		now := ctx.Now
+		if now.IsZero() {
+			now = time.Now().UTC()
+		} else {
+			now = now.UTC()
+		}
+		cur := now.Format("15:04")
+		start, end := c.Values[0], c.Values[1]
+		if start > end {
+			return cur >= start || cur <= end
+		}
+		return cur >= start && cur <= end
+	}
+
+	lhs, lhsOK := ctx.Lookup(c.Field)
+	rhs, rhsOK, isRef := resolveScalarOperand(c.Value, c.ValueRef, ctx)
+
+	switch op {
+	case "exists":
+		return lhsOK && lhs != ""
+	case "eq":
+		return lhsOK && (!isRef || rhsOK) && lhs == rhs
+	case "neq":
+		return lhsOK && (!isRef || rhsOK) && lhs != rhs
+	case "prefix":
+		return lhsOK && (!isRef || rhsOK) && strings.HasPrefix(lhs, rhs)
+	case "in":
+		if !lhsOK {
+			return false
+		}
+		for _, raw := range c.Values {
+			cand, candOK, candRef := resolveScalarOperand(raw, "", ctx)
+			if candRef && !candOK {
+				continue
+			}
+			if lhs == cand {
+				return true
+			}
+		}
+		return false
+	case "not_in":
+		if !lhsOK {
+			return false
+		}
+		for _, raw := range c.Values {
+			cand, candOK, candRef := resolveScalarOperand(raw, "", ctx)
+			if candRef && !candOK {
+				return false
+			}
+			if lhs == cand {
+				return false
+			}
+		}
+		return true
+	case "cidr":
+		if !lhsOK {
+			return false
+		}
+		addr, err1 := netip.ParseAddr(lhs)
+		if err1 != nil || addr.Zone() != "" {
+			return false
+		}
+		if c.compiledIPSet != nil {
+			return c.compiledIPSet.Contains(addr)
+		}
+		candidates := c.Values
+		if len(candidates) == 0 && rhsOK && rhs != "" {
+			candidates = []string{rhs}
+		}
+		var prefixes []netip.Prefix
+		for _, p := range candidates {
+			if prefix, err2 := netip.ParsePrefix(p); err2 == nil && prefix.Addr().Zone() == "" {
+				prefixes = append(prefixes, prefix)
+			}
+		}
+		return len(prefixes) > 0 && ruleset.CompileIPSet(prefixes).Contains(addr)
+	case "gte", "lte":
+		if !lhsOK || (isRef && !rhsOK) {
+			return false
+		}
+		lf, err1 := strconv.ParseFloat(lhs, 64)
+		rf, err2 := strconv.ParseFloat(rhs, 64)
+		if err1 != nil || err2 != nil || math.IsNaN(lf) || math.IsInf(lf, 0) || math.IsNaN(rf) || math.IsInf(rf, 0) {
+			return false
+		}
+		if op == "gte" {
+			return lf >= rf
+		}
+		return lf <= rf
+	default:
+		return false
 	}
 }
 

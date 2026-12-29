@@ -94,7 +94,8 @@ func isOwnedRelKey(relKey string) bool {
 		return true
 	}
 	if strings.HasPrefix(relKey, "idx/session_token/") {
-		return !strings.Contains(strings.TrimPrefix(relKey, "idx/session_token/"), "/")
+		tok := strings.TrimPrefix(relKey, "idx/session_token/")
+		return tok != "" && !strings.Contains(tok, "/")
 	}
 	if strings.HasPrefix(relKey, "idx/cred_hash/") {
 		rest := strings.TrimPrefix(relKey, "idx/cred_hash/")
@@ -306,9 +307,8 @@ func encodeDirtyKey(st *memstate.State, relKey string) ([]byte, bool, error) {
 	}
 }
 
-// applyKVRecord incrementally applies one KV Put or Delete to a writable memstate.State.
-// A consistent List contains each key once. Append immutable history directly
-// during a full load rather than searching the growing slice for every record.
+// applySnapshotRecord applies one KV Put from an authoritative List snapshot.
+// Append immutable history directly during a full load rather than searching the growing slice.
 func applySnapshotRecord(st *memstate.State, relKey string, raw []byte) error {
 	col, id, _ := strings.Cut(relKey, "/")
 	switch col {
@@ -331,17 +331,13 @@ func applySnapshotRecord(st *memstate.State, relKey string, raw []byte) error {
 		}
 		st.LoginEvents = append(st.LoginEvents, v)
 	default:
-		return applyKVRecord(st, relKey, raw, false)
+		return applyKVRecord(st, relKey, raw)
 	}
 	return nil
 }
 
-func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) error {
+func applyKVRecord(st *memstate.State, relKey string, raw []byte) error {
 	if relKey == policyVersionSuffix {
-		if deleted {
-			st.PolicyVersion = 1
-			return nil
-		}
 		rev, err := decodeRevision(raw)
 		if err != nil {
 			return err
@@ -357,37 +353,20 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 	if !ok {
 		return nil
 	}
-	st.PrepareCollection(col)
 	switch col {
 	case "realms":
-		if deleted {
-			delete(st.Realms, rest)
-			return nil
-		}
 		var v domainid.Realm
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
 		st.Realms[rest] = v
 	case "retired_realms":
-		if deleted {
-			delete(st.RetiredRealms, rest)
-			return nil
-		}
 		var v time.Time
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
 		st.RetiredRealms[rest] = v
 	case "clients":
-		rm, id, ok := strings.Cut(rest, "/")
-		if !ok {
-			return nil
-		}
-		if deleted {
-			delete(st.Clients, memstate.RealmKey{RealmID: rm, ID: id})
-			return nil
-		}
 		var v clientRecord
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
@@ -395,10 +374,6 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 		v.Client.SecretHash = v.SecretHash
 		st.Clients[memstate.RealmKey{RealmID: v.RealmID, ID: v.ID}] = v.Client
 	case "auth_codes":
-		if deleted {
-			delete(st.AuthCodes, rest)
-			return nil
-		}
 		var v domainid.OAuthAuthCode
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
@@ -406,10 +381,6 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 		v.CodeHash = rest
 		st.AuthCodes[rest] = v
 	case "access_tokens":
-		if deleted {
-			delete(st.AccessTokens, rest)
-			return nil
-		}
 		var v domainid.OAuthAccessToken
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
@@ -417,10 +388,6 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 		v.TokenHash = rest
 		st.AccessTokens[rest] = v
 	case "password_resets":
-		if deleted {
-			delete(st.PasswordResets, rest)
-			return nil
-		}
 		var v domainid.PasswordReset
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
@@ -428,14 +395,6 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 		v.TokenHash = rest
 		st.PasswordResets[rest] = v
 	case "idps":
-		rm, id, ok := strings.Cut(rest, "/")
-		if !ok {
-			return nil
-		}
-		if deleted {
-			delete(st.IdPs, memstate.RealmKey{RealmID: rm, ID: id})
-			return nil
-		}
 		var v providerRecord
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
@@ -443,20 +402,12 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 		v.IdentityProvider.ConfigCipher = v.ConfigCipher
 		st.IdPs[memstate.RealmKey{RealmID: v.RealmID, ID: v.ID}] = v.IdentityProvider
 	case "ext_ids":
-		if deleted {
-			delete(st.ExtIDs, rest)
-			return nil
-		}
 		var v domainid.ExternalIdentity
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
 		st.ExtIDs[rest] = v
 	case "accounts":
-		if deleted {
-			delete(st.Accounts, rest)
-			return nil
-		}
 		var v accountRecord
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
@@ -465,10 +416,6 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 		v.Account.LastLoginFailureAt = v.LastLoginFailureAt
 		st.Accounts[rest] = v.Account
 	case "groups":
-		if deleted {
-			delete(st.Groups, rest)
-			return nil
-		}
 		var v domainid.Group
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
@@ -479,37 +426,20 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 		if !ok {
 			return nil
 		}
-		mk := memstate.MemberKey{GroupID: gid, AccountID: aid}
-		if deleted {
-			delete(st.GroupMembers, mk)
-		} else {
-			st.GroupMembers[mk] = struct{}{}
-		}
+		st.GroupMembers[memstate.MemberKey{GroupID: gid, AccountID: aid}] = struct{}{}
 	case "credentials":
-		if deleted {
-			delete(st.Credentials, rest)
-			return nil
-		}
 		v, err := decodeCredential(raw)
 		if err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
 		st.Credentials[rest] = v
 	case "sessions":
-		if deleted {
-			delete(st.Sessions, rest)
-			return nil
-		}
 		v, err := decodeSession(raw)
 		if err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
 		st.Sessions[rest] = v
 	case "invitations":
-		if deleted {
-			delete(st.Invitations, rest)
-			return nil
-		}
 		var v invitationRecord
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
@@ -518,11 +448,6 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 		v.Invitation.TokenHash = v.TokenHash
 		st.Invitations[rest] = v.Invitation
 	case "scopes":
-		if deleted {
-			delete(st.Scopes, rest)
-			delete(st.ScopeDeletedEpoch, rest)
-			return nil
-		}
 		var v scopeRecord
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
@@ -534,85 +459,35 @@ func applyKVRecord(st *memstate.State, relKey string, raw []byte, deleted bool) 
 			delete(st.ScopeDeletedEpoch, rest)
 		}
 	case "roles":
-		if deleted {
-			delete(st.Roles, rest)
-			return nil
-		}
 		var v authz.PolicyRole
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
 		st.Roles[rest] = v
 	case "bindings":
-		if deleted {
-			delete(st.Bindings, rest)
-			return nil
-		}
 		var v authz.PolicyBinding
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
 		st.Bindings[rest] = v
 	case "grants":
-		if deleted {
-			delete(st.Grants, rest)
-			return nil
-		}
 		var v authz.ResourceGrant
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
 		st.Grants[rest] = v
 	case "audits":
-		if deleted {
-			for i := range st.Audits {
-				if st.Audits[i].ID == rest {
-					st.Audits = append(st.Audits[:i], st.Audits[i+1:]...)
-					break
-				}
-			}
-			return nil
-		}
 		var v domainaudit.Event
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
-		updated := false
-		for i := range st.Audits {
-			if st.Audits[i].ID == v.ID {
-				st.Audits[i] = v
-				updated = true
-				break
-			}
-		}
-		if !updated {
-			st.Audits = append(st.Audits, v)
-		}
+		st.Audits = append(st.Audits, v)
 	case "login_events":
-		if deleted {
-			for i := range st.LoginEvents {
-				if st.LoginEvents[i].ID == rest {
-					st.LoginEvents = append(st.LoginEvents[:i], st.LoginEvents[i+1:]...)
-					break
-				}
-			}
-			return nil
-		}
 		var v domainaudit.LoginEvent
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("kv: decode %s: %w", relKey, err)
 		}
-		updated := false
-		for i := range st.LoginEvents {
-			if st.LoginEvents[i].ID == v.ID {
-				st.LoginEvents[i] = v
-				updated = true
-				break
-			}
-		}
-		if !updated {
-			st.LoginEvents = append(st.LoginEvents, v)
-		}
+		st.LoginEvents = append(st.LoginEvents, v)
 	}
 	return nil
 }

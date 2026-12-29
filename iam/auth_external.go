@@ -200,8 +200,8 @@ func (s *AuthService) resolveOrProvisionLDAPAccount(
 		return domainid.Account{}, err
 	}
 
-	email := strings.ToLower(strings.TrimSpace(info.Email))
-	if !idp.AutoRegister || !strings.Contains(email, "@") {
+	email, emailErr := normalizeEmail(info.Email)
+	if !idp.AutoRegister || emailErr != nil {
 		return domainid.Account{}, ErrInvalidCredentials
 	}
 

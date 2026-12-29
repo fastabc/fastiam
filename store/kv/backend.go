@@ -128,6 +128,21 @@ func (b *MemoryBackend) List(ctx context.Context, prefix string) ([]Entry, error
 	return out, nil
 }
 
+func (b *MemoryBackend) listVersions(ctx context.Context, prefix string) (map[string]int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make(map[string]int64, len(b.data))
+	for k, e := range b.data {
+		if strings.HasPrefix(k, prefix) {
+			out[k] = e.Version
+		}
+	}
+	return out, nil
+}
+
 func (b *MemoryBackend) putLocked(key string, value []byte) {
 	b.version++
 	entry := Entry{Key: key, Value: slices.Clone(value), Version: b.version}

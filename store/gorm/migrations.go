@@ -2,7 +2,9 @@ package gormstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -72,6 +74,26 @@ func iamMigrations() []migration {
 			},
 			alreadyApplied: func(ctx context.Context, q rowQuerier, d Dialect, resolved store.NormalizedTableOptions) (bool, error) {
 				return columnExists(ctx, q, d, resolved.Schema, resolved.Prefix+"resource_grants", "constraint_json")
+			},
+		},
+		{
+			version: 4,
+			name:    "audit_events_ip_index",
+			statements: func(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement {
+				tbl := QualifyTable(d, resolved, "audit_events")
+				name := "idx_" + resolved.Prefix + "aud_ri"
+				ifNotExists := "IF NOT EXISTS "
+				if IsMySQLFamily(d) {
+					ifNotExists = ""
+				}
+				return []ddlStatement{{
+					sql:       fmt.Sprintf("CREATE INDEX %s%s ON %s (realm_id, ip, occurred_at DESC)", ifNotExists, name, tbl),
+					indexName: name,
+					tableName: resolved.Prefix + "audit_events",
+				}}
+			},
+			alreadyApplied: func(ctx context.Context, q rowQuerier, d Dialect, resolved store.NormalizedTableOptions) (bool, error) {
+				return indexExists(ctx, q, d, resolved.Schema, resolved.Prefix+"audit_events", "idx_"+resolved.Prefix+"aud_ri")
 			},
 		},
 	}
@@ -179,13 +201,92 @@ func applyStepInTx(ctx context.Context, tx *sql.Tx, d Dialect, resolved store.No
 	return nil
 }
 
+func mysqlMigrationLockName(ctx context.Context, conn *sql.Conn, prefix string) (string, error) {
+	var dbName sql.NullString
+	if err := conn.QueryRowContext(ctx, `SELECT DATABASE()`).Scan(&dbName); err != nil {
+		return "", fmt.Errorf("gormstore: read mysql database name: %w", err)
+	}
+	raw := dbName.String + ":" + prefix + migrationLockSuffix
+	if len(raw) <= 64 {
+		return raw, nil
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "fastiam_mig_" + hex.EncodeToString(sum[:24]), nil
+}
+
 func applyMySQLFamily(ctx context.Context, db *sql.DB, d Dialect, resolved store.NormalizedTableOptions, migTable string, migs []migration) error {
+	if d == TiDB {
+		// Seed sentinel lock row and run each step inside a single transaction connection
+		// so MaxOpenConns == 1 pools cannot deadlock acquiring a second connection.
+		if _, err := db.ExecContext(ctx, `INSERT IGNORE INTO `+migTable+` (version, name, applied_at) VALUES (0, '__lock__', ?)`, time.Now().UTC()); err != nil {
+			return fmt.Errorf("gormstore: tidb seed migration lock: %w", err)
+		}
+		for _, m := range migs {
+			lockTx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				return fmt.Errorf("gormstore: tidb begin migration v%d (%s): %w", m.version, m.name, err)
+			}
+			var sentinel int
+			if err := lockTx.QueryRowContext(ctx, `SELECT version FROM `+migTable+` WHERE version = 0 FOR UPDATE`).Scan(&sentinel); err != nil {
+				_ = lockTx.Rollback()
+				return fmt.Errorf("gormstore: tidb acquire migration lock: %w", err)
+			}
+			cur, err := readMigrationVersion(ctx, lockTx, migTable)
+			if err != nil {
+				_ = lockTx.Rollback()
+				return err
+			}
+			if m.version <= cur {
+				_ = lockTx.Rollback()
+				continue
+			}
+			stmts := m.statements(d, resolved)
+			if m.alreadyApplied != nil {
+				exists, err := m.alreadyApplied(ctx, lockTx, d, resolved)
+				if err != nil {
+					_ = lockTx.Rollback()
+					return fmt.Errorf("gormstore: inspect v%d (%s): %w", m.version, m.name, err)
+				}
+				if exists {
+					stmts = nil
+				}
+			}
+			for i, stmt := range stmts {
+				if stmt.indexName != "" {
+					exists, idxErr := indexExistsMySQL(ctx, lockTx, stmt.tableName, stmt.indexName)
+					if idxErr != nil {
+						_ = lockTx.Rollback()
+						return fmt.Errorf("gormstore: inspect index %s: %w", stmt.indexName, idxErr)
+					}
+					if exists {
+						continue
+					}
+				}
+				if _, err := lockTx.ExecContext(ctx, stmt.sql); err != nil {
+					_ = lockTx.Rollback()
+					return fmt.Errorf("gormstore: apply v%d (%s) stmt %d: %w", m.version, m.name, i+1, err)
+				}
+			}
+			q := `INSERT IGNORE INTO ` + migTable + ` (version, name, applied_at) VALUES (?, ?, ?)`
+			if _, err := lockTx.ExecContext(ctx, q, m.version, m.name, time.Now().UTC()); err != nil {
+				_ = lockTx.Rollback()
+				return fmt.Errorf("gormstore: record v%d (%s): %w", m.version, m.name, err)
+			}
+			if err := lockTx.Commit(); err != nil {
+				return fmt.Errorf("gormstore: commit v%d (%s): %w", m.version, m.name, err)
+			}
+		}
+		return nil
+	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("gormstore: pin mysql conn: %w", err)
 	}
 	defer conn.Close()
-	lockName := resolved.Prefix + migrationLockSuffix
+	lockName, err := mysqlMigrationLockName(ctx, conn, resolved.Prefix)
+	if err != nil {
+		return err
+	}
 	if d == MySQL || d == MariaDB {
 		var got sql.NullInt64
 		if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 30)`, lockName).Scan(&got); err != nil {
@@ -197,21 +298,6 @@ func applyMySQLFamily(ctx context.Context, db *sql.DB, d Dialect, resolved store
 		defer func() {
 			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `SELECT RELEASE_LOCK(?)`, lockName)
 		}()
-	} else if d == TiDB {
-		// Seed a sentinel lock row (version=0) and hold a pessimistic row lock across migration steps.
-		if _, err := conn.ExecContext(ctx, `INSERT IGNORE INTO `+migTable+` (version, name, applied_at) VALUES (0, '__lock__', ?)`, time.Now().UTC()); err != nil {
-			return fmt.Errorf("gormstore: tidb seed migration lock: %w", err)
-		}
-		lockTx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("gormstore: tidb begin migration lock: %w", err)
-		}
-		var sentinel int
-		if err := lockTx.QueryRowContext(ctx, `SELECT version FROM `+migTable+` WHERE version = 0 FOR UPDATE`).Scan(&sentinel); err != nil {
-			_ = lockTx.Rollback()
-			return fmt.Errorf("gormstore: tidb acquire migration lock: %w", err)
-		}
-		defer func() { _ = lockTx.Rollback() }()
 	}
 	cur, err := readMigrationVersion(ctx, conn, migTable)
 	if err != nil {
@@ -263,6 +349,48 @@ func readMigrationVersion(ctx context.Context, q rowQuerier, migTable string) (i
 		return 0, nil
 	}
 	return int(ver.Int64), nil
+}
+
+func indexExists(ctx context.Context, q rowQuerier, d Dialect, sqlSchema, table, indexName string) (bool, error) {
+	switch d {
+	case SQLite:
+		rows, err := q.QueryContext(ctx, `PRAGMA index_list(`+QuoteIdent(SQLite, table)+`)`)
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var seq int
+			var name string
+			var unique int
+			var origin string
+			var partial int
+			if err := rows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+				return false, err
+			}
+			if strings.EqualFold(name, indexName) {
+				return true, nil
+			}
+		}
+		return false, rows.Err()
+	case Postgres:
+		var count int
+		var err error
+		if sqlSchema != "" {
+			err = q.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 AND indexname = $3`,
+				sqlSchema, table, indexName,
+			).Scan(&count)
+		} else {
+			err = q.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1 AND indexname = $2`,
+				table, indexName,
+			).Scan(&count)
+		}
+		return count > 0, err
+	default:
+		return indexExistsMySQL(ctx, q, table, indexName)
+	}
 }
 
 func indexExistsMySQL(ctx context.Context, q rowQuerier, table, indexName string) (bool, error) {

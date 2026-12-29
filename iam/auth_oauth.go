@@ -472,37 +472,61 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 			return RateLimitError{Retry: resetAt}
 		}
 	}
-	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
-		acc, _, err := s.verifyActiveHumanSession(ctx, tx, rm, principal, now)
-		if err != nil {
-			return ErrUnauthorized
+	// Perform slow password verification and TOTP check outside the DB write transaction
+	// so global locks are not held during hashing and tx retries never burn a valid TOTP step.
+	acc, _, err := s.verifyActiveHumanSession(ctx, s.store, rm, principal, now)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	if !strings.EqualFold(acc.Email, pending.Profile.Email) {
+		return ErrUnauthorized
+	}
+	pwCreds, err := s.store.ListCredentials(ctx, rm.ID, acc.ID, domainid.CredentialTypePassword)
+	if err != nil {
+		return err
+	}
+	var matchedPWHash string
+	for _, c := range pwCreds {
+		if c.RevokedAt == nil && s.hasher.Verify(currentPassword, c.SecretHash) {
+			matchedPWHash = c.SecretHash
+			break
 		}
-		if !strings.EqualFold(acc.Email, pending.Profile.Email) {
-			return ErrUnauthorized
-		}
-		pwCreds, err := tx.ListCredentials(ctx, rm.ID, acc.ID, domainid.CredentialTypePassword)
+	}
+	if matchedPWHash == "" {
+		return ErrUnauthorized
+	}
+	var (
+		totpHash   string
+		verifyTOTP bool
+	)
+	if activeTOTP, hasTOTP, err := s.activeTOTPCredential(ctx, s.store, rm.ID, acc.ID); err != nil {
+		return err
+	} else if hasTOTP && rm.AuthPolicy.MFAMode != domainid.MFAModeOff {
+		verifyTOTP = true
+		totpHash = activeTOTP.SecretHash
+		ok, err := s.verifyTOTPCredentialWithReplay(ctx, rm.ID, acc.ID, totpHash, totpCode, now)
 		if err != nil {
 			return err
 		}
-		pwOK := false
-		for _, c := range pwCreds {
-			if c.RevokedAt == nil && s.hasher.Verify(currentPassword, c.SecretHash) {
-				pwOK = true
-				break
-			}
-		}
-		if !pwOK {
+		if !ok {
 			return ErrUnauthorized
 		}
-		if activeTOTP, hasTOTP, err := s.activeTOTPCredential(ctx, tx, rm.ID, acc.ID); err != nil {
-			return err
-		} else if hasTOTP && rm.AuthPolicy.MFAMode != domainid.MFAModeOff {
-			ok, err := s.verifyTOTPCredentialWithReplay(ctx, rm.ID, acc.ID, activeTOTP.SecretHash, totpCode, now)
-			if err != nil || !ok {
-				return ErrUnauthorized
-			}
+	}
+	err = s.withAuditTx(ctx, func(tx storage.Store) error {
+		txAcc, _, err := s.verifyActiveHumanSession(ctx, tx, rm, principal, now)
+		if err != nil {
+			return ErrUnauthorized
 		}
-		if err := ensureExternalIdentityBindable(ctx, tx, rm.ID, acc.ID, pending.ProviderID, pending.Profile.Issuer, pending.Profile.Subject); err != nil {
+		if !strings.EqualFold(txAcc.Email, pending.Profile.Email) {
+			return ErrUnauthorized
+		}
+		if !s.passwordHashUnchanged(ctx, tx, rm.ID, txAcc.ID, matchedPWHash) {
+			return ErrUnauthorized
+		}
+		if verifyTOTP && !s.totpHashUnchanged(ctx, tx, rm.ID, txAcc.ID, totpHash) {
+			return ErrUnauthorized
+		}
+		if err := ensureExternalIdentityBindable(ctx, tx, rm.ID, txAcc.ID, pending.ProviderID, pending.Profile.Issuer, pending.Profile.Subject); err != nil {
 			return err
 		}
 		if err := tx.UpsertExternalIdentity(ctx, domainid.ExternalIdentity{
@@ -510,7 +534,7 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 			ProviderID:    pending.ProviderID,
 			Issuer:        pending.Profile.Issuer,
 			Subject:       pending.Profile.Subject,
-			AccountID:     acc.ID,
+			AccountID:     txAcc.ID,
 			Email:         pending.Profile.Email,
 			EmailVerified: pending.Profile.EmailVerified,
 			CreatedAt:     now,
@@ -519,8 +543,8 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 		}
 		return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
 			RealmID:      rm.ID,
-			ActorID:      acc.ID,
-			ActorName:    acc.DisplayName,
+			ActorID:      txAcc.ID,
+			ActorName:    txAcc.DisplayName,
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "external_identity",
 			ResourceID:   pending.ProviderID + ":" + pending.Profile.Subject,

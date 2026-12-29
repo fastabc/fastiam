@@ -114,7 +114,8 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 	}
 	cleanSecret := totp.NormalizeSecret(secret)
 	now := s.now().UTC()
-	if !totp.Verify(cleanSecret, code, now) {
+	step, ok := totp.VerifyStep(cleanSecret, code, now)
+	if !ok {
 		return TOTPEnableResult{}, ErrInvalidTOTP
 	}
 	accountID = strings.TrimSpace(accountID)
@@ -208,6 +209,9 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 	if err != nil {
 		return TOTPEnableResult{}, err
 	}
+	if err := s.recordTOTPStepReplay(ctx, rm.ID, accountID, step); err != nil && !errors.Is(err, ErrTOTPReplayed) {
+		return TOTPEnableResult{}, err
+	}
 	return TOTPEnableResult{
 		Enabled:       true,
 		RecoveryCodes: recoveryCodes,
@@ -229,34 +233,84 @@ func (s *AuthService) DisableTOTP(ctx context.Context, realmID, accountID, code 
 	}
 	accountID = strings.TrimSpace(accountID)
 	now := s.now().UTC()
+	if s.loginRateLimit > 0 && s.limiter != nil {
+		rateKey := fmt.Sprintf("totp_disable:%s:%s", rm.ID, accountID)
+		allowed, resetAt, err := s.limiter.Take(ctx, rateKey, s.loginRateLimit, s.loginRateWindow)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return RateLimitError{Retry: resetAt}
+		}
+	}
+	acc, err := s.store.GetAccount(ctx, rm.ID, accountID)
+	if errors.Is(err, dompkg.ErrNotFound) {
+		return ErrAccountInactive
+	}
+	if err != nil {
+		return err
+	}
+	if availErr := accountAvailable(acc, now); availErr != nil {
+		return availErr
+	}
+	active, ok, err := s.activeTOTPCredential(ctx, s.store, rm.ID, acc.ID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalidTOTP
+	}
+	valid, err := s.verifyTOTPCredentialWithReplay(ctx, rm.ID, acc.ID, active.SecretHash, code, now)
+	if err != nil {
+		return err
+	}
+	var recoveryCredID string
+	if !valid {
+		recoveryCredID, err = s.matchRecoveryCode(ctx, s.store, rm, acc, code)
+		if err != nil {
+			return err
+		}
+		if recoveryCredID == "" {
+			_ = s.recordPasswordFailureAndLockout(ctx, rm, acc, "", acc.Email, dompkg.RequestMetaFrom(ctx).IP, dompkg.RequestMetaFrom(ctx).UserAgent, "totp_disable", "invalid_totp", ErrInvalidTOTP, now)
+			return ErrInvalidTOTP
+		}
+	}
 
 	return s.withAuditTx(ctx, func(tx storage.Store) error {
-		acc, err := tx.GetAccount(ctx, rm.ID, accountID)
+		txAcc, err := tx.GetAccount(ctx, rm.ID, accountID)
 		if errors.Is(err, dompkg.ErrNotFound) {
 			return ErrAccountInactive
 		}
 		if err != nil {
 			return err
 		}
-		active, ok, err := s.activeTOTPCredential(ctx, tx, rm.ID, acc.ID)
+		if availErr := accountAvailable(txAcc, now); availErr != nil {
+			return availErr
+		}
+		txActive, ok, err := s.activeTOTPCredential(ctx, tx, rm.ID, txAcc.ID)
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if !ok || txActive.ID != active.ID || txActive.SecretHash != active.SecretHash {
 			return ErrInvalidTOTP
 		}
-		valid, err := s.verifyTOTPCredentialWithReplay(ctx, rm.ID, acc.ID, active.SecretHash, code, now)
+		recCreds, err := tx.ListCredentials(ctx, rm.ID, txAcc.ID, domainid.CredentialTypeTOTPRecovery)
 		if err != nil {
 			return err
 		}
-		if !valid {
-			return ErrInvalidTOTP
+		if recoveryCredID != "" {
+			found := false
+			for _, c := range recCreds {
+				if c.ID == recoveryCredID && c.RevokedAt == nil && c.SecretHash != "" {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return ErrInvalidTOTP
+			}
 		}
-		if err := tx.RevokeCredential(ctx, rm.ID, active.ID); err != nil {
-			return err
-		}
-		recCreds, err := tx.ListCredentials(ctx, rm.ID, acc.ID, domainid.CredentialTypeTOTPRecovery)
-		if err != nil {
+		if err := tx.RevokeCredential(ctx, rm.ID, txActive.ID); err != nil {
 			return err
 		}
 		for _, c := range recCreds {
@@ -266,13 +320,13 @@ func (s *AuthService) DisableTOTP(ctx context.Context, realmID, accountID, code 
 		}
 		return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
 			RealmID:      rm.ID,
-			ActorID:      acc.ID,
-			ActorName:    acc.DisplayName,
+			ActorID:      txAcc.ID,
+			ActorName:    txAcc.DisplayName,
 			ScopeID:      rm.RootScopeID,
 			ResourceType: "credential",
-			ResourceID:   active.ID,
+			ResourceID:   txActive.ID,
 			Action:       domainaudit.ActionTOTPDisable,
-			Target:       acc.ID,
+			Target:       txAcc.ID,
 			Result:       domainaudit.OutcomeSuccess,
 			OccurredAt:   now,
 		})
@@ -318,20 +372,9 @@ func (s *AuthService) AdminResetAccountMFAOnTx(ctx context.Context, tx storage.S
 			}
 		}
 	}
-	actorName := actorID
-	if actorID != "" {
-		if actorAcc, err := tx.GetAccount(ctx, rm.ID, actorID); err == nil && actorAcc.DisplayName != "" {
-			actorName = actorAcc.DisplayName
-		} else if rm.ID != domainid.SystemRealmID {
-			if actorAcc, err := tx.GetAccount(ctx, domainid.SystemRealmID, actorID); err == nil && actorAcc.DisplayName != "" {
-				actorName = actorAcc.DisplayName
-			}
-		}
-	}
 	return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
 		RealmID:      rm.ID,
 		ActorID:      actorID,
-		ActorName:    actorName,
 		ScopeID:      rm.RootScopeID,
 		ResourceType: "account",
 		ResourceID:   acc.ID,
@@ -388,24 +431,37 @@ func (s *AuthService) activeTOTPCredential(ctx context.Context, st storage.Crede
 	return domainid.Credential{}, false, nil
 }
 
-func (s *AuthService) verifyTOTPCredentialWithReplay(ctx context.Context, realmID, accountID, sealedSecret, code string, now time.Time) (bool, error) {
+func (s *AuthService) checkTOTPStep(realmID, accountID, sealedSecret, code string, now time.Time) (int64, bool, error) {
 	secretBytes, err := s.secretBox.Open(sealedSecret, []byte(totpAAD(realmID, accountID)))
 	secret := string(secretBytes)
 	if err != nil {
-		return false, fmt.Errorf("iam: totp credential unavailable: %w", err)
+		return 0, false, fmt.Errorf("iam: totp credential unavailable: %w", err)
 	}
 	step, ok := totp.VerifyStep(secret, code, now)
-	if !ok {
-		return false, nil
+	return step, ok, nil
+}
+
+func (s *AuthService) recordTOTPStepReplay(ctx context.Context, realmID, accountID string, step int64) error {
+	if s.limiter == nil {
+		return nil
 	}
-	if s.limiter != nil {
-		allowed, _, err := s.limiter.Take(ctx, totpStepReplayKey(realmID, accountID, step), 1, totpReplayWindow)
-		if err != nil {
-			return false, err
-		}
-		if !allowed {
-			return false, ErrTOTPReplayed
-		}
+	allowed, _, err := s.limiter.Take(ctx, totpStepReplayKey(realmID, accountID, step), 1, totpReplayWindow)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrTOTPReplayed
+	}
+	return nil
+}
+
+func (s *AuthService) verifyTOTPCredentialWithReplay(ctx context.Context, realmID, accountID, sealedSecret, code string, now time.Time) (bool, error) {
+	step, ok, err := s.checkTOTPStep(realmID, accountID, sealedSecret, code, now)
+	if err != nil || !ok {
+		return false, err
+	}
+	if err := s.recordTOTPStepReplay(ctx, realmID, accountID, step); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -482,6 +538,10 @@ func (s *AuthService) matchRecoveryCode(ctx context.Context, st storage.Credenti
 }
 
 func (s *AuthService) redeemRecoveryCode(ctx context.Context, rm domainid.Realm, acc domainid.Account, rawCode string, now time.Time) (bool, error) {
+	return s.redeemRecoveryCodeGuarded(ctx, rm, acc, rawCode, now, nil)
+}
+
+func (s *AuthService) redeemRecoveryCodeGuarded(ctx context.Context, rm domainid.Realm, acc domainid.Account, rawCode string, now time.Time, guard func(tx storage.Store, rm domainid.Realm) error) (bool, error) {
 	canonical, ok := canonicalRecoveryCode(rawCode)
 	if !ok {
 		return false, nil
@@ -491,14 +551,25 @@ func (s *AuthService) redeemRecoveryCode(ctx context.Context, rm domainid.Realm,
 
 	var redeemed bool
 	err := s.withAuditTx(ctx, func(tx storage.Store) error {
-		current, err := lockAccountForLoginOnTx(ctx, tx, rm.ID, acc)
+		latestRealm := rm
+		if guard != nil {
+			var rerr error
+			latestRealm, rerr = tx.GetRealm(ctx, rm.ID)
+			if rerr != nil {
+				return rerr
+			}
+			if err := guard(tx, latestRealm); err != nil {
+				return err
+			}
+		}
+		current, err := lockAccountForLoginOnTx(ctx, tx, latestRealm.ID, acc)
 		if err != nil {
 			return err
 		}
 		if current.ID != acc.ID || accountAvailable(current, now) != nil {
 			return nil
 		}
-		creds, err := tx.ListCredentials(ctx, rm.ID, current.ID, domainid.CredentialTypeTOTPRecovery)
+		creds, err := tx.ListCredentials(ctx, latestRealm.ID, current.ID, domainid.CredentialTypeTOTPRecovery)
 		if err != nil {
 			return err
 		}

@@ -5,12 +5,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (s *Store) AppendAudit(ctx context.Context, ev domainaudit.Event) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if ev.OccurredAt.IsZero() {
 		ev.OccurredAt = time.Now().UTC()
 	}
@@ -18,7 +21,7 @@ func (s *Store) AppendAudit(ctx context.Context, ev domainaudit.Event) error {
 	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
 }
 
-func (s *Store) PageAudits(ctx context.Context, filter store.AuditEventFilter) (domain.Page[domainaudit.Event], error) {
+func (s *Store) PageAudits(ctx context.Context, filter store.AuditEventFilter) (pagex.Page[domainaudit.Event], error) {
 	if filter.ScopeIDs != nil && len(filter.ScopeIDs) == 0 {
 		return makePage[domainaudit.Event](nil, 0, filter.Limit, filter.Offset), nil
 	}
@@ -62,11 +65,11 @@ func (s *Store) PageAudits(ctx context.Context, filter store.AuditEventFilter) (
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
-		return domain.Page[domainaudit.Event]{}, err
+		return pagex.Page[domainaudit.Event]{}, err
 	}
 	var models []auditEventModel
 	if err := applyPage(q.Order("occurred_at DESC, id DESC"), filter.Limit, filter.Offset).Find(&models).Error; err != nil {
-		return domain.Page[domainaudit.Event]{}, err
+		return pagex.Page[domainaudit.Event]{}, err
 	}
 	items := make([]domainaudit.Event, 0, len(models))
 	for _, m := range models {
@@ -76,12 +79,18 @@ func (s *Store) PageAudits(ctx context.Context, filter store.AuditEventFilter) (
 }
 
 func (s *Store) PruneAudits(ctx context.Context, before time.Time) (int64, error) {
+	if err := s.checkWrite(); err != nil {
+		return 0, err
+	}
 	return s.pruneBefore(ctx, &auditEventModel{}, "id", "occurred_at", before)
 }
 
 // --- LoginEventStore ---
 
 func (s *Store) AppendLoginEvent(ctx context.Context, ev domainaudit.LoginEvent) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if ev.OccurredAt.IsZero() {
 		ev.OccurredAt = time.Now().UTC()
 	}
@@ -89,7 +98,7 @@ func (s *Store) AppendLoginEvent(ctx context.Context, ev domainaudit.LoginEvent)
 	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
 }
 
-func (s *Store) PageLoginEvents(ctx context.Context, filter store.LoginEventFilter) (domain.Page[domainaudit.LoginEvent], error) {
+func (s *Store) PageLoginEvents(ctx context.Context, filter store.LoginEventFilter) (pagex.Page[domainaudit.LoginEvent], error) {
 	q := s.db.WithContext(ctx).Model(&loginEventModel{})
 	if filter.RealmID != "" {
 		q = q.Where("realm_id = ?", filter.RealmID)
@@ -114,11 +123,11 @@ func (s *Store) PageLoginEvents(ctx context.Context, filter store.LoginEventFilt
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
-		return domain.Page[domainaudit.LoginEvent]{}, err
+		return pagex.Page[domainaudit.LoginEvent]{}, err
 	}
 	var models []loginEventModel
 	if err := applyPage(q.Order("occurred_at DESC, id DESC"), filter.Limit, filter.Offset).Find(&models).Error; err != nil {
-		return domain.Page[domainaudit.LoginEvent]{}, err
+		return pagex.Page[domainaudit.LoginEvent]{}, err
 	}
 	items := make([]domainaudit.LoginEvent, 0, len(models))
 	for _, m := range models {
@@ -128,5 +137,8 @@ func (s *Store) PageLoginEvents(ctx context.Context, filter store.LoginEventFilt
 }
 
 func (s *Store) PruneLoginEvents(ctx context.Context, before time.Time) (int64, error) {
+	if err := s.checkWrite(); err != nil {
+		return 0, err
+	}
 	return s.pruneBefore(ctx, &loginEventModel{}, "id", "occurred_at", before)
 }

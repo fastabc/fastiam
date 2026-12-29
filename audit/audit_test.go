@@ -2,6 +2,7 @@ package audit_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -308,5 +309,55 @@ func TestRecordOnTxResolvesMissingActorName(t *testing.T) {
 		if ev.ActorName != tc.wantName {
 			t.Fatalf("%s: ActorName=%q, want %q", tc.action, ev.ActorName, tc.wantName)
 		}
+	}
+}
+
+type auditOnlyTx struct{ storage.AuditStore }
+
+type failDirStore struct {
+	storage.Store
+	err     error
+	touched bool
+}
+
+func (f *failDirStore) GetAccount(context.Context, string, string) (domainid.Account, error) {
+	f.touched = true
+	return domainid.Account{}, f.err
+}
+
+func TestRecordOnTxNeverTouchesDirStoreAndCrossRealmFallback(t *testing.T) {
+	ctx := t.Context()
+	st := memory.New()
+	if err := st.CreateRealm(ctx, domainid.Realm{ID: domainid.SystemRealmID, RootScopeID: authz.RootScopeID, System: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRealm(ctx, domainid.Realm{ID: "biz", RootScopeID: authz.RootScopeID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(ctx, domainid.Account{ID: "sysadmin", RealmID: domainid.SystemRealmID, DisplayName: "Root Admin"}); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("tx db down")
+	// 1. tx-only AuditStore must never call outer dirStore.
+	outer := &failDirStore{Store: st, err: boom}
+	rec := audit.NewRecorder(outer)
+	ev, err := rec.RecordOnTxEvent(ctx, auditOnlyTx{AuditStore: st}, domainaudit.Input{RealmID: "biz", ActorID: "sysadmin", Action: "biz.op"})
+	if err != nil {
+		t.Fatalf("auditOnlyTx: %v", err)
+	}
+	if outer.touched {
+		t.Fatal("resolveTxActorName must not call out-of-tx dirStore")
+	}
+	if ev.ActorName != "" {
+		t.Fatalf("auditOnlyTx ActorName=%q, want empty", ev.ActorName)
+	}
+	// 2. Non-ErrNotFound error from tx DirectoryStore must propagate.
+	if _, err := rec.RecordOnTxEvent(ctx, &failDirStore{Store: st, err: boom}, domainaudit.Input{RealmID: "biz", ActorID: "sysadmin", Action: "biz.op2"}); !errors.Is(err, boom) {
+		t.Fatalf("expected db error propagation, got %v", err)
+	}
+	// 3. System-realm admin acting in business realm resolves display name.
+	ev2, err := rec.RecordOnTxEvent(ctx, st, domainaudit.Input{RealmID: "biz", ActorID: "sysadmin", Action: "biz.op3"})
+	if err != nil || ev2.ActorName != "Root Admin" {
+		t.Fatalf("cross-realm actor_name=(%q, %v), want (Root Admin, nil)", ev2.ActorName, err)
 	}
 }

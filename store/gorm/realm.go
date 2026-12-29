@@ -40,7 +40,9 @@ func requireEmptyRealm(db *gorm.DB, id string) error {
 }
 
 func (s *Store) CreateRealm(ctx context.Context, r domainid.Realm) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if !s.transaction {
 		return s.WithTx(ctx, func(tx store.Store) error { return tx.CreateRealm(ctx, r) })
 	}
@@ -72,7 +74,11 @@ func (s *Store) CreateRealm(ctx context.Context, r domainid.Realm) error {
 		SessionPolicyJSON: mustMarshal(r.SessionPolicy, "{}"), MetadataJSON: mustMarshal(r.Metadata, "{}"),
 		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 	}
-	return s.mapErr(db.Create(&m).Error)
+	err = s.mapErr(db.Create(&m).Error)
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) GetRealm(ctx context.Context, id string) (domainid.Realm, error) {
@@ -100,18 +106,26 @@ func (s *Store) ListRealms(ctx context.Context) ([]domainid.Realm, error) {
 }
 
 func (s *Store) UpdateRealm(ctx context.Context, r domainid.Realm) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	r.UpdatedAt = time.Now().UTC()
 	res := s.db.WithContext(ctx).Model(&realmModel{}).Where("id = ? AND retired_at IS NULL", r.ID).Updates(map[string]any{
 		"name": r.Name, "description": r.Description, "system": r.System, "enabled": r.Enabled, "root_scope_id": r.RootScopeID,
 		"boundary_json": mustMarshal(r.Boundary, "[]"), "auth_policy_json": mustMarshal(r.AuthPolicy, "{}"),
 		"session_policy_json": mustMarshal(r.SessionPolicy, "{}"), "metadata_json": mustMarshal(r.Metadata, "{}"), "updated_at": r.UpdatedAt,
 	})
-	return s.checkAffectedOrExists(ctx, res, &realmModel{}, "id = ? AND retired_at IS NULL", r.ID)
+	err := s.checkAffectedOrExists(ctx, res, &realmModel{}, "id = ? AND retired_at IS NULL", r.ID)
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) DeleteRealm(ctx context.Context, id string) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if !s.transaction {
 		return s.WithTx(ctx, func(tx store.Store) error { return tx.DeleteRealm(ctx, id) })
 	}
@@ -130,16 +144,23 @@ func (s *Store) DeleteRealm(ctx context.Context, id string) error {
 	if err := requireEmptyRealm(db, realm.ID); err != nil {
 		return err
 	}
-	return s.checkAffected(db.Model(&realmModel{}).Where("id = ? AND retired_at IS NULL", realm.ID).Updates(map[string]any{
+	err := s.checkAffected(db.Model(&realmModel{}).Where("id = ? AND retired_at IS NULL", realm.ID).Updates(map[string]any{
 		"name": "", "description": "", "enabled": false, "root_scope_id": "",
 		"boundary_json": "[]", "auth_policy_json": "{}", "session_policy_json": "{}", "metadata_json": "{}",
 		"retired_at": &now, "updated_at": now,
 	}))
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 // --- ClientStore ---
 
 func (s *Store) CreateClient(ctx context.Context, c domainid.Client) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = time.Now().UTC()
 	}
@@ -203,6 +224,9 @@ func (s *Store) ListClients(ctx context.Context, realmID string) ([]domainid.Cli
 }
 
 func (s *Store) UpdateClient(ctx context.Context, c domainid.Client) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	var ccJSON *string
 	if c.ClientCredentials != nil {
 		value := mustMarshal(c.ClientCredentials, "null")
@@ -222,6 +246,9 @@ func (s *Store) UpdateClient(ctx context.Context, c domainid.Client) error {
 }
 
 func (s *Store) DeleteClient(ctx context.Context, realmID, id string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if !s.transaction {
 		return s.WithTx(ctx, func(tx store.Store) error { return tx.DeleteClient(ctx, realmID, id) })
 	}
@@ -233,6 +260,9 @@ func (s *Store) DeleteClient(ctx context.Context, realmID, id string) error {
 }
 
 func (s *Store) CreateOAuthAuthCode(ctx context.Context, code domainid.OAuthAuthCode) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if code.CreatedAt.IsZero() {
 		code.CreatedAt = time.Now().UTC()
 	}
@@ -248,6 +278,9 @@ func (s *Store) CreateOAuthAuthCode(ctx context.Context, code domainid.OAuthAuth
 }
 
 func (s *Store) ConsumeOAuthAuthCode(ctx context.Context, codeHash string, now time.Time) (domainid.OAuthAuthCode, error) {
+	if err := s.checkWrite(); err != nil {
+		return domainid.OAuthAuthCode{}, err
+	}
 	var out domainid.OAuthAuthCode
 	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		var m authTokenModel
@@ -280,6 +313,9 @@ func (s *Store) ConsumeOAuthAuthCode(ctx context.Context, codeHash string, now t
 }
 
 func (s *Store) CreateOAuthAccessToken(ctx context.Context, tok domainid.OAuthAccessToken) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if tok.CreatedAt.IsZero() {
 		tok.CreatedAt = time.Now().UTC()
 	}
@@ -307,6 +343,9 @@ func (s *Store) GetOAuthAccessToken(ctx context.Context, tokenHash string) (doma
 }
 
 func (s *Store) RevokeOAuthAccessToken(ctx context.Context, tokenHash string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	res := s.db.WithContext(ctx).Model(&authTokenModel{}).Where("token_hash = ? AND kind = ?", tokenHash, authTokenKindOAuthToken).Update("revoked_at", &now)
 	return s.checkAffectedOrExists(ctx, res, &authTokenModel{}, "token_hash = ? AND kind = ?", tokenHash, authTokenKindOAuthToken)
@@ -315,6 +354,9 @@ func (s *Store) RevokeOAuthAccessToken(ctx context.Context, tokenHash string) er
 // --- IdPStore ---
 
 func (s *Store) UpsertIdentityProvider(ctx context.Context, p domainid.IdentityProvider) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = now
@@ -357,6 +399,9 @@ func (s *Store) ListIdentityProviders(ctx context.Context, realmID string) ([]do
 }
 
 func (s *Store) DeleteIdentityProvider(ctx context.Context, realmID, id string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	return s.checkAffected(s.db.WithContext(ctx).Delete(&identityProviderModel{}, "realm_id = ? AND id = ?", realmID, id))
 }
 
@@ -367,6 +412,9 @@ func externalIdentityKey(realmID, providerID, issuer, subject string) string {
 }
 
 func (s *Store) UpsertExternalIdentity(ctx context.Context, ext domainid.ExternalIdentity) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if ext.CreatedAt.IsZero() {
 		ext.CreatedAt = time.Now().UTC()
 	}
@@ -429,6 +477,9 @@ func (s *Store) ListExternalIdentitiesByAccount(ctx context.Context, realmID, ac
 }
 
 func (s *Store) DeleteExternalIdentity(ctx context.Context, realmID, accountID, providerID, issuer, subject string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	key := externalIdentityKey(realmID, providerID, issuer, subject)
 	return s.checkAffected(s.db.WithContext(ctx).Delete(
 		&externalIdentityModel{},

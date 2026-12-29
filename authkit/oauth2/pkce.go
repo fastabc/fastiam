@@ -2,7 +2,6 @@ package oauth2
 
 import (
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 
@@ -65,7 +64,7 @@ func VerifyPKCE(verifier, challenge string) bool {
 		return false
 	}
 	got := ComputePKCEChallenge(verifier)
-	return subtle.ConstantTimeCompare([]byte(got), []byte(challenge)) == 1
+	return cryptox.ConstantTimeEqual(got, challenge)
 }
 
 // GenerateState generates a 256-bit cryptographically random OAuth2 CSRF state value.

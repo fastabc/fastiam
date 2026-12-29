@@ -1,7 +1,6 @@
 package identity
 
 import (
-	"crypto/subtle"
 	"errors"
 	"net/http"
 	"net/url"
@@ -10,6 +9,7 @@ import (
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/httpapi/middleware"
 	"github.com/fastabc/fastiam/iam"
+	"github.com/fastabc/fastkit/cryptox"
 	"github.com/fastabc/fastkit/httpx"
 )
 
@@ -60,11 +60,11 @@ func (h *Handler) handleListOAuthLinks(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleStartOAuthLink(w http.ResponseWriter, r *http.Request) {
 	p, _ := domainid.PrincipalFrom(r.Context())
-	providerID := strings.TrimSpace(r.PathValue("provider"))
+	providerID := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
 	var body struct {
 		ReturnTo string `json:"return_to,omitempty"`
 	}
-	if err := httpx.DecodeOptionalJSON(w, r, 8<<10, &body); err != nil {
+	if err := httpx.DecodeOptionalJSON(w, r, 8<<10, &body, strictJSON); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -189,7 +189,7 @@ func (h *Handler) handleOAuthLinkCallback(w http.ResponseWriter, r *http.Request
 
 	if requireStateCookie {
 		c, err := r.Cookie(oauthLinkStateCookieName(https))
-		if err != nil || state == "" || subtle.ConstantTimeCompare([]byte(c.Value), []byte(state)) != 1 {
+		if err != nil || state == "" || !cryptox.ConstantTimeEqual(c.Value, state) {
 			redirectErr("invalid_state")
 			return
 		}
@@ -229,7 +229,7 @@ func (h *Handler) handleCompleteOAuthLink(w http.ResponseWriter, r *http.Request
 	var body struct {
 		Ticket string `json:"ticket"`
 	}
-	if err := httpx.DecodeJSON(w, r, 8<<10, &body); err != nil {
+	if err := httpx.DecodeJSON(w, r, 8<<10, &body, strictJSON); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -243,7 +243,7 @@ func (h *Handler) handleCompleteOAuthLink(w http.ResponseWriter, r *http.Request
 
 func (h *Handler) handleUnlinkOAuthIdentity(w http.ResponseWriter, r *http.Request) {
 	p, _ := domainid.PrincipalFrom(r.Context())
-	if err := h.auth.UnlinkOAuthIdentity(r.Context(), p, r.PathValue("provider")); err != nil {
+	if err := h.auth.UnlinkOAuthIdentity(r.Context(), p, strings.ToLower(strings.TrimSpace(r.PathValue("provider")))); err != nil {
 		writeIAMError(w, err)
 		return
 	}

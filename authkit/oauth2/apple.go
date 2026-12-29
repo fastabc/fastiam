@@ -1,13 +1,10 @@
 package oauth2
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // AppleCallbackPayload holds parsed fields from Apple's response_mode=form_post callback.
@@ -64,22 +61,4 @@ func ParseAppleUserJSON(raw string) (AppleUser, error) {
 		return AppleUser{}, fmt.Errorf("oauth2: invalid apple user JSON: %w", err)
 	}
 	return user, nil
-}
-
-// VerifyAppleIDToken verifies an RS256 Apple id_token against the pinned JWKS endpoint.
-func VerifyAppleIDToken(
-	ctx context.Context,
-	httpClient *http.Client,
-	jwksURL string,
-	expectedIssuer string,
-	expectedAudience string,
-	expectedNonce string,
-	rawJWT string,
-	now time.Time,
-	allowPrivateIPs bool,
-) (ExternalProfile, error) {
-	if expectedIssuer == "" {
-		expectedIssuer = "https://appleid.apple.com"
-	}
-	return VerifyIDToken(ctx, httpClient, jwksURL, expectedIssuer, expectedAudience, expectedNonce, rawJWT, now, allowPrivateIPs)
 }

@@ -67,18 +67,12 @@ func (s stubAuthority) Evaluate(context.Context, string, string, []decision.Chec
 	return s.decisions, s.rev, s.err
 }
 
-func TestObserveAuthorityAndDeciderOutcomes(t *testing.T) {
+func TestObserveDeciderOutcomes(t *testing.T) {
 	ctx := context.Background()
 	const uri = "spiffe://example.test/ns/gw/sa/edge"
 	in := decision.CheckInput{ScopeID: "root", Permission: "app:doc.read"}
 
 	// Validation: nil target or both observers nil must fail.
-	if _, err := pdp.ObserveAuthority(nil, &spyMetrics{}, nil); err == nil {
-		t.Fatal("ObserveAuthority accepted nil next")
-	}
-	if _, err := pdp.ObserveAuthority(stubAuthority{}, nil, nil); err == nil {
-		t.Fatal("ObserveAuthority accepted nil metrics and nil tracer")
-	}
 	if _, err := pdp.ObserveDecider(nil, &spyMetrics{}, nil); err == nil {
 		t.Fatal("ObserveDecider accepted nil next")
 	}
@@ -87,14 +81,18 @@ func TestObserveAuthorityAndDeciderOutcomes(t *testing.T) {
 	}
 
 	// Tracer-only and metrics-only constructors both succeed.
-	if _, err := pdp.ObserveAuthority(stubAuthority{}, nil, &spyTracer{}); err != nil {
-		t.Fatalf("tracer-only ObserveAuthority failed: %v", err)
+	svcBase, err := pdp.New(stubAuthority{decisions: []decision.Decision{decision.Allow}, rev: 5})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := pdp.ObserveAuthority(stubAuthority{}, &spyMetrics{}, nil); err != nil {
-		t.Fatalf("metrics-only ObserveAuthority failed: %v", err)
+	if _, err := pdp.ObserveDecider(svcBase, nil, &spyTracer{}); err != nil {
+		t.Fatalf("tracer-only ObserveDecider failed: %v", err)
+	}
+	if _, err := pdp.ObserveDecider(svcBase, &spyMetrics{}, nil); err != nil {
+		t.Fatalf("metrics-only ObserveDecider failed: %v", err)
 	}
 
-	// Outcome classification matrix on ObserveAuthority.
+	// Outcome classification matrix on ObserveDecider.
 	for _, tc := range []struct {
 		name        string
 		auth        stubAuthority
@@ -106,8 +104,8 @@ func TestObserveAuthorityAndDeciderOutcomes(t *testing.T) {
 		{"single_allow", stubAuthority{decisions: []decision.Decision{decision.Allow}, rev: 5}, []decision.CheckInput{in}, "check", "allow", false},
 		{"single_deny", stubAuthority{decisions: []decision.Decision{decision.Deny}, rev: 5}, []decision.CheckInput{in}, "check", "deny", false},
 		{"batch_mixed_deny", stubAuthority{decisions: []decision.Decision{decision.Allow, decision.Deny}, rev: 5}, []decision.CheckInput{in, in}, "batch_check", "deny", false},
-		{"empty_decision_unavailable", stubAuthority{decisions: []decision.Decision{""}, rev: 5}, []decision.CheckInput{in}, "check", "unavailable", false},
-		{"mismatched_len_unavailable", stubAuthority{decisions: []decision.Decision{decision.Allow}, rev: 5}, []decision.CheckInput{in, in}, "batch_check", "unavailable", false},
+		{"empty_decision_unavailable", stubAuthority{decisions: []decision.Decision{""}, rev: 5}, []decision.CheckInput{in}, "check", "unavailable", true},
+		{"mismatched_len_unavailable", stubAuthority{decisions: []decision.Decision{decision.Allow}, rev: 5}, []decision.CheckInput{in, in}, "batch_check", "unavailable", true},
 		{"unauth_err_is_deny", stubAuthority{err: decision.ErrUnauthorized}, []decision.CheckInput{in}, "check", "deny", true},
 		{"forbidden_err_is_deny", stubAuthority{err: decision.ErrForbidden}, []decision.CheckInput{in}, "check", "deny", true},
 		{"store_err_is_unavailable", stubAuthority{err: errors.New("db down")}, []decision.CheckInput{in}, "check", "unavailable", true},
@@ -115,11 +113,19 @@ func TestObserveAuthorityAndDeciderOutcomes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			metrics := &spyMetrics{}
 			tracer := &spyTracer{}
-			obs, err := pdp.ObserveAuthority(tc.auth, metrics, tracer)
+			svc, err := pdp.New(tc.auth)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, _ = obs.Evaluate(ctx, uri, "tok", tc.checks)
+			obs, err := pdp.ObserveDecider(svc, metrics, tracer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tc.checks) == 1 {
+				_, _ = obs.Check(ctx, uri, "tok", tc.checks[0])
+			} else {
+				_, _ = obs.BatchCheck(ctx, uri, "tok", tc.checks)
+			}
 			if got := metrics.last(); got != [2]string{tc.wantOp, tc.wantOutcome} {
 				t.Fatalf("metrics = %v, want [%s %s]", got, tc.wantOp, tc.wantOutcome)
 			}

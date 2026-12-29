@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"errors"
 	"slices"
 	"strconv"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/fastabc/fastiam/policy"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 type assignment struct {
@@ -171,29 +173,43 @@ func (c *request) deleteGrant() (any, error) {
 }
 
 // filterPage applies derived predicates before pagination, retaining only
-// the requested window while counting matches across backend pages.
-func filterPage[T, U any](c *request, load func(offset int) (domain.Page[T], error), project func(T) (U, bool)) (domain.Page[U], error) {
-	out := domain.Page[U]{Items: []U{}, Offset: c.page.Offset, Limit: c.page.Limit}
-	for offset := 0; ; {
+// the requested window while bounding total backend rows scanned.
+func filterPage[T, U any](c *request, load func(offset int) (pagex.Page[T], error), project func(T) (U, bool, error)) (pagex.Page[U], error) {
+	out := pagex.Page[U]{Items: []U{}, Offset: c.page.Offset, Limit: c.page.Limit}
+	scanned := 0
+	for offset := 0; scanned < maxFilterScanRows; {
+		if err := c.ctx.Err(); err != nil {
+			return out, err
+		}
 		page, err := load(offset)
 		if err != nil {
 			return out, err
 		}
 		for _, item := range page.Items {
-			v, ok := project(item)
-			if !ok {
-				continue
+			if err := c.ctx.Err(); err != nil {
+				return out, err
 			}
-			if out.Total >= out.Offset && len(out.Items) < out.Limit {
-				out.Items = append(out.Items, v)
+			scanned++
+			v, ok, err := project(item)
+			if err != nil {
+				return out, err
 			}
-			out.Total++
+			if ok {
+				if out.Total >= out.Offset && len(out.Items) < out.Limit {
+					out.Items = append(out.Items, v)
+				}
+				out.Total++
+			}
+			if scanned >= maxFilterScanRows {
+				break
+			}
 		}
 		offset += len(page.Items)
 		if len(page.Items) == 0 || offset >= page.Total {
 			return out, nil
 		}
 	}
+	return out, nil
 }
 
 func (c *request) inheritedGroups() (map[string]bool, error) {
@@ -234,35 +250,27 @@ func newAssignmentEnricher(c *request) *assignmentEnricher {
 	}
 }
 
-func (e *assignmentEnricher) subjectMeta(st authz.SubjectType, sid string) (name, username, email string) {
+func (e *assignmentEnricher) subjectMeta(st authz.SubjectType, sid string) (name, username, email string, err error) {
 	switch st {
 	case authz.SubjectTypeAccount:
-		acc, seen := e.accounts[sid]
-		if !seen {
-			if found, err := e.c.tx.GetAccount(e.c.ctx, e.c.realm.ID, sid); err == nil {
-				cp := found
-				acc = &cp
-			}
-			e.accounts[sid] = acc
+		acc, lookupErr := e.c.lookupAccount(e.accounts, sid, false)
+		if lookupErr != nil {
+			return "", "", "", lookupErr
 		}
 		if acc != nil {
 			username = acc.Username
 			email = acc.Email
-			switch {
-			case acc.DisplayName != "":
-				name = acc.DisplayName
-			case acc.Username != "":
-				name = acc.Username
-			default:
-				name = acc.Email
-			}
+			name = accountDisplayName(acc)
 		}
 	case authz.SubjectTypeGroup:
 		grp, seen := e.groups[sid]
 		if !seen {
-			if found, err := e.c.tx.GetGroup(e.c.ctx, e.c.realm.ID, sid); err == nil {
+			found, lookupErr := e.c.tx.GetGroup(e.c.ctx, e.c.realm.ID, sid)
+			if lookupErr == nil {
 				cp := found
 				grp = &cp
+			} else if !errors.Is(lookupErr, domain.ErrNotFound) {
+				return "", "", "", lookupErr
 			}
 			e.groups[sid] = grp
 		}
@@ -270,37 +278,43 @@ func (e *assignmentEnricher) subjectMeta(st authz.SubjectType, sid string) (name
 			name = grp.Name
 		}
 	}
-	return name, username, email
+	return name, username, email, nil
 }
 
-func (e *assignmentEnricher) roleName(rid string) string {
+func (e *assignmentEnricher) roleName(rid string) (string, error) {
 	role, seen := e.roles[rid]
 	if !seen {
-		if found, err := e.c.tx.GetRole(e.c.ctx, rid); err == nil {
+		found, err := e.c.tx.GetRole(e.c.ctx, rid)
+		if err == nil {
 			cp := found
 			role = &cp
+		} else if !errors.Is(err, domain.ErrNotFound) {
+			return "", err
 		}
 		e.roles[rid] = role
 	}
 	if role != nil {
-		return role.Name
+		return role.Name, nil
 	}
-	return ""
+	return "", nil
 }
 
-func (e *assignmentEnricher) scopeName(sid string) string {
+func (e *assignmentEnricher) scopeName(sid string) (string, error) {
 	sc, seen := e.scopes[sid]
 	if !seen {
-		if found, err := e.c.scope(sid); err == nil {
+		found, err := e.c.scope(sid)
+		if err == nil {
 			cp := found
 			sc = &cp
+		} else if !errors.Is(err, domain.ErrNotFound) && !errors.Is(err, iam.ErrForbidden) {
+			return "", err
 		}
 		e.scopes[sid] = sc
 	}
 	if sc != nil {
-		return sc.Name
+		return sc.Name, nil
 	}
-	return ""
+	return "", nil
 }
 
 type bindingView struct {
@@ -314,18 +328,29 @@ type bindingView struct {
 	InheritedSubject bool   `json:"inherited_subject,omitempty"`
 }
 
-func (e *assignmentEnricher) wrapBinding(b authz.PolicyBinding, inheritedScope, inheritedSubject bool) bindingView {
-	sName, sUser, sEmail := e.subjectMeta(b.SubjectType, b.SubjectID)
+func (e *assignmentEnricher) wrapBinding(b authz.PolicyBinding, inheritedScope, inheritedSubject bool) (bindingView, error) {
+	sName, sUser, sEmail, err := e.subjectMeta(b.SubjectType, b.SubjectID)
+	if err != nil {
+		return bindingView{}, err
+	}
+	rName, err := e.roleName(b.RoleID)
+	if err != nil {
+		return bindingView{}, err
+	}
+	scName, err := e.scopeName(b.ScopeID)
+	if err != nil {
+		return bindingView{}, err
+	}
 	return bindingView{
 		PolicyBinding:    b,
 		SubjectName:      sName,
 		SubjectUsername:  sUser,
 		SubjectEmail:     sEmail,
-		RoleName:         e.roleName(b.RoleID),
-		ScopeName:        e.scopeName(b.ScopeID),
+		RoleName:         rName,
+		ScopeName:        scName,
 		InheritedScope:   inheritedScope,
 		InheritedSubject: inheritedSubject,
-	}
+	}, nil
 }
 
 func (c *request) listBindings() (any, error) {
@@ -356,9 +381,13 @@ func (c *request) listBindings() (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := domain.Page[bindingView]{Total: page.Total, Items: make([]bindingView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
+		out := pagex.Page[bindingView]{Total: page.Total, Items: make([]bindingView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
 		for _, b := range page.Items {
-			out.Items = append(out.Items, enricher.wrapBinding(b, false, false))
+			v, err := enricher.wrapBinding(b, false, false)
+			if err != nil {
+				return nil, err
+			}
+			out.Items = append(out.Items, v)
 		}
 		return out, nil
 	}
@@ -366,17 +395,18 @@ func (c *request) listBindings() (any, error) {
 		f.SubjectID = ""
 		f.SubjectType = ""
 	}
-	return filterPage(c, func(offset int) (domain.Page[authz.PolicyBinding], error) {
+	return filterPage(c, func(offset int) (pagex.Page[authz.PolicyBinding], error) {
 		f.Limit, f.Offset = 200, offset
 		return c.tx.PageBindings(c.ctx, f)
-	}, func(b authz.PolicyBinding) (bindingView, bool) {
+	}, func(b authz.PolicyBinding) (bindingView, bool, error) {
 		parent := f.ScopeIDs != nil && b.ScopeID != q.Get("scope_id")
 		via := b.SubjectType == authz.SubjectTypeGroup && groups[b.SubjectID]
 		match := groups == nil || via || b.SubjectType == authz.SubjectTypeAccount && b.SubjectID == q.Get("subject_id")
 		if !match || (parent && !b.Inheritable) {
-			return bindingView{}, false
+			return bindingView{}, false, nil
 		}
-		return enricher.wrapBinding(b, parent, via), true
+		v, err := enricher.wrapBinding(b, parent, via)
+		return v, true, err
 	})
 }
 
@@ -389,16 +419,23 @@ type grantView struct {
 	InheritedSubject bool   `json:"inherited_subject,omitempty"`
 }
 
-func (e *assignmentEnricher) wrapGrant(g authz.ResourceGrant, inheritedSubject bool) grantView {
-	sName, sUser, sEmail := e.subjectMeta(g.SubjectType, g.SubjectID)
+func (e *assignmentEnricher) wrapGrant(g authz.ResourceGrant, inheritedSubject bool) (grantView, error) {
+	sName, sUser, sEmail, err := e.subjectMeta(g.SubjectType, g.SubjectID)
+	if err != nil {
+		return grantView{}, err
+	}
+	scName, err := e.scopeName(g.ScopeID)
+	if err != nil {
+		return grantView{}, err
+	}
 	return grantView{
 		ResourceGrant:    g,
 		SubjectName:      sName,
 		SubjectUsername:  sUser,
 		SubjectEmail:     sEmail,
-		ScopeName:        e.scopeName(g.ScopeID),
+		ScopeName:        scName,
 		InheritedSubject: inheritedSubject,
-	}
+	}, nil
 }
 
 func (c *request) listGrants() (any, error) {
@@ -420,23 +457,28 @@ func (c *request) listGrants() (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := domain.Page[grantView]{Total: page.Total, Items: make([]grantView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
+		out := pagex.Page[grantView]{Total: page.Total, Items: make([]grantView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
 		for _, g := range page.Items {
-			out.Items = append(out.Items, enricher.wrapGrant(g, false))
+			v, err := enricher.wrapGrant(g, false)
+			if err != nil {
+				return nil, err
+			}
+			out.Items = append(out.Items, v)
 		}
 		return out, nil
 	}
 	f.SubjectID = ""
 	f.SubjectType = ""
-	return filterPage(c, func(offset int) (domain.Page[authz.ResourceGrant], error) {
+	return filterPage(c, func(offset int) (pagex.Page[authz.ResourceGrant], error) {
 		f.Limit, f.Offset = 200, offset
 		return c.tx.PageGrants(c.ctx, f)
-	}, func(g authz.ResourceGrant) (grantView, bool) {
+	}, func(g authz.ResourceGrant) (grantView, bool, error) {
 		via := g.SubjectType == authz.SubjectTypeGroup && groups[g.SubjectID]
 		match := via || g.SubjectType == authz.SubjectTypeAccount && g.SubjectID == q.Get("subject_id")
 		if !match {
-			return grantView{}, false
+			return grantView{}, false, nil
 		}
-		return enricher.wrapGrant(g, via), true
+		v, err := enricher.wrapGrant(g, via)
+		return v, true, err
 	})
 }

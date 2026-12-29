@@ -8,6 +8,7 @@ import (
 	"github.com/fastabc/fastiam/domain"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -35,11 +36,17 @@ func newCredentialModel(c domainid.Credential) credentialModel {
 }
 
 func (s *Store) CreateCredential(ctx context.Context, c domainid.Credential) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	m := newCredentialModel(c)
 	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
 }
 
 func (s *Store) UpsertCredential(ctx context.Context, c domainid.Credential) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	m := newCredentialModel(c)
 	return s.mapErr(s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&m).Error)
 }
@@ -98,6 +105,9 @@ func (s *Store) ListCredentials(ctx context.Context, realmID, accountID string, 
 }
 
 func (s *Store) UpdateCredential(ctx context.Context, c domainid.Credential) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.RealmID) == "" || strings.TrimSpace(c.ID) == "" {
 		return domain.ErrNotFound
 	}
@@ -119,12 +129,18 @@ func (s *Store) UpdateCredential(ctx context.Context, c domainid.Credential) err
 }
 
 func (s *Store) TouchCredentialUsage(ctx context.Context, id string, at, cutoff time.Time) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	return s.db.WithContext(ctx).Model(&credentialModel{}).
 		Where("id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) AND (last_used_at IS NULL OR last_used_at < ?)", id, at, cutoff).
 		UpdateColumn("last_used_at", at).Error
 }
 
 func (s *Store) RevokeCredential(ctx context.Context, realmID, id string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(realmID) == "" || strings.TrimSpace(id) == "" {
 		return domain.ErrNotFound
 	}
@@ -134,6 +150,9 @@ func (s *Store) RevokeCredential(ctx context.Context, realmID, id string) error 
 }
 
 func (s *Store) DeleteCredential(ctx context.Context, realmID, id string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(realmID) == "" || strings.TrimSpace(id) == "" {
 		return domain.ErrNotFound
 	}
@@ -143,6 +162,9 @@ func (s *Store) DeleteCredential(ctx context.Context, realmID, id string) error 
 // --- SessionStore ---
 
 func (s *Store) CreateSession(ctx context.Context, sess domainid.Session) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if sess.CreatedAt.IsZero() {
 		sess.CreatedAt = time.Now().UTC()
 	}
@@ -197,12 +219,18 @@ func (s *Store) ListAccountSessions(ctx context.Context, realmID, accountID stri
 }
 
 func (s *Store) TouchSession(ctx context.Context, id string, at, cutoff time.Time) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	return s.db.WithContext(ctx).Model(&sessionModel{}).
 		Where("id = ? AND revoked_at IS NULL AND expires_at > ? AND (last_seen_at IS NULL OR last_seen_at < ?)", id, at, cutoff).
 		UpdateColumn("last_seen_at", at).Error
 }
 
 func (s *Store) RevokeSession(ctx context.Context, realmID, id string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(realmID) == "" || strings.TrimSpace(id) == "" {
 		return domain.ErrNotFound
 	}
@@ -212,6 +240,9 @@ func (s *Store) RevokeSession(ctx context.Context, realmID, id string) error {
 }
 
 func (s *Store) RevokeAllAccountSessions(ctx context.Context, realmID, accountID string) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	return s.db.WithContext(ctx).Model(&sessionModel{}).
 		Where("realm_id = ? AND account_id = ? AND revoked_at IS NULL", realmID, accountID).
@@ -219,28 +250,42 @@ func (s *Store) RevokeAllAccountSessions(ctx context.Context, realmID, accountID
 }
 
 func (s *Store) PruneExpiredSessions(ctx context.Context, before time.Time) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	_, err := s.pruneBefore(ctx, &sessionModel{}, "id", "expires_at", before)
 	return err
 }
 
 func (s *Store) RevokeAccountAuthTokens(ctx context.Context, realmID, accountID string) (int64, error) {
-	now := time.Now().UTC()
-	delRes := s.db.WithContext(ctx).
-		Where("realm_id = ? AND account_id = ? AND kind IN ?", realmID, accountID, []string{authTokenKindPasswordReset, authTokenKindOAuthCode}).
-		Delete(&authTokenModel{})
-	if delRes.Error != nil {
-		return 0, delRes.Error
+	if err := s.checkWrite(); err != nil {
+		return 0, err
 	}
-	updRes := s.db.WithContext(ctx).Model(&authTokenModel{}).
-		Where("realm_id = ? AND account_id = ? AND kind = ? AND revoked_at IS NULL", realmID, accountID, authTokenKindOAuthToken).
-		Update("revoked_at", &now)
-	if updRes.Error != nil {
-		return 0, updRes.Error
-	}
-	return delRes.RowsAffected + updRes.RowsAffected, nil
+	var total int64
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
+		now := time.Now().UTC()
+		delRes := db.
+			Where("realm_id = ? AND account_id = ? AND kind IN ?", realmID, accountID, []string{authTokenKindPasswordReset, authTokenKindOAuthCode}).
+			Delete(&authTokenModel{})
+		if delRes.Error != nil {
+			return delRes.Error
+		}
+		updRes := db.Model(&authTokenModel{}).
+			Where("realm_id = ? AND account_id = ? AND kind = ? AND revoked_at IS NULL", realmID, accountID, authTokenKindOAuthToken).
+			Update("revoked_at", &now)
+		if updRes.Error != nil {
+			return updRes.Error
+		}
+		total = delRes.RowsAffected + updRes.RowsAffected
+		return nil
+	})
+	return total, err
 }
 
 func (s *Store) PruneExpiredAuthTokens(ctx context.Context, before time.Time) (int64, error) {
+	if err := s.checkWrite(); err != nil {
+		return 0, err
+	}
 	db := s.db.WithContext(ctx)
 	var total int64
 	for {
@@ -274,6 +319,9 @@ func (s *Store) PruneExpiredAuthTokens(ctx context.Context, before time.Time) (i
 // --- InvitationStore ---
 
 func (s *Store) CreateInvitation(ctx context.Context, inv domainid.Invitation) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	if inv.IssuedAt.IsZero() {
 		inv.IssuedAt = time.Now().UTC()
 	}
@@ -303,7 +351,7 @@ func (s *Store) GetInvitationByTokenHash(ctx context.Context, tokenHash string) 
 	return domainid.Invitation(row), nil
 }
 
-func (s *Store) PageInvitations(ctx context.Context, filter store.InvitationFilter, now time.Time) (domain.Page[domainid.Invitation], error) {
+func (s *Store) PageInvitations(ctx context.Context, filter store.InvitationFilter, now time.Time) (pagex.Page[domainid.Invitation], error) {
 	q := s.db.WithContext(ctx).Model(&invitationModel{})
 	if filter.RealmID != "" {
 		q = q.Where("realm_id = ?", filter.RealmID)
@@ -318,18 +366,18 @@ func (s *Store) PageInvitations(ctx context.Context, filter store.InvitationFilt
 	case domainid.InvitationPending:
 		q = q.Where("status = ? AND expires_at > ?", domainid.InvitationPending, now)
 	case domainid.InvitationExpired:
-		q = q.Where("status = ? AND expires_at <= ?", domainid.InvitationPending, now)
+		q = q.Where("(status = ? OR (status = ? AND expires_at <= ?))", domainid.InvitationExpired, domainid.InvitationPending, now)
 	case "":
 	default:
 		q = q.Where("status = ?", filter.Status)
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
-		return domain.Page[domainid.Invitation]{}, err
+		return pagex.Page[domainid.Invitation]{}, err
 	}
 	var rows []invitationModel
 	if err := applyPage(q.Order("issued_at DESC, id ASC"), filter.Limit, filter.Offset).Find(&rows).Error; err != nil {
-		return domain.Page[domainid.Invitation]{}, err
+		return pagex.Page[domainid.Invitation]{}, err
 	}
 	items := make([]domainid.Invitation, 0, len(rows))
 	for _, row := range rows {
@@ -365,6 +413,9 @@ func (s *Store) invitationCASResult(ctx context.Context, res *gorm.DB, realmID, 
 }
 
 func (s *Store) ConsumeInvitation(ctx context.Context, inv domainid.Invitation, now time.Time) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	status := domainid.InvitationPending
 	if inv.UsedCount+1 == inv.MaxUses {
 		status = domainid.InvitationAccepted
@@ -374,11 +425,17 @@ func (s *Store) ConsumeInvitation(ctx context.Context, inv domainid.Invitation, 
 }
 
 func (s *Store) RevokeInvitation(ctx context.Context, inv domainid.Invitation, now time.Time) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	res := s.pendingInvitationQuery(ctx, inv, now).Updates(map[string]any{"revoked_at": &now, "status": domainid.InvitationRevoked})
 	return s.invitationCASResult(ctx, res, inv.RealmID, inv.ID)
 }
 
 func (s *Store) RevokePendingAccountInvitations(ctx context.Context, realmID, accountID, email string, now time.Time) (int64, error) {
+	if err := s.checkWrite(); err != nil {
+		return 0, err
+	}
 	realmID = strings.TrimSpace(realmID)
 	accountID = strings.TrimSpace(accountID)
 	normEmail := strings.ToLower(strings.TrimSpace(email))
@@ -400,5 +457,8 @@ func (s *Store) RevokePendingAccountInvitations(ctx context.Context, realmID, ac
 }
 
 func (s *Store) PruneExpiredInvitations(ctx context.Context, before time.Time) (int64, error) {
+	if err := s.checkWrite(); err != nil {
+		return 0, err
+	}
 	return s.pruneBefore(ctx, &invitationModel{}, "id", "expires_at", before)
 }

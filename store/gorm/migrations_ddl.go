@@ -415,6 +415,7 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
 		createIdx(false, "aud_rt", "audit_events", "realm_id, occurred_at DESC, id DESC", ""),
 		createIdx(false, "aud_rst", "audit_events", "realm_id, scope_id, occurred_at DESC, id DESC", ""),
 		createIdx(false, "aud_rat", "audit_events", "realm_id, actor_id, occurred_at DESC", ""),
+		createIdx(false, "aud_ri", "audit_events", "realm_id, ip, occurred_at DESC", ""),
 		createIdx(false, "aud_rrt", "audit_events", "realm_id, resource_type, resource_id, occurred_at DESC", ""),
 		createIdx(false, "aud_t", "audit_events", "occurred_at", ""),
 

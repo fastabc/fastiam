@@ -2,7 +2,7 @@
 
 This **optional** acceptance probe is an SDK/adapter transport test, not a
 rendered FastUI React/Studio screen test. It bundles the source of
-`FastUIClient`, `createIAMAPI` and `createFastIAMAuthAdapter` directly from a
+`FastUIClient`, `createIAMAPI` and `createHttpAuthAdapter` directly from a
 local FastUI checkout, then drives them in real headless Chromium against the
 native `httpapi/identity` and `httpapi/admin` handlers. There are no mocked
 responses or prebuilt UI packages.

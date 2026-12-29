@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/fastabc/fastiam/domain"
@@ -73,7 +74,66 @@ func (s *Store) TouchSession(ctx context.Context, id string, at, cutoff time.Tim
 	return err
 }
 
+func (s *Store) TouchCredentialUsage(ctx context.Context, id string, at, cutoff time.Time) error {
+	if err := s.acquireWriter(ctx); err != nil {
+		return err
+	}
+	defer s.writer.Release()
+	if id == "" {
+		return nil
+	}
+	epoch, err := s.readTransactionEpoch(ctx)
+	if err != nil {
+		return err
+	}
+	if epoch.version == 0 {
+		_, err := s.writeLocked(ctx, writeRegular, func(tx store.Store) error {
+			return tx.TouchCredentialUsage(ctx, id, at, cutoff)
+		})
+		if definiteConflict(err) {
+			return nil
+		}
+		return err
+	}
+	key := s.prefix + "credentials/" + id
+	entry, err := s.backend.Get(ctx, key)
+	if errors.Is(err, domain.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	cred, err := decodeCredential(entry.Value)
+	if err != nil {
+		return err
+	}
+	if cred.RevokedAt != nil || (cred.ExpiresAt != nil && !at.Before(*cred.ExpiresAt)) {
+		return nil
+	}
+	if cred.LastUsedAt != nil && !cred.LastUsedAt.Before(cutoff) {
+		return nil
+	}
+	ts := at.UTC()
+	cred.LastUsedAt = &ts
+	raw, err := json.Marshal(credentialRecord{cred, cred.SecretHash})
+	if err != nil {
+		return err
+	}
+	err = s.commitAtEpoch(ctx, epoch, map[string]int64{key: entry.Version}, map[string][]byte{key: raw})
+	if definiteConflict(err) {
+		return nil
+	}
+	return err
+}
+
+func validEventID(id string) bool {
+	return id != "" && !strings.Contains(id, "/")
+}
+
 func (s *Store) AppendAudit(ctx context.Context, ev domainaudit.Event) error {
+	if !validEventID(ev.ID) {
+		return domain.ErrInvalid
+	}
 	if ev.OccurredAt.IsZero() {
 		ev.OccurredAt = time.Now().UTC()
 	}
@@ -87,6 +147,9 @@ func (s *Store) AppendAudit(ctx context.Context, ev domainaudit.Event) error {
 }
 
 func (s *Store) AppendLoginEvent(ctx context.Context, ev domainaudit.LoginEvent) error {
+	if !validEventID(ev.ID) {
+		return domain.ErrInvalid
+	}
 	if ev.OccurredAt.IsZero() {
 		ev.OccurredAt = time.Now().UTC()
 	}

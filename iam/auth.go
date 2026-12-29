@@ -51,7 +51,6 @@ type AuthService struct {
 	loginRateLimit       int
 	loginRateWindow      time.Duration
 	allowPrivateOAuthIPs bool
-	allowLoopbackOAuth   bool
 	allowLoopbackLDAP    bool
 	clientGrants         ClientGrantResolver
 	sessionBinding       SessionBindingResolver
@@ -172,7 +171,6 @@ func NewAuthService(store storage.Store, realms *RealmRegistry, cfg AuthConfig) 
 		sessionBinding:       binding,
 		realmPriority:        cfg.RealmPriority,
 		allowPrivateOAuthIPs: cfg.AllowPrivateOAuthIPs,
-		allowLoopbackOAuth:   cfg.AllowLoopbackOAuth,
 		allowLoopbackLDAP:    cfg.AllowLoopbackLDAP,
 		now:                  nowFn,
 	}, nil
@@ -200,33 +198,6 @@ func (s *AuthService) ListSessions(ctx context.Context, realmID, accountID strin
 func (s *AuthService) ListCredentials(ctx context.Context, realmID, accountID string, credType domainid.CredentialType) ([]domainid.Credential, error) {
 	return s.store.ListCredentials(ctx, strings.TrimSpace(realmID), strings.TrimSpace(accountID), domainid.CredentialType(strings.TrimSpace(string(credType))))
 }
-
-func (s *AuthService) SetOAuthClient(cl *oauth2.Client) {
-	if cl != nil {
-		s.oauthClient = cl
-	}
-}
-
-func (s *AuthService) sessionPrefixBase() string { return s.tokenPolicy.SessionTokenPrefix }
-func (s *AuthService) patPrefixBase() string     { return s.tokenPolicy.PATTokenPrefix }
-func (s *AuthService) svcPrefixBase() string     { return s.tokenPolicy.ServiceKeyTokenPrefix }
-func (s *AuthService) machinePrefixBase() string { return s.tokenPolicy.MachineTokenPrefix }
-
-func (s *AuthService) sessionTokenPrefix(realmID string) string {
-	return s.tokenPolicy.SessionPrefix(realmID)
-}
-func (s *AuthService) patTokenPrefix(realmID string) string { return s.tokenPolicy.PATPrefix(realmID) }
-func (s *AuthService) svcTokenPrefix(realmID string) string {
-	return s.tokenPolicy.ServiceKeyPrefix(realmID)
-}
-func (s *AuthService) resetTokenPrefix(realmID string) string {
-	return s.tokenPolicy.ResetPrefix(realmID)
-}
-
-func sessionTokenDomain(realmID string) string { return (TokenPolicy{}).SessionDomain(realmID) }
-func patTokenDomain(realmID string) string     { return (TokenPolicy{}).PATDomain(realmID) }
-func svcTokenDomain(realmID string) string     { return (TokenPolicy{}).ServiceKeyDomain(realmID) }
-func resetTokenDomain(realmID string) string   { return (TokenPolicy{}).ResetDomain(realmID) }
 
 func (s *AuthService) getRealmOnStore(ctx context.Context, st storage.Store, realmID string) (domainid.Realm, error) {
 	// Host-supplied Store adapters may be values containing maps or slices.

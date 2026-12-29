@@ -57,16 +57,6 @@ type ClientSpec struct {
 	Metadata           map[string]string       `json:"metadata,omitempty"`
 }
 
-// ServiceAccountSpec declares a non-human principal.
-type ServiceAccountSpec struct {
-	RealmID     string            `json:"realm_id"`
-	ID          string            `json:"id,omitempty"`
-	Email       string            `json:"email"`
-	Username    string            `json:"username,omitempty"`
-	DisplayName string            `json:"display_name,omitempty"`
-	Attributes  map[string]string `json:"attributes,omitempty"`
-}
-
 // TokenSpec specifies a Personal Access Token or service key ceiling.
 type TokenSpec struct {
 	RealmID     string

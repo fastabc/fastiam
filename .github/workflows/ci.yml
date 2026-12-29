@@ -222,12 +222,17 @@ jobs:
       - name: Prefetch external cache and run fastrelease candidate
         run: |
           set -euo pipefail
-          evidence_dir="$(mktemp -d)"
-          trap 'rm -rf "$evidence_dir"' EXIT
+          umask 077
+          evidence_dir="$(mktemp -d "$RUNNER_TEMP/fastrelease-sdk.XXXXXXXX")"
+          trap 'rm -rf -- "$evidence_dir"' EXIT
           export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
-          report="$(make fastrelease-prefetch)"
+          go_bin="$(command -v go)"
+          report="$(make -s fastrelease-prefetch GO="$go_bin")"
+          printf '%s\n' "$report"
           digest="$(jq -er '.evidence_sha256' <<<"$report")"
-          make fastrelease-candidate FASTRELEASE_EVIDENCE_SHA256="$digest"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$digest" "$FASTRELEASE_EVIDENCE" | sha256sum --check --status
+          GOPROXY=off make fastrelease-candidate FASTRELEASE_EVIDENCE_SHA256="$digest" GO="$go_bin"
 
   api-check:
     name: api-check

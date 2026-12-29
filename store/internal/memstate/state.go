@@ -157,54 +157,6 @@ func (s *State) SetChangeHook(fn ChangeHook) {
 	s.onChange = fn
 }
 
-// PrepareCollection ensures the named KV collection has an unshared copy-on-write
-// map or slice before direct record application (used by store/kv mirror sync).
-func (s *State) PrepareCollection(col string) {
-	switch col {
-	case "realms":
-		s.cowRealms()
-	case "retired_realms":
-		s.cowRetiredRealms()
-	case "clients":
-		s.cowClients()
-	case "auth_codes":
-		s.cowAuthCodes()
-	case "access_tokens":
-		s.cowAccessTokens()
-	case "password_resets":
-		s.cowPasswordResets()
-	case "idps":
-		s.cowIdPs()
-	case "ext_ids":
-		s.cowExtIDs()
-	case "accounts":
-		s.cowAccounts()
-	case "groups":
-		s.cowGroups()
-	case "group_members":
-		s.cowGroupMembers()
-	case "credentials":
-		s.cowCredentials()
-	case "sessions":
-		s.cowSessions()
-	case "invitations":
-		s.cowInvitations()
-	case "scopes":
-		s.cowScopes()
-		s.cowScopeEpochs()
-	case "roles":
-		s.cowRoles()
-	case "bindings":
-		s.cowBindings()
-	case "grants":
-		s.cowGrants()
-	case "audits":
-		s.cowAudits()
-	case "login_events":
-		s.cowLoginEvents()
-	}
-}
-
 func (s *State) emit(col, key string, deleted bool) {
 	if s.onChange != nil {
 		s.onChange(col, key, deleted)

@@ -22,6 +22,8 @@ import (
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/netx"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 var _ domainaudit.Writer = (*Recorder)(nil)
@@ -291,7 +293,11 @@ func (r *Recorder) RecordOnTxEvent(ctx context.Context, tx storage.AuditStore, i
 		return domainaudit.Event{}, nil
 	}
 	if strings.TrimSpace(in.ActorName) == "" {
-		in.ActorName = r.resolveTxActorName(ctx, tx, in.RealmID, in.ActorID)
+		name, err := r.resolveTxActorName(ctx, tx, in.RealmID, in.ActorID)
+		if err != nil {
+			return domainaudit.Event{}, err
+		}
+		in.ActorName = name
 	}
 	ev, err := r.buildAuditEvent(ctx, r.clock(), in)
 	if err != nil {
@@ -303,37 +309,44 @@ func (r *Recorder) RecordOnTxEvent(ctx context.Context, tx storage.AuditStore, i
 	return ev, nil
 }
 
-func (r *Recorder) resolveTxActorName(ctx context.Context, tx storage.AuditStore, realmID, actorID string) string {
+func (r *Recorder) resolveTxActorName(ctx context.Context, tx storage.AuditStore, realmID, actorID string) (string, error) {
 	actorID = strings.TrimSpace(actorID)
 	if actorID == "" {
-		return ""
+		return "", nil
 	}
 	actorRealm := strings.TrimSpace(realmID)
 	if p, ok := domainid.PrincipalFrom(ctx); ok && p.AccountID == actorID {
 		if name := preferredAccountName(p.DisplayName, p.Username, p.Email); name != "" {
-			return name
+			return name, nil
 		}
 		if p.RealmID != "" {
 			actorRealm = p.RealmID
 		}
 	}
-	if actorRealm == "" {
-		return ""
+	// Never fall back to out-of-transaction r.dirStore: on single-connection SQLite
+	// write transactions that would self-deadlock.
+	txDS, ok := tx.(storage.DirectoryStore)
+	if !ok || actorRealm == "" {
+		return "", nil
 	}
-	var ds storage.DirectoryStore
-	if txDS, ok := tx.(storage.DirectoryStore); ok {
-		ds = txDS
-	} else if r != nil {
-		ds = r.dirStore
+	lookup := func(rm string) (string, bool, error) {
+		acc, err := txDS.GetAccount(ctx, rm, actorID)
+		if errors.Is(err, domain.ErrNotFound) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, err
+		}
+		return preferredAccountName(acc.DisplayName, acc.Username, acc.Email), true, nil
 	}
-	if ds == nil {
-		return ""
+	if name, found, err := lookup(actorRealm); err != nil || found {
+		return name, err
 	}
-	acc, err := ds.GetAccount(ctx, actorRealm, actorID)
-	if err != nil {
-		return ""
+	if actorRealm != domainid.SystemRealmID {
+		name, _, err := lookup(domainid.SystemRealmID)
+		return name, err
 	}
-	return preferredAccountName(acc.DisplayName, acc.Username, acc.Email)
+	return "", nil
 }
 
 func preferredAccountName(displayName, username, email string) string {
@@ -346,9 +359,9 @@ func preferredAccountName(displayName, username, email string) string {
 }
 
 // Page returns paginated operational audit events matching filter.
-func (r *Recorder) Page(ctx context.Context, filter storage.AuditEventFilter) (domain.Page[domainaudit.Event], error) {
+func (r *Recorder) Page(ctx context.Context, filter storage.AuditEventFilter) (pagex.Page[domainaudit.Event], error) {
 	if r == nil || r.store == nil {
-		p := domain.NewPage[domainaudit.Event](nil)
+		p := pagex.NewPage[domainaudit.Event](nil)
 		p.Limit, p.Offset = filter.Limit, filter.Offset
 		return p, nil
 	}
@@ -384,9 +397,9 @@ func (r *Recorder) AppendLoginEventOnTx(ctx context.Context, tx storage.AuditSto
 }
 
 // PageLoginEvents returns paginated login events matching filter.
-func (r *Recorder) PageLoginEvents(ctx context.Context, filter storage.LoginEventFilter) (domain.Page[domainaudit.LoginEvent], error) {
+func (r *Recorder) PageLoginEvents(ctx context.Context, filter storage.LoginEventFilter) (pagex.Page[domainaudit.LoginEvent], error) {
 	if r == nil || r.store == nil {
-		p := domain.NewPage[domainaudit.LoginEvent](nil)
+		p := pagex.NewPage[domainaudit.LoginEvent](nil)
 		p.Limit, p.Offset = filter.Limit, filter.Offset
 		return p, nil
 	}
@@ -431,7 +444,10 @@ func (r *Recorder) clock() time.Time {
 
 func (r *Recorder) buildAuditEvent(ctx context.Context, now time.Time, e domainaudit.Input) (domainaudit.Event, error) {
 	meta := domain.RequestMetaFrom(ctx)
-	ip := domain.NormalizeIP(e.IP)
+	var ip string
+	if addr, err := netx.ParseRemoteAddr(e.IP); err == nil {
+		ip = addr.String()
+	}
 	if ip == "" {
 		ip = meta.IP
 	}
@@ -497,7 +513,10 @@ func (r *Recorder) buildAuditEvent(ctx context.Context, now time.Time, e domaina
 
 func buildLoginEvent(ctx context.Context, now time.Time, e domainaudit.LoginEventInput) (domainaudit.LoginEvent, error) {
 	meta := domain.RequestMetaFrom(ctx)
-	ip := domain.NormalizeIP(e.IP)
+	var ip string
+	if addr, err := netx.ParseRemoteAddr(e.IP); err == nil {
+		ip = addr.String()
+	}
 	if ip == "" {
 		ip = meta.IP
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 
 	"github.com/fastabc/fastiam/domain"
@@ -54,5 +53,11 @@ func sameRealmSpec(existing, candidate domainid.Realm) bool {
 	oldAuth, newAuth := existing.AuthPolicy.Clone(), candidate.AuthPolicy.Clone()
 	oldRoles, newRoles := oldAuth.DefaultRoleIDs, newAuth.DefaultRoleIDs
 	oldAuth.DefaultRoleIDs, newAuth.DefaultRoleIDs = nil, nil
-	return slices.Equal(oldRoles, newRoles) && reflect.DeepEqual(oldAuth, newAuth)
+	return slices.Equal(oldRoles, newRoles) &&
+		oldAuth.ClientCredentialsEnabled == newAuth.ClientCredentialsEnabled &&
+		oldAuth.PasswordLoginEnabled == newAuth.PasswordLoginEnabled &&
+		oldAuth.PasswordPolicy == newAuth.PasswordPolicy &&
+		oldAuth.MFAMode == newAuth.MFAMode &&
+		oldAuth.SelfRegisterEnabled == newAuth.SelfRegisterEnabled &&
+		oldAuth.AllowProfileUsername == newAuth.AllowProfileUsername
 }

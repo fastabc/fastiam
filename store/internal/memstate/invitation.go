@@ -8,6 +8,7 @@ import (
 	"github.com/fastabc/fastiam/domain"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (st *State) CreateInvitation(inv domainid.Invitation) error {
@@ -54,7 +55,7 @@ func (st *State) GetInvitationByTokenHash(tokenHash string) (domainid.Invitation
 	return domainid.Invitation{}, domain.ErrNotFound
 }
 
-func (st *State) PageInvitations(f store.InvitationFilter, now time.Time) domain.Page[domainid.Invitation] {
+func (st *State) PageInvitations(f store.InvitationFilter, now time.Time) pagex.Page[domainid.Invitation] {
 	var list []domainid.Invitation
 	for _, inv := range st.Invitations {
 		if f.RealmID != "" && inv.RealmID != f.RealmID {
@@ -81,7 +82,7 @@ func (st *State) PageInvitations(f store.InvitationFilter, now time.Time) domain
 		return list[i].ID < list[j].ID
 	})
 	items, total := SlicePage(list, f.Limit, f.Offset)
-	p := domain.NewPage(items)
+	p := pagex.NewPage(items)
 	p.Total = total
 	p.Limit = f.Limit
 	p.Offset = max(0, f.Offset)

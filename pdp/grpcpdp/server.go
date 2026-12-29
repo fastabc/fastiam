@@ -30,12 +30,48 @@ var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 type Server struct{ server *grpc.Server }
 
 type options struct {
-	trustedDomains []string
-	invalid        bool
+	trustedDomains     []string
+	getCertificate     func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	getConfigForClient func(*tls.ClientHelloInfo) (*tls.Config, error)
+	maxConnectionAge   time.Duration
+	invalid            bool
 }
 
 // Option configures Server construction.
 type Option func(*options)
+
+// WithGetCertificate supplies a dynamic server certificate loader for zero-downtime SVID rotation.
+func WithGetCertificate(fn func(*tls.ClientHelloInfo) (*tls.Certificate, error)) Option {
+	return func(o *options) {
+		if fn == nil {
+			o.invalid = true
+			return
+		}
+		o.getCertificate = fn
+	}
+}
+
+// WithGetConfigForClient supplies a dynamic per-handshake TLS config loader for SVID/CA rotation.
+func WithGetConfigForClient(fn func(*tls.ClientHelloInfo) (*tls.Config, error)) Option {
+	return func(o *options) {
+		if fn == nil {
+			o.invalid = true
+			return
+		}
+		o.getConfigForClient = fn
+	}
+}
+
+// WithMaxConnectionAge bounds long-lived mTLS connection lifetime so rotated SVIDs are picked up cleanly.
+func WithMaxConnectionAge(d time.Duration) Option {
+	return func(o *options) {
+		if d <= 0 {
+			o.invalid = true
+			return
+		}
+		o.maxConnectionAge = d
+	}
+}
 
 // WithTrustedDomains restricts accepted SPIFFE workload trust domains.
 // Omit the option to rely on CA and workload registration checks alone;
@@ -67,7 +103,7 @@ type adapter struct {
 
 // New constructs a Server bound to svc using TLS 1.3 mutual authentication.
 func New(svc decision.Decider, cert tls.Certificate, clients *x509.CertPool, opts ...Option) (*Server, error) {
-	if svc == nil || clients == nil || len(cert.Certificate) == 0 || cert.PrivateKey == nil {
+	if svc == nil {
 		return nil, decision.ErrInvalid
 	}
 	var o options
@@ -76,14 +112,39 @@ func New(svc decision.Decider, cert tls.Certificate, clients *x509.CertPool, opt
 			opt(&o)
 		}
 	}
-	if o.invalid {
+	hasStaticCert := len(cert.Certificate) > 0 && cert.PrivateKey != nil
+	if o.invalid || (clients == nil && o.getConfigForClient == nil) || (!hasStaticCert && o.getCertificate == nil && o.getConfigForClient == nil) {
 		return nil, decision.ErrInvalid
 	}
 	cfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		ClientCAs:    clients.Clone(),
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		MinVersion:   tls.VersionTLS13,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		MinVersion: tls.VersionTLS13,
+	}
+	if hasStaticCert {
+		cfg.Certificates = []tls.Certificate{cert}
+	}
+	if clients != nil {
+		cfg.ClientCAs = clients.Clone()
+	}
+	if o.getCertificate != nil {
+		cfg.GetCertificate = o.getCertificate
+	}
+	if o.getConfigForClient != nil {
+		base := o.getConfigForClient
+		cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			next, err := base(hello)
+			if err != nil || next == nil {
+				return next, err
+			}
+			cp := next.Clone()
+			cp.ClientAuth = tls.RequireAndVerifyClientCert
+			cp.MinVersion = tls.VersionTLS13
+			return cp, nil
+		}
+	}
+	maxAge := o.maxConnectionAge
+	if maxAge == 0 {
+		maxAge = 30 * time.Minute
 	}
 	server := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(cfg)),
@@ -97,9 +158,11 @@ func New(svc decision.Decider, cert tls.Certificate, clients *x509.CertPool, opt
 			PermitWithoutStream: false,
 		}),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
-			MaxConnectionIdle: 5 * time.Minute,
-			Time:              1 * time.Minute,
-			Timeout:           20 * time.Second,
+			MaxConnectionIdle:     5 * time.Minute,
+			MaxConnectionAge:      maxAge,
+			MaxConnectionAgeGrace: 15 * time.Second,
+			Time:                  1 * time.Minute,
+			Timeout:               20 * time.Second,
 		}),
 	)
 	ad := &adapter{service: svc, trustedDomains: o.trustedDomains}

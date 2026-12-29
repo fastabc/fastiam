@@ -618,9 +618,7 @@ func (s *IdPService) TestLDAPConnection(ctx context.Context, realmID, idpID stri
 
 // TestLDAPConfig verifies connectivity and service bind for an unsaved LDAP Config.
 func (s *IdPService) TestLDAPConfig(ctx context.Context, cfg ldap.Config) error {
-	if s.allowLoopbackLDAP {
-		cfg.AllowLoopback = true
-	}
+	cfg.AllowLoopback = s.allowLoopbackLDAP
 	return ldap.TestConnection(ctx, cfg)
 }
 

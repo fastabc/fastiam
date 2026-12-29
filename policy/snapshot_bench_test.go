@@ -63,7 +63,7 @@ func BenchmarkPolicyEngine_CompileSnapshot10K(b *testing.B) {
 	ctx := b.Context()
 	b.ReportAllocs()
 	for b.Loop() {
-		if snap, err := buildCompiledSnapshot(ctx, st, 1, nil); err != nil || snap == nil {
+		if snap, err := buildCompiledSnapshotForRegistry(ctx, st, 1, 0, nil); err != nil || snap == nil {
 			b.Fatalf("compile snapshot: %v", err)
 		}
 	}

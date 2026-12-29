@@ -7,6 +7,7 @@ import (
 	"github.com/fastabc/fastiam/domain/authz"
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 type scopeInput struct {
@@ -26,7 +27,7 @@ func (c *request) listScopes() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"items": domain.NewPage(nodes).Items, "schema": c.rt.Scopes.Schema()}, nil
+	return map[string]any{"items": pagex.NewPage(nodes).Items, "schema": c.rt.Scopes.Schema()}, nil
 }
 
 func (c *request) newScope(in scopeInput) (authz.ScopeNode, error) {

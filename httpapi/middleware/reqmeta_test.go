@@ -1,9 +1,6 @@
 package middleware
 
-import (
-	"errors"
-	"testing"
-)
+import "testing"
 
 func TestNormalizeAuthorityGoldenCorpus(t *testing.T) {
 	valid := []struct {
@@ -31,14 +28,14 @@ func TestNormalizeAuthorityGoldenCorpus(t *testing.T) {
 		{"::ffff:127.0.0.1", false, "127.0.0.1"},
 	}
 	for _, tc := range valid {
-		got, err := NormalizeAuthority(tc.raw, tc.https)
+		got, err := normalizeAuthority(tc.raw, tc.https)
 		if err != nil || got != tc.want {
-			t.Errorf("NormalizeAuthority(%q, %v) = (%q, %v), want (%q, nil)", tc.raw, tc.https, got, err, tc.want)
+			t.Errorf("normalizeAuthority(%q, %v) = (%q, %v), want (%q, nil)", tc.raw, tc.https, got, err, tc.want)
 			continue
 		}
-		again, err := NormalizeAuthority(got, tc.https)
+		again, err := normalizeAuthority(got, tc.https)
 		if err != nil || again != got {
-			t.Errorf("NormalizeAuthority not idempotent for %q: (%q, %v)", got, again, err)
+			t.Errorf("normalizeAuthority not idempotent for %q: (%q, %v)", got, again, err)
 		}
 	}
 
@@ -80,8 +77,8 @@ func TestNormalizeAuthorityGoldenCorpus(t *testing.T) {
 	}
 	for _, raw := range invalid {
 		for _, https := range []bool{false, true} {
-			if got, err := NormalizeAuthority(raw, https); !errors.Is(err, ErrInvalidAuthority) {
-				t.Errorf("NormalizeAuthority(%q, %v) = (%q, %v), want ErrInvalidAuthority", raw, https, got, err)
+			if got, err := normalizeAuthority(raw, https); err == nil {
+				t.Errorf("normalizeAuthority(%q, %v) = (%q, nil), want error", raw, https, got)
 			}
 		}
 	}

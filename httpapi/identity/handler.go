@@ -153,7 +153,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Password   string `json:"password"`
 		TOTPCode   string `json:"totp_code,omitempty"`
 	}
-	if err := httpx.DecodeJSON(w, r, 16<<10, &body); err != nil {
+	if err := httpx.DecodeJSON(w, r, 16<<10, &body, strictJSON); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -229,10 +229,18 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		Geo     *domainid.SessionGeo `json:"geo,omitempty"`
 	}
 	views := make([]selfSessionView, 0, len(list))
+	geoCache := make(map[string]*domainid.SessionGeo)
 	for _, s := range list {
 		var geo *domainid.SessionGeo
-		if h.profile.geoLookup != nil && s.IP != "" {
-			geo = h.profile.geoLookup(s.IP)
+		if h.profile.geoLookup != nil {
+			if ipKey := strings.TrimSpace(s.IP); ipKey != "" {
+				if cached, ok := geoCache[ipKey]; ok {
+					geo = cached
+				} else {
+					geo = h.profile.geoLookup(ipKey)
+					geoCache[ipKey] = geo
+				}
+			}
 		}
 		views = append(views, selfSessionView{
 			Session: s,
@@ -260,7 +268,7 @@ func (h *Handler) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password,omitempty"`
 		TOTPCode string `json:"totp_code,omitempty"`
 	}
-	if err := httpx.DecodeJSON(w, r, 16<<10, &body); err != nil {
+	if err := httpx.DecodeJSON(w, r, 16<<10, &body, strictJSON); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -298,7 +306,7 @@ func (h *Handler) handleMFAConfirm(w http.ResponseWriter, r *http.Request) {
 		Secret string `json:"secret"`
 		Code   string `json:"code"`
 	}
-	if err := httpx.DecodeJSON(w, r, 4<<10, &body); err != nil {
+	if err := httpx.DecodeJSON(w, r, 4<<10, &body, strictJSON); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -315,7 +323,7 @@ func (h *Handler) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Code string `json:"code"`
 	}
-	if err := httpx.DecodeJSON(w, r, 4<<10, &body); err != nil {
+	if err := httpx.DecodeJSON(w, r, 4<<10, &body, strictJSON); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -333,7 +341,7 @@ func (h *Handler) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		ScopeID     string   `json:"scope_id,omitempty"`
 		Permissions []string `json:"permissions,omitempty"`
 	}
-	if err := httpx.DecodeJSON(w, r, 16<<10, &body); err != nil {
+	if err := httpx.DecodeJSON(w, r, 16<<10, &body, strictJSON); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -367,10 +375,6 @@ func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func writeErr(w http.ResponseWriter, status int, code, msg string) {
-	middleware.WriteError(w, status, code, msg)
 }
 
 func writeDecodeError(w http.ResponseWriter, err error) {

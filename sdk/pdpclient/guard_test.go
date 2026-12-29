@@ -329,3 +329,36 @@ func TestShadowObservationalCallbacksCannotReplaceLocalVerdict(t *testing.T) {
 		})
 	}
 }
+
+type deadlineChecker struct {
+	seenDeadline bool
+	gotDur       time.Duration
+}
+
+func (d *deadlineChecker) Check(ctx context.Context, _ string, _ *pb.CheckRequest) (*pb.CheckResponse, error) {
+	dl, ok := ctx.Deadline()
+	d.seenDeadline = ok
+	d.gotDur = time.Until(dl)
+	return &pb.CheckResponse{Decision: pb.Decision_DECISION_ALLOW, DecisionId: "dec_1", EvaluatedRevision: 1}, nil
+}
+
+func TestGuardModeEnforceDefaultTimeoutIsTwoSeconds(t *testing.T) {
+	chk := &deadlineChecker{}
+	mw, err := Guard(GuardOptions{
+		Mode: ModeEnforce,
+		Resolve: func(*http.Request) (*pb.CheckRequest, error) {
+			return &pb.CheckRequest{ScopeId: "root", Permission: "a:b.read"}, nil
+		},
+		Client: chk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("Authorization", "Bearer test.token")
+	w := httptest.NewRecorder()
+	mw(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) { rw.WriteHeader(http.StatusOK) })).ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !chk.seenDeadline || chk.gotDur < 1500*time.Millisecond || chk.gotDur > 2500*time.Millisecond {
+		t.Fatalf("ModeEnforce default timeout code=%d deadline=%v dur=%v", w.Code, chk.seenDeadline, chk.gotDur)
+	}
+}

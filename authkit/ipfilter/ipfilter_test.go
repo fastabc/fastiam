@@ -75,3 +75,29 @@ func TestIPFilterFailClosedAndFKR05MappedPrefixes(t *testing.T) {
 		t.Fatal("unexpected match for invalid/unlisted IP")
 	}
 }
+
+func TestNewFromPrefixes(t *testing.T) {
+	disabled, err := NewFromPrefixes(false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !disabled.Allowed("198.51.100.1") {
+		t.Fatal("disabled prefix matcher must allow all")
+	}
+	if _, err := NewFromPrefixes(true, []netip.Prefix{{}}); err == nil {
+		t.Fatal("invalid prefix must fail")
+	}
+	if _, err := NewFromPrefixes(true, []netip.Prefix{netip.MustParsePrefix("fe80::/64").Masked()}); err != nil {
+		t.Fatalf("valid ipv6 prefix failed: %v", err)
+	}
+	m, err := NewFromPrefixes(true, []netip.Prefix{
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("2001:db8::/32"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.Allowed("203.0.113.9") || !m.Allowed("2001:db8::1") || m.Allowed("198.51.100.9") {
+		t.Fatal("unexpected NewFromPrefixes match result")
+	}
+}

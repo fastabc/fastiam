@@ -4,10 +4,10 @@ import (
 	"context"
 	"time"
 
-	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 // Store composes the 12 pure IAM persistence ports.
@@ -80,7 +80,7 @@ type DirectoryStore interface {
 	GetAccountByEmail(ctx context.Context, realmID, email string) (domainid.Account, error)
 	GetAccountByUsername(ctx context.Context, realmID, username string) (domainid.Account, error)
 	LockAccountForLogin(ctx context.Context, realmID, identifier string) (domainid.Account, error)
-	PageAccounts(ctx context.Context, filter AccountFilter) (domain.Page[domainid.Account], error)
+	PageAccounts(ctx context.Context, filter AccountFilter) (pagex.Page[domainid.Account], error)
 	UpdateAccount(ctx context.Context, a domainid.Account) error
 	SetAccountLastLogin(ctx context.Context, realmID, accountID string, at time.Time, ip, method string) error
 	SetAccountLoginAttempts(ctx context.Context, realmID, accountID string, failures int, failedAt, lockUntil *time.Time) error
@@ -142,7 +142,7 @@ type InvitationStore interface {
 	CreateInvitation(ctx context.Context, inv domainid.Invitation) error
 	GetInvitation(ctx context.Context, realmID, id string) (domainid.Invitation, error)
 	GetInvitationByTokenHash(ctx context.Context, tokenHash string) (domainid.Invitation, error)
-	PageInvitations(ctx context.Context, filter InvitationFilter, now time.Time) (domain.Page[domainid.Invitation], error)
+	PageInvitations(ctx context.Context, filter InvitationFilter, now time.Time) (pagex.Page[domainid.Invitation], error)
 	ConsumeInvitation(ctx context.Context, inv domainid.Invitation, now time.Time) error
 	RevokeInvitation(ctx context.Context, inv domainid.Invitation, now time.Time) error
 	RevokePendingAccountInvitations(ctx context.Context, realmID, accountID, email string, now time.Time) (int64, error)
@@ -173,23 +173,23 @@ type PolicyStore interface {
 	GetBinding(ctx context.Context, id string) (authz.PolicyBinding, error)
 	ListBindingsByScopes(ctx context.Context, realmID string, scopeIDs []string) ([]authz.PolicyBinding, error)
 	ListAllBindings(ctx context.Context) ([]authz.PolicyBinding, error)
-	PageBindings(ctx context.Context, filter BindingFilter) (domain.Page[authz.PolicyBinding], error)
+	PageBindings(ctx context.Context, filter BindingFilter) (pagex.Page[authz.PolicyBinding], error)
 	DeleteBinding(ctx context.Context, id string) error
 
 	CreateGrant(ctx context.Context, g authz.ResourceGrant) error
 	GetGrant(ctx context.Context, id string) (authz.ResourceGrant, error)
 	ListGrantsForResource(ctx context.Context, realmID, scopeID, resourceType, resourceID string) ([]authz.ResourceGrant, error)
-	PageGrants(ctx context.Context, filter GrantFilter) (domain.Page[authz.ResourceGrant], error)
+	PageGrants(ctx context.Context, filter GrantFilter) (pagex.Page[authz.ResourceGrant], error)
 	DeleteGrant(ctx context.Context, id string) error
 }
 
 // AuditStore persists immutable operational audit and authentication login events.
 type AuditStore interface {
 	AppendAudit(ctx context.Context, ev domainaudit.Event) error
-	PageAudits(ctx context.Context, filter AuditEventFilter) (domain.Page[domainaudit.Event], error)
+	PageAudits(ctx context.Context, filter AuditEventFilter) (pagex.Page[domainaudit.Event], error)
 	PruneAudits(ctx context.Context, before time.Time) (int64, error)
 
 	AppendLoginEvent(ctx context.Context, ev domainaudit.LoginEvent) error
-	PageLoginEvents(ctx context.Context, filter LoginEventFilter) (domain.Page[domainaudit.LoginEvent], error)
+	PageLoginEvents(ctx context.Context, filter LoginEventFilter) (pagex.Page[domainaudit.LoginEvent], error)
 	PruneLoginEvents(ctx context.Context, before time.Time) (int64, error)
 }

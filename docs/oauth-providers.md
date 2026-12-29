@@ -2,7 +2,7 @@
 
 FastIAM 在 `authkit/oauth2` 中内置了 **52 个主流第三方 OAuth 2.0 / OIDC 预设**（覆盖 [`github.com/golang/oauth2`](https://github.com/golang/oauth2) 全部在役交互式登录提供方并保留内置微信扫码登录），另支持通用 `oidc` 与 `custom` 自定义提供方。根模块依然保持**零第三方依赖**（仅 Go 标准库与 `fastkit`），全部外呼均受 `fastkit/netx/ssrf` 防护。
 
-> **管理页面**：同级仓 `fastui/plugins/plugin-iam` 的 **外部身份源 (IdP)** 页面内置了同步的提供方目录（按使用广泛程度排序）、接入配置步骤、可一键复制的回调地址、参数 KEY / 环境变量 KEY 清单及配置抽屉。后端可通过 `IdPService.OAuthProviderCatalog()` 或 `authkit/oauth2/catalog`（`catalog.AllProviderDescriptors()` / `catalog.PresetCatalog()`）向宿主 BFF 暴露同一份元数据。
+> **管理页面**：同级仓 `fastui/plugins/iam` 的 **外部身份源 (IdP)** 页面内置了同步的提供方目录（按使用广泛程度排序）、接入配置步骤、可一键复制的回调地址、参数 KEY / 环境变量 KEY 清单及配置抽屉。宿主 BFF 应暴露 `IdPService.OAuthProviderCatalog()`（包含 IAM 层的 `redirect_url` / `allowed_domains` 表单字段元数据），而不要直接将底层 `catalog.AllProviderDescriptors()` 作为管理端目录返回。
 
 ---
 

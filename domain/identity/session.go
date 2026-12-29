@@ -4,12 +4,14 @@ import (
 	"time"
 )
 
-// SessionGeo carries optional coarse geolocation metadata resolved from a session IP.
+// SessionGeo carries optional coarse geolocation and ASN metadata resolved from a session IP.
 type SessionGeo struct {
 	Country     string `json:"country,omitempty"`
 	CountryCode string `json:"country_code,omitempty"`
 	Region      string `json:"region,omitempty"`
 	City        string `json:"city,omitempty"`
+	ASN         uint32 `json:"asn,omitempty"`
+	ASNOrg      string `json:"asn_org,omitempty"`
 }
 
 // Session represents an authenticated session strictly isolated to a single Realm.

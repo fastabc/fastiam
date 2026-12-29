@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/iam"
@@ -76,11 +77,11 @@ func RequirePermission(eng *policy.Engine, permission string, resolve TargetReso
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p, ok := domainid.PrincipalFrom(r.Context())
 			if !ok {
-				writeError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
+				WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
 				return
 			}
 			if eng == nil {
-				writeError(w, http.StatusServiceUnavailable, "ERR_POLICY_UNAVAILABLE", "policy engine unavailable")
+				WriteError(w, http.StatusServiceUnavailable, "ERR_POLICY_UNAVAILABLE", "policy engine unavailable")
 				return
 			}
 			target := authz.EvalTarget{ScopeID: authz.RootScopeID}
@@ -88,7 +89,7 @@ func RequirePermission(eng *policy.Engine, permission string, resolve TargetReso
 				var err error
 				target, err = resolve(r)
 				if err != nil {
-					writeError(w, http.StatusBadRequest, "ERR_INVALID_TARGET", "invalid authorization target")
+					WriteError(w, http.StatusBadRequest, "ERR_INVALID_TARGET", "invalid authorization target")
 					return
 				}
 			}
@@ -98,11 +99,11 @@ func RequirePermission(eng *policy.Engine, permission string, resolve TargetReso
 				Permission: permission,
 			})
 			if err != nil {
-				writeError(w, http.StatusServiceUnavailable, "ERR_POLICY_UNAVAILABLE", "policy evaluation failed")
+				WriteError(w, http.StatusServiceUnavailable, "ERR_POLICY_UNAVAILABLE", "policy evaluation failed")
 				return
 			}
 			if !dec.Allowed {
-				writeError(w, http.StatusForbidden, "ERR_FORBIDDEN", "forbidden")
+				WriteError(w, http.StatusForbidden, "ERR_FORBIDDEN", "forbidden")
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -121,16 +122,16 @@ func RequireAny(eng *policy.Engine, resolve TargetResolver, permissions ...strin
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if len(clean) == 0 {
-				writeError(w, http.StatusForbidden, "ERR_FORBIDDEN", "forbidden")
+				WriteError(w, http.StatusForbidden, "ERR_FORBIDDEN", "forbidden")
 				return
 			}
 			p, ok := domainid.PrincipalFrom(r.Context())
 			if !ok {
-				writeError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
+				WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
 				return
 			}
 			if eng == nil {
-				writeError(w, http.StatusServiceUnavailable, "ERR_POLICY_UNAVAILABLE", "policy engine unavailable")
+				WriteError(w, http.StatusServiceUnavailable, "ERR_POLICY_UNAVAILABLE", "policy engine unavailable")
 				return
 			}
 			target := authz.EvalTarget{ScopeID: authz.RootScopeID}
@@ -138,7 +139,7 @@ func RequireAny(eng *policy.Engine, resolve TargetResolver, permissions ...strin
 				var err error
 				target, err = resolve(r)
 				if err != nil {
-					writeError(w, http.StatusBadRequest, "ERR_INVALID_TARGET", "invalid authorization target")
+					WriteError(w, http.StatusBadRequest, "ERR_INVALID_TARGET", "invalid authorization target")
 					return
 				}
 			}
@@ -148,7 +149,7 @@ func RequireAny(eng *policy.Engine, resolve TargetResolver, permissions ...strin
 			}
 			results, err := eng.CheckMany(r.Context(), reqs)
 			if err != nil {
-				writeError(w, http.StatusServiceUnavailable, "ERR_POLICY_UNAVAILABLE", "policy evaluation failed")
+				WriteError(w, http.StatusServiceUnavailable, "ERR_POLICY_UNAVAILABLE", "policy evaluation failed")
 				return
 			}
 			for _, allowed := range results {
@@ -157,7 +158,7 @@ func RequireAny(eng *policy.Engine, resolve TargetResolver, permissions ...strin
 					return
 				}
 			}
-			writeError(w, http.StatusForbidden, "ERR_FORBIDDEN", "forbidden")
+			WriteError(w, http.StatusForbidden, "ERR_FORBIDDEN", "forbidden")
 		})
 	}
 }
@@ -169,8 +170,10 @@ type CSRFConfig struct {
 	CookieName     string // optional double-submit cookie name; when set, token match is also accepted
 }
 
-// NewCSRF validates cfg and builds a CSRF protection middleware.
-// Unlike CSRF, NewCSRF fails fast if any AllowedOrigins entry is malformed.
+// NewCSRF validates cfg and builds a CSRF protection middleware that fails fast
+// if any AllowedOrigins entry is malformed. It enforces Sec-Fetch-Site + Origin
+// same-origin checks (or double-submit CSRF token) on state-changing requests
+// authenticated via cookies. Pure Bearer/X-API-Key/mTLS requests are exempt.
 func NewCSRF(cfg CSRFConfig) (func(http.Handler) http.Handler, error) {
 	allowedOrigins := make(map[string]struct{}, len(cfg.AllowedOrigins))
 	for _, o := range cfg.AllowedOrigins {
@@ -181,19 +184,6 @@ func NewCSRF(cfg CSRFConfig) (func(http.Handler) http.Handler, error) {
 		allowedOrigins[parsed.Canonical] = struct{}{}
 	}
 	return buildCSRF(cfg, len(cfg.AllowedOrigins) > 0, allowedOrigins), nil
-}
-
-// CSRF enforces Sec-Fetch-Site + Origin same-origin checks (or double-submit CSRF token) on
-// state-changing requests authenticated via cookies. Pure Bearer/X-API-Key/mTLS requests are exempt.
-// If AllowedOrigins is configured but no entries parse validly, requests fail closed with 403.
-func CSRF(cfg CSRFConfig) func(http.Handler) http.Handler {
-	allowedOrigins := make(map[string]struct{}, len(cfg.AllowedOrigins))
-	for _, o := range cfg.AllowedOrigins {
-		if parsed, err := httpx.ParseOrigin(strings.TrimSpace(o), httpx.OriginOptions{}); err == nil {
-			allowedOrigins[parsed.Canonical] = struct{}{}
-		}
-	}
-	return buildCSRF(cfg, len(cfg.AllowedOrigins) > 0, allowedOrigins)
 }
 
 func buildCSRF(cfg CSRFConfig, hasAllowlist bool, allowedOrigins map[string]struct{}) func(http.Handler) http.Handler {
@@ -276,7 +266,11 @@ func buildCSRF(cfg CSRFConfig, hasAllowlist bool, allowedOrigins map[string]stru
 				WriteError(w, http.StatusForbidden, "ERR_CSRF", "origin scheme mismatch")
 				return
 			}
-			reqAuth, err := netx.ParseAuthority(strings.TrimSpace(r.Host), netx.AuthorityOptions{DefaultPort: defaultPort})
+			hostCandidate := strings.TrimSpace(r.Host)
+			if meta := domain.RequestMetaFrom(r.Context()); meta.Authority != "" {
+				hostCandidate = strings.TrimSpace(meta.Authority)
+			}
+			reqAuth, err := netx.ParseAuthority(hostCandidate, netx.AuthorityOptions{DefaultPort: defaultPort})
 			if err != nil || parsed.Authority.Canonical != reqAuth.Canonical {
 				WriteError(w, http.StatusForbidden, "ERR_CSRF", "origin host mismatch")
 				return
@@ -291,8 +285,12 @@ func StepUp(auth *iam.AuthService, action string, targetID func(*http.Request) s
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p, ok := domainid.PrincipalFrom(r.Context())
-			if !ok || p.Kind != domainid.AccountKindHuman || p.CredentialKind != domainid.AuthenticatedSession || p.SessionID == "" || p.Ceiling != nil {
-				WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "interactive session required")
+			if !ok {
+				WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
+				return
+			}
+			if p.Kind != domainid.AccountKindHuman || p.CredentialKind != domainid.AuthenticatedSession || p.SessionID == "" || p.Ceiling != nil {
+				WriteError(w, http.StatusForbidden, "ERR_FORBIDDEN", "interactive session required")
 				return
 			}
 			if auth == nil {
@@ -313,11 +311,13 @@ func StepUp(auth *iam.AuthService, action string, targetID func(*http.Request) s
 			if err != nil {
 				switch {
 				case errors.Is(err, iam.ErrStepUpTOTPRequired):
-					WriteError(w, http.StatusForbidden, "ERR_STEP_UP_REQUIRED", "totp step-up verification required")
-				case errors.Is(err, iam.ErrStepUpRequired):
-					WriteError(w, http.StatusForbidden, "ERR_STEP_UP_REQUIRED", "step-up authentication required")
-				case errors.Is(err, iam.ErrStepUpInvalid), errors.Is(err, iam.ErrForbidden), errors.Is(err, iam.ErrUnauthorized), errors.Is(err, iam.ErrSessionExpired):
-					WriteError(w, http.StatusForbidden, "ERR_STEP_UP_REQUIRED", "invalid or expired step-up proof")
+					WriteError(w, http.StatusForbidden, "STEP_UP_TOTP_REQUIRED", "totp step-up verification required")
+				case errors.Is(err, iam.ErrStepUpRequired), errors.Is(err, iam.ErrStepUpInvalid):
+					WriteError(w, http.StatusForbidden, "STEP_UP_REQUIRED", "step-up authentication required")
+				case errors.Is(err, iam.ErrUnauthorized), errors.Is(err, iam.ErrSessionExpired):
+					WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "session expired")
+				case errors.Is(err, iam.ErrForbidden):
+					WriteError(w, http.StatusForbidden, "ERR_FORBIDDEN", "forbidden")
 				default:
 					WriteError(w, http.StatusServiceUnavailable, "ERR_AUTH_UNAVAILABLE", "step-up verification unavailable")
 				}
@@ -348,8 +348,4 @@ func WriteError(w http.ResponseWriter, status int, code, msg string) {
 		Code  string `json:"code"`
 		Error string `json:"error"`
 	}{Code: code, Error: msg})
-}
-
-func writeError(w http.ResponseWriter, status int, code, msg string) {
-	WriteError(w, status, code, msg)
 }

@@ -97,6 +97,12 @@ func TestEncryptedTOTPTwoStepSetupReplayAndDisable(t *testing.T) {
 	if err := login(badCode); !errors.Is(err, identity.ErrInvalidTOTP) {
 		t.Fatalf("bad TOTP: %v", err)
 	}
+	// Enrollment code is already consumed in the replay limiter (F15).
+	if err := login(validCode); !errors.Is(err, identity.ErrTOTPReplayed) {
+		t.Fatalf("enrollment code replay TOTP login: %v", err)
+	}
+	f.now = f.now.Add(30 * time.Second)
+	validCode, _ = totp.GenerateCode(setup.Secret, f.now)
 	if err := login(validCode); err != nil {
 		t.Fatalf("valid TOTP login: %v", err)
 	}
@@ -244,5 +250,53 @@ func TestRecoveryCodeConcurrencyAdminResetMFAAndUsernameOnly(t *testing.T) {
 	}
 	if rem, err := f.svc.CountActiveRecoveryCodes(ctx, domainid.SystemRealmID, "acc_user_only"); err != nil || rem != 7 {
 		t.Fatalf("username-only remaining recovery: %d err=%v", rem, err)
+	}
+}
+
+func TestDisableTOTPGuardsAndRecoveryCode(t *testing.T) {
+	f := newAuthFixture(t, func(cfg *identity.AuthConfig) { cfg.LoginRateLimit = 3 })
+	ctx := f.ctx
+	owner := f.bootstrapOwner("mfa@example.test", "StrongPass-2026!", "Owner")
+
+	setup, err := f.svc.SetupTOTP(ctx, domainid.SystemRealmID, owner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _ := totp.GenerateCode(setup.Secret, f.now)
+	enRes, err := f.svc.EnableTOTP(ctx, domainid.SystemRealmID, owner.ID, setup.Secret, code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Disabled account must be rejected.
+	acc, _ := f.st.GetAccount(ctx, domainid.SystemRealmID, owner.ID)
+	acc.AdminState = domainid.AccountAdminDisabled
+	_ = f.st.UpdateAccount(ctx, acc)
+	if err := f.svc.DisableTOTP(ctx, domainid.SystemRealmID, owner.ID, enRes.RecoveryCodes[0]); !errors.Is(err, identity.ErrAccountInactive) {
+		t.Fatalf("disabled DisableTOTP = %v, want ErrAccountInactive", err)
+	}
+	// Re-enable and verify recovery code succeeds and disables TOTP.
+	acc.AdminState = domainid.AccountAdminEnabled
+	_ = f.st.UpdateAccount(ctx, acc)
+	if err := f.svc.DisableTOTP(ctx, domainid.SystemRealmID, owner.ID, enRes.RecoveryCodes[0]); err != nil {
+		t.Fatalf("DisableTOTP with recovery code failed: %v", err)
+	}
+	if active, err := f.svc.HasActiveTOTP(ctx, domainid.SystemRealmID, owner.ID); err != nil || active {
+		t.Fatalf("expected TOTP disabled after recovery code, active=%v err=%v", active, err)
+	}
+	// Rate limit enforced on repeated bad DisableTOTP calls.
+	f.now = f.now.Add(30 * time.Second)
+	code2, _ := totp.GenerateCode(setup.Secret, f.now)
+	if _, err := f.svc.EnableTOTP(ctx, domainid.SystemRealmID, owner.ID, setup.Secret, code2); err != nil {
+		t.Fatal(err)
+	}
+	var rateLimited bool
+	for range 5 {
+		if err := f.svc.DisableTOTP(ctx, domainid.SystemRealmID, owner.ID, "000000"); errors.Is(err, identity.ErrRateLimited) {
+			rateLimited = true
+			break
+		}
+	}
+	if !rateLimited {
+		t.Fatal("expected DisableTOTP rate limit error after repeated attempts")
 	}
 }

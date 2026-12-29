@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/fastabc/fastiam/pdp/decision"
@@ -20,6 +21,47 @@ const (
 
 type routeKey struct{ uri, method, path string }
 
+type httpConfig struct {
+	routes         []decision.ForwardRoute
+	trustedDomains []string
+	invalid        bool
+}
+
+// HTTPOption configures NewHTTPHandler.
+type HTTPOption func(*httpConfig)
+
+// WithForwardRoutes configures pre-registered forward-auth routes.
+func WithForwardRoutes(routes ...decision.ForwardRoute) HTTPOption {
+	copied := make([]decision.ForwardRoute, len(routes))
+	for i, r := range routes {
+		r.Target.ResourceAttributes = maps.Clone(r.Target.ResourceAttributes)
+		copied[i] = r
+	}
+	return func(c *httpConfig) {
+		c.routes = append(c.routes, copied...)
+	}
+}
+
+// WithHTTPTrustedDomains restricts accepted SPIFFE workload trust domains.
+func WithHTTPTrustedDomains(domains ...string) HTTPOption {
+	domains = slices.Clone(domains)
+	return func(c *httpConfig) {
+		if len(domains) == 0 {
+			c.invalid = true
+		}
+		for _, d := range domains {
+			clean := strings.ToLower(strings.TrimSpace(d))
+			if strings.ContainsAny(clean, "/:?#@") || !decision.ValidWorkloadURI("spiffe://"+clean+"/workload") {
+				c.invalid = true
+				continue
+			}
+			if !slices.Contains(c.trustedDomains, clean) {
+				c.trustedDomains = append(c.trustedDomains, clean)
+			}
+		}
+	}
+}
+
 // Handler returns the fail-closed mTLS HTTP PDP handler serving:
 //   - POST /api/v1/pdp/check
 //   - POST /api/v1/pdp/batch-check
@@ -28,8 +70,32 @@ func (s *DecisionService) Handler(routes ...decision.ForwardRoute) (http.Handler
 	if s == nil || s.authority == nil {
 		return nil, decision.ErrInvalid
 	}
-	forward := make(map[routeKey]decision.CheckInput, len(routes))
-	for _, r := range routes {
+	return NewHTTPHandler(s, WithForwardRoutes(routes...))
+}
+
+func validCheckOutput(d decision.CheckOutput, floor int64) bool {
+	return (d.Decision == decision.Allow || d.Decision == decision.Deny) &&
+		d.EvaluatedRevision >= floor &&
+		d.DecisionID != "" && len(d.DecisionID) <= 128 && !strings.ContainsAny(d.DecisionID, "\r\n")
+}
+
+// NewHTTPHandler constructs a fail-closed mTLS HTTP PDP handler over any decision.Decider
+// (including ObserveDecider).
+func NewHTTPHandler(decider decision.Decider, opts ...HTTPOption) (http.Handler, error) {
+	if decider == nil {
+		return nil, decision.ErrInvalid
+	}
+	var cfg httpConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.invalid {
+		return nil, decision.ErrInvalid
+	}
+	forward := make(map[routeKey]decision.CheckInput, len(cfg.routes))
+	for _, r := range cfg.routes {
 		if !decision.ValidWorkloadURI(r.URI) || r.Method == "" || !strings.HasPrefix(r.Path, "/") || path.Clean(r.Path) != r.Path || !r.Target.Valid() {
 			return nil, decision.ErrInvalid
 		}
@@ -47,12 +113,24 @@ func (s *DecisionService) Handler(routes ...decision.ForwardRoute) (http.Handler
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if len(cfg.trustedDomains) > 0 {
+			rest := strings.TrimPrefix(uri, "spiffe://")
+			domainPart, _, _ := strings.Cut(rest, "/")
+			if !slices.Contains(cfg.trustedDomains, strings.ToLower(domainPart)) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
 		token, err := decision.Bearer(r.Header.Values("Authorization"))
 		if err != nil {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/pdp/forward" {
+		if r.URL.Path == "/api/v1/pdp/forward" {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 			methods, paths := r.Header.Values("X-Forwarded-Method"), r.Header.Values("X-Forwarded-Uri")
 			if len(methods) != 1 || len(paths) != 1 || len(paths[0]) > 4096 {
 				w.WriteHeader(http.StatusBadRequest)
@@ -68,11 +146,15 @@ func (s *DecisionService) Handler(routes ...decision.ForwardRoute) (http.Handler
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
-			// Each authority invocation owns its input; keep the route template immutable.
+			// Each decider invocation owns its input; keep the route template immutable.
 			q.ResourceAttributes = maps.Clone(q.ResourceAttributes)
-			out, err := s.Check(r.Context(), uri, token, q)
+			out, err := decider.Check(r.Context(), uri, token, q)
 			if err != nil {
 				w.WriteHeader(statusFor(err))
+				return
+			}
+			if !validCheckOutput(out, q.AtLeastRevision) {
+				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			w.Header().Set(DecisionIDHeader, out.DecisionID)
@@ -113,10 +195,32 @@ func (s *DecisionService) Handler(routes ...decision.ForwardRoute) (http.Handler
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		results, err := s.BatchCheck(r.Context(), uri, token, batch.Checks)
+		if len(batch.Checks) == 0 || len(batch.Checks) > decision.MaxBatchItems {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var floor int64
+		for _, q := range batch.Checks {
+			if !q.Valid() {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			floor = max(floor, q.AtLeastRevision)
+		}
+		results, err := decider.BatchCheck(r.Context(), uri, token, batch.Checks)
 		if err != nil {
 			w.WriteHeader(statusFor(err))
 			return
+		}
+		if len(results) != len(batch.Checks) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		for _, d := range results {
+			if !validCheckOutput(d, floor) || d.EvaluatedRevision != results[0].EvaluatedRevision {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		if single {
 			_ = httpx.WriteJSON(w, http.StatusOK, results[0])

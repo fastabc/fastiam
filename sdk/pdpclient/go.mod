@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/fastabc/fastiam/api/gen/authzv1 v0.3.5
-	github.com/fastabc/fastkit v0.3.5
+	github.com/fastabc/fastkit v0.3.7
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )

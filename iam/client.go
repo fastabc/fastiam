@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fastabc/fastiam/audit"
+	"github.com/fastabc/fastiam/authkit/oauth2"
 	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
@@ -555,14 +555,14 @@ func normalizeClient(c *domainid.Client) error {
 
 func validateClientRedirectURI(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil || len(raw) > 2048 || strings.ContainsAny(raw, "#\\ \t\r\n") {
+	if len(raw) > 2048 || strings.ContainsAny(raw, "#\\ \t\r\n") {
 		return "", ErrInvalidRedirectURI
 	}
-	host := strings.ToLower(u.Hostname())
-	ip, _ := netip.ParseAddr(host)
-	isLoopback := host == "localhost" || (ip.IsValid() && ip.Zone() == "" && ip.Unmap().IsLoopback())
-	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback) {
+	if err := oauth2.ValidateRedirectURL(raw, oauth2.WithURLAllowPrivateIPs(true)); err != nil {
+		return "", ErrInvalidRedirectURI
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
 		return "", ErrInvalidRedirectURI
 	}
 	q, err := url.ParseQuery(u.RawQuery)

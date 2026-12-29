@@ -2,25 +2,15 @@ package kv
 
 import (
 	"context"
-	"maps"
 	"sort"
 	"strings"
 
 	"github.com/fastabc/fastiam/store/internal/memstate"
 )
 
-// Close cancels the mirror Watch stream cleanly.
+// Close implements store.Store. Watch streams opened via WatchRevisions are
+// owned by the caller's context; the borrowed backend lifecycle belongs to the host.
 func (s *Store) Close() error {
-	s.mirrorMu.Lock()
-	s.closed = true
-	cancel := s.mirrorCancel
-	s.mirrorCancel = nil
-	s.mirrorWatch = nil
-	s.mirrorSynced = false
-	s.mirrorMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
 	return nil
 }
 
@@ -93,44 +83,45 @@ type committedView struct {
 	epoch    transactionEpoch
 }
 
-func (v *committedView) copy() *committedView {
-	return &committedView{state: v.state, versions: maps.Clone(v.versions), epoch: v.epoch}
+type versionLister interface {
+	listVersions(ctx context.Context, prefix string) (map[string]int64, error)
 }
 
-// syncMirror returns a frozen consistent *memstate.State and a snapshot of owned KV versions.
-// While the Watch stream stays healthy, syncMirror drains buffered Watch events in O(1)
-// without calling backend.List. If the Watch stream closes (compaction/overflow), it
-// performs a single List resync and re-establishes Watch.
-func (s *Store) syncMirror(ctx context.Context) (*committedView, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	s.mirrorMu.Lock()
-	defer s.mirrorMu.Unlock()
-
-	if s.mirrorSynced && s.mirrorWatch != nil {
-		if err := s.drainCommittedWatchLocked(); err != nil {
-			s.resetMirrorLocked()
-			return nil, err
+func versionsMatch(prefix string, cached map[string]int64, current map[string]int64) bool {
+	count := 0
+	for k, ver := range current {
+		if !isOwnedRelKey(strings.TrimPrefix(k, prefix)) {
+			continue
 		}
-		if s.mirrorSynced {
-			return s.mirror.copy(), nil
+		count++
+		if cached[k] != ver {
+			return false
 		}
 	}
-
-	return s.fullResyncLocked(ctx)
+	return count == len(cached)
 }
 
-// consistentState is used where Store promises a single committed transaction view.
-// Remote Watch events describe individual keys, not atomic batches, so draining a
-// temporarily empty channel cannot establish either completeness or freshness.
+// consistentState returns an immutable snapshot reflecting the latest committed
+// backend state. Backends implementing versionLister (MemoryBackend and
+// ObjectStoreBackend with KeysOnly:true) verify key versions without copying or
+// decrypting unchanged object payloads.
 func (s *Store) consistentState(ctx context.Context) (*committedView, error) {
-	if _, ok := s.backend.(*MemoryBackend); ok {
-		return s.syncMirror(ctx)
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if vl, ok := s.backend.(versionLister); ok {
+		s.viewMu.Lock()
+		cached := s.view
+		s.viewMu.Unlock()
+		if cached != nil {
+			vers, err := vl.listVersions(ctx, s.prefix)
+			if err != nil {
+				return nil, err
+			}
+			if versionsMatch(s.prefix, cached.versions, vers) {
+				return cached, nil
+			}
+		}
 	}
 	entries, err := s.backend.List(ctx, s.prefix)
 	if err != nil {
@@ -162,112 +153,6 @@ func (s *Store) consistentState(ctx context.Context) (*committedView, error) {
 		s.view = next
 	}
 	return next, err
-}
-
-// MemoryBackend publishes the complete batch synchronously while holding its write
-// lock. Acquire the matching read lock before draining so we cannot stop mid-batch.
-func (s *Store) drainCommittedWatchLocked() error {
-	if b, ok := s.backend.(*MemoryBackend); ok {
-		b.mu.RLock()
-		defer b.mu.RUnlock()
-	}
-	return s.drainWatchLocked()
-}
-
-func (s *Store) resetMirrorLocked() {
-	if s.mirrorCancel != nil {
-		s.mirrorCancel()
-		s.mirrorCancel = nil
-	}
-	s.mirrorWatch = nil
-	s.mirrorSynced = false
-}
-
-func (s *Store) drainWatchLocked() error {
-	var working *memstate.State
-	for {
-		select {
-		case ev, ok := <-s.mirrorWatch:
-			if !ok {
-				s.resetMirrorLocked()
-				return nil
-			}
-			if !strings.HasPrefix(ev.Entry.Key, s.prefix) {
-				continue
-			}
-			rel := strings.TrimPrefix(ev.Entry.Key, s.prefix)
-			if !isOwnedRelKey(rel) {
-				continue
-			}
-			if rel == transactionEpochSuffix {
-				if ev.Kind == EventDelete {
-					return errTransactionEpoch
-				}
-				epoch, err := parseTransactionEpoch(ev.Entry)
-				if err != nil || epoch.value <= s.mirror.epoch.value {
-					return errTransactionEpoch
-				}
-				s.mirror.epoch = epoch
-				s.mirror.versions[ev.Entry.Key] = ev.Entry.Version
-				continue
-			}
-			if working == nil {
-				working = s.mirror.state.CloneShallow()
-			}
-			deleted := ev.Kind == EventDelete
-			if err := applyKVRecord(working, rel, ev.Entry.Value, deleted); err != nil {
-				return err
-			}
-			if deleted {
-				delete(s.mirror.versions, ev.Entry.Key)
-			} else {
-				s.mirror.versions[ev.Entry.Key] = ev.Entry.Version
-			}
-		default:
-			if working != nil {
-				working.Freeze()
-				s.mirror.state = working
-			}
-			return nil
-		}
-	}
-}
-
-func (s *Store) fullResyncLocked(ctx context.Context) (*committedView, error) {
-	s.resetMirrorLocked()
-	entries, err := s.backend.List(ctx, s.prefix)
-	if err != nil {
-		return nil, err
-	}
-
-	next, maxVer, err := s.decodeSnapshot(entries)
-	if err != nil {
-		return nil, err
-	}
-
-	if !s.closed {
-		wctx, cancel := context.WithCancel(context.Background())
-		ch, err := s.backend.Watch(wctx, s.prefix, maxVer)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		s.mirror = next.copy()
-		s.mirrorWatch = ch
-		s.mirrorCancel = cancel
-		s.mirrorSynced = true
-		// Drain any concurrent events committed between List and Watch.
-		if err := s.drainCommittedWatchLocked(); err != nil {
-			s.resetMirrorLocked()
-			return nil, err
-		}
-		if s.mirrorSynced {
-			return s.mirror.copy(), nil
-		}
-		// Compaction/overflow between List and Watch invalidates the mirror,
-		// not the atomic view returned by List inside this call.
-	}
-	return next, nil
 }
 
 func (s *Store) decodeSnapshot(entries []Entry) (*committedView, int64, error) {

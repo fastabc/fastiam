@@ -1,7 +1,9 @@
 package iam_test
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	identity "github.com/fastabc/fastiam/iam"
+	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/memory"
 )
 
@@ -151,5 +154,67 @@ func TestNewAuthServiceRejectsUnusableHasher(t *testing.T) {
 	cfg.Hasher = emptySetupHasher{}
 	if svc, err := identity.NewAuthService(memory.New(), nil, cfg); svc != nil || err == nil {
 		t.Fatalf("empty hash: svc non-nil=%v, err=%v", svc != nil, err)
+	}
+}
+
+type retryOnceStore struct {
+	storage.Store
+	retried atomic.Bool
+}
+
+var errForceRetryRollback = errors.New("force retry rollback")
+
+func (r *retryOnceStore) WithTx(ctx context.Context, fn func(storage.Store) error) error {
+	err := r.Store.WithTx(ctx, func(tx storage.Store) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		if r.retried.CompareAndSwap(false, true) {
+			return errForceRetryRollback
+		}
+		return nil
+	})
+	if errors.Is(err, errForceRetryRollback) {
+		return r.Store.WithTx(ctx, fn)
+	}
+	return err
+}
+
+func TestLoginLockoutSurvivesTxRetry(t *testing.T) {
+	f := newAuthFixture(t)
+	ctx := f.ctx
+	rm := f.createRealm("lock_rm", "sc_lock", []string{"app:*"}, false)
+	pol := rm.AuthPolicy
+	pol.PasswordPolicy.MaxFailedAttempts = 2
+	pol.PasswordPolicy.LockDurationMinutes = 5
+	rm.AuthPolicy = pol
+	if _, err := f.svc.Realms().UpdateRealm(ctx, rm); err != nil {
+		t.Fatal(err)
+	}
+	acc := domainid.Account{
+		ID: "acc_retry", RealmID: rm.ID, Email: "retry@example.test", DisplayName: "Retry",
+		Kind: domainid.AccountKindHuman, AdminState: domainid.AccountAdminEnabled,
+		CreatedAt: f.now, UpdatedAt: f.now,
+	}
+	if err := f.st.CreateAccount(ctx, acc); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.SetPassword(ctx, rm.ID, acc.ID, "StrongPass-2026!"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fastTestAuthConfig(func() time.Time { return f.now })
+	svc, err := identity.NewAuthService(&retryOnceStore{Store: f.st}, nil, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Login(ctx, domainid.LoginInput{RealmID: rm.ID, Identifier: acc.Email, Password: "wrong-password-1"}); !errors.Is(err, identity.ErrInvalidCredentials) {
+		t.Fatalf("first bad login = %v", err)
+	}
+	if _, err := svc.Login(ctx, domainid.LoginInput{RealmID: rm.ID, Identifier: acc.Email, Password: "wrong-password-2"}); !errors.Is(err, identity.ErrAccountLocked) {
+		t.Fatalf("second bad login want ErrAccountLocked, got %v", err)
+	}
+	got, err := f.st.GetAccount(ctx, rm.ID, acc.ID)
+	if err != nil || got.LockedUntil == nil {
+		t.Fatalf("expected LockedUntil set after tx retry, got %+v err=%v", got.LockedUntil, err)
 	}
 }

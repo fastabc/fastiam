@@ -3,7 +3,7 @@
   "x-fastiam-handler": "github.com/fastabc/fastiam/httpapi/admin",
   "info": {
     "title": "FastIAM host-mounted Admin API",
-    "version": "0.4.0",
+    "version": "0.3.7",
     "description": "Native administrative operations for a host-mounted httpapi/admin.Handler. Paths show an example /api/v1 mount. The host selects single or multi-realm mode and enabled features; the handler authenticates system-realm credentials, enforces permissions and consumes action-bound Step-Up proofs. Multi-realm resource routes support X-FastUI-Realm or the configured /realms/{realmId} prefix. Realm selectors choose the target, never the authenticated identity."
   },
   "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
@@ -32,7 +32,8 @@
         "properties": {
           "ips": { "type": "array", "items": { "type": "string" } },
           "countries": { "type": "array", "items": { "type": "string" } },
-          "cities": { "type": "array", "items": { "type": "string" } }
+          "cities": { "type": "array", "items": { "type": "string" } },
+          "truncated": { "type": "boolean" }
         }
       },
       "CapabilitiesResponse": {
@@ -109,16 +110,19 @@
       },
       "IAMGroup": {
         "type": "object",
-        "required": ["id", "name", "scope_id"],
+        "required": ["id", "realm_id", "name", "scope_id", "member_count", "created_at", "updated_at"],
         "properties": {
           "id": { "type": "string" },
+          "realm_id": { "type": "string" },
           "name": { "type": "string" },
           "scope_id": { "type": "string" },
           "scope_name": { "type": "string" },
           "parent_id": { "type": "string" },
           "description": { "type": "string" },
           "member_ids": { "type": "array", "items": { "type": "string" } },
-          "member_count": { "type": "integer" }
+          "member_count": { "type": "integer" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
         }
       },
       "IAMRole": {
@@ -135,7 +139,11 @@
           "rules": { "type": "object", "additionalProperties": { "type": "string" } },
           "inherits_from": { "type": "string" },
           "allowed_scope_kinds": { "type": "array", "items": { "type": "string" } },
-          "condition": { "type": "string" }
+          "condition": { "type": "string" },
+          "condition_json": { "type": "string" },
+          "binding_count": { "type": "integer" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
         }
       },
       "IAMRoleDryRunResult": {
@@ -143,6 +151,8 @@
         "required": ["impacts"],
         "properties": {
           "affected_accounts": { "type": "integer" },
+          "truncated": { "type": "boolean" },
+          "sampled_count": { "type": "integer" },
           "impacts": {
             "type": "array",
             "items": {
@@ -150,7 +160,6 @@
               "required": ["account_id", "scope_id", "permission", "after"],
               "properties": {
                 "account_id": { "type": "string" },
-                "account_name": { "type": "string" },
                 "scope_id": { "type": "string" },
                 "permission": { "type": "string" },
                 "before": { "type": "string" },
@@ -264,7 +273,9 @@
           "country": { "type": "string" },
           "country_code": { "type": "string" },
           "region": { "type": "string" },
-          "city": { "type": "string" }
+          "city": { "type": "string" },
+          "asn": { "type": "integer", "format": "uint32" },
+          "asn_org": { "type": "string" }
         }
       },
       "IAMSession": {
@@ -309,6 +320,7 @@
           "id": { "type": "string" },
           "name": { "type": "string" },
           "client_id": { "type": "string" },
+          "client_secret": { "type": "string", "description": "Returned once on 201 creation for confidential clients." },
           "kind": { "type": "string" },
           "enabled": { "type": "boolean" },
           "redirect_uris": { "type": "array", "items": { "type": "string" } },
@@ -330,6 +342,17 @@
           "has_secret": { "type": "boolean" },
           "issuer_url": { "type": "string" },
           "redirect_url": { "type": "string" },
+          "tenant": { "type": "string" },
+          "host": { "type": "string" },
+          "domain": { "type": "string" },
+          "policy": { "type": "string" },
+          "auth_url": { "type": "string" },
+          "token_url": { "type": "string" },
+          "user_info_url": { "type": "string" },
+          "jwks_url": { "type": "string" },
+          "base_dn": { "type": "string" },
+          "bind_dn": { "type": "string" },
+          "user_filter": { "type": "string" },
           "scopes": { "type": "array", "items": { "type": "string" } },
           "allowed_domains": { "type": "array", "items": { "type": "string" } },
           "auto_register": { "type": "boolean" },
@@ -405,11 +428,15 @@
       "get": {
         "operationId": "listAccounts", "x-fastiam-required-permission": "iam:accounts.read", "summary": "Page accounts in realm",
         "parameters": [
+          { "$ref": "#/components/parameters/RealmHeader" },
           { "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }, { "$ref": "#/components/parameters/Query" },
           { "name": "kind", "in": "query", "schema": { "type": "string", "enum": ["human", "service"] } },
           { "name": "admin_state", "in": "query", "schema": { "type": "string", "enum": ["enabled", "disabled", "locked_permanent"] } }
         ],
-        "responses": { "200": { "description": "Paged accounts", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AccountPage" } } } } }
+        "responses": {
+          "200": { "description": "Paged accounts", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AccountPage" } } } },
+          "default": { "description": "Error response", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
       },
       "post": {
         "operationId": "createAccount", "x-fastiam-required-permission": "iam:accounts.write",
@@ -441,34 +468,47 @@
       "delete": { "operationId": "resetAccountMFA", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Administratively reset account TOTP MFA", "description": "The actor must also be able to create every binding and grant the target account holds directly or through its groups; otherwise the request is rejected with 403.", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "MFA reset" } } }
     },
     "/api/v1/accounts/{id}/revoke-preview": {
-      "get": { "operationId": "revokeAccountPreview", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Preview blast radius of revoking all account credentials and sessions", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Revoke preview" } } }
+      "get": { "operationId": "revokeAccountPreview", "x-fastiam-required-permission": "iam:accounts.write", "summary": "Preview blast radius of revoking all account credentials and sessions", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Revoke preview", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMRevokePreview" } } } } } }
     },
     "/api/v1/accounts/{id}/revoke-access": {
-      "post": { "operationId": "revokeAccountAccess", "x-fastiam-required-permission": "iam:accounts.write", "x-fastiam-step-up-action": "iam:account.revoke_access", "summary": "Revoke all active sessions, PATs, service keys, and pending invitations (requires Step-Up)", "parameters": [{ "$ref": "#/components/parameters/ID" }, { "$ref": "#/components/parameters/StepUpHeader" }], "responses": { "204": { "description": "Access revoked" }, "403": { "description": "Step-up verification required" } } }
+      "post": { "operationId": "revokeAccountAccess", "x-fastiam-required-permission": "iam:accounts.write", "x-fastiam-step-up-action": "iam:account.revoke_access", "summary": "Revoke all active sessions, PATs, service keys, and pending invitations (requires Step-Up)", "parameters": [{ "$ref": "#/components/parameters/ID" }, { "$ref": "#/components/parameters/StepUpHeader" }], "responses": { "204": { "description": "Access revoked" }, "403": { "description": "Step-up verification required", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } } } }
     },
     "/api/v1/groups": {
-      "get": { "operationId": "listGroups", "x-fastiam-required-permission": "iam:groups.read", "summary": "List groups in realm", "responses": { "200": { "description": "Groups" } } },
-      "post": { "operationId": "createGroup", "x-fastiam-required-permission": "iam:groups.write", "summary": "Create group", "responses": { "201": { "description": "Created group" } } }
+      "get": {
+        "operationId": "listGroups", "x-fastiam-required-permission": "iam:groups.read", "summary": "List groups in realm",
+        "parameters": [
+          { "$ref": "#/components/parameters/RealmHeader" },
+          { "name": "scope_id", "in": "query", "schema": { "type": "string" } },
+          { "$ref": "#/components/parameters/Query" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Groups",
+            "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Page" }, { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMGroup" } } } }] } } }
+          }
+        }
+      },
+      "post": { "operationId": "createGroup", "x-fastiam-required-permission": "iam:groups.write", "summary": "Create group", "responses": { "201": { "description": "Created group", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMGroup" } } } } } }
     },
     "/api/v1/groups/{id}": {
-      "patch": { "operationId": "updateGroup", "x-fastiam-required-permission": "iam:groups.write", "summary": "Update group metadata or parent", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated group" } } },
+      "patch": { "operationId": "updateGroup", "x-fastiam-required-permission": "iam:groups.write", "summary": "Update group metadata or parent", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated group", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMGroup" } } } } } },
       "delete": { "operationId": "deleteGroup", "x-fastiam-required-permission": "iam:groups.write", "summary": "Delete group", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
     },
     "/api/v1/groups/{id}/members": {
-      "get": { "operationId": "listGroupMembers", "x-fastiam-required-permission": "iam:groups.read", "summary": "List group members", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Group members" } } },
+      "get": { "operationId": "listGroupMembers", "x-fastiam-required-permission": "iam:groups.read", "summary": "List group members (also requires iam:accounts.read)", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Group members", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AccountPage" } } } } } },
       "post": { "operationId": "addGroupMembers", "x-fastiam-required-permission": "iam:groups.write", "summary": "Add accounts to group", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Added" } } },
       "delete": { "operationId": "removeGroupMembers", "x-fastiam-required-permission": "iam:groups.write", "summary": "Remove accounts from group", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Removed" } } }
     },
     "/api/v1/roles": {
-      "get": { "operationId": "listRoles", "x-fastiam-required-permission": "iam:roles.read", "summary": "List policy roles", "responses": { "200": { "description": "Roles" } } },
-      "post": { "operationId": "createRole", "x-fastiam-required-permission": "iam:roles.write", "summary": "Create policy role", "responses": { "201": { "description": "Created role" } } }
+      "get": { "operationId": "listRoles", "x-fastiam-required-permission": "iam:roles.read", "summary": "List policy roles", "responses": { "200": { "description": "Roles", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Page" }, { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMRole" } } } }] } } } } } },
+      "post": { "operationId": "createRole", "x-fastiam-required-permission": "iam:roles.write", "summary": "Create policy role", "responses": { "201": { "description": "Created role", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMRole" } } } } } }
     },
     "/api/v1/roles/{id}": {
-      "patch": { "operationId": "updateRole", "x-fastiam-required-permission": "iam:roles.write", "summary": "Update policy role", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated role" } } },
+      "patch": { "operationId": "updateRole", "x-fastiam-required-permission": "iam:roles.write", "summary": "Update policy role", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated role", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMRole" } } } } } },
       "delete": { "operationId": "deleteRole", "x-fastiam-required-permission": "iam:roles.write", "summary": "Delete policy role", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
     },
     "/api/v1/roles/dry-run": {
-      "post": { "operationId": "dryRunRole", "x-fastiam-required-permission": "iam:roles.write", "summary": "Simulate permission impact of role changes before committing", "responses": { "200": { "description": "Dry-run impact report" } } }
+      "post": { "operationId": "dryRunRole", "x-fastiam-required-permission": "iam:roles.write", "summary": "Simulate permission impact of role changes before committing", "responses": { "200": { "description": "Dry-run impact report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMRoleDryRunResult" } } } } } }
     },
     "/api/v1/permissions/tree": {
       "get": { "operationId": "listPermissionTree", "x-fastiam-required-permission": "iam:roles.read", "summary": "List host-registered permission taxonomy tree", "responses": { "200": { "description": "Permission tree" } } }
@@ -504,10 +544,14 @@
           }
         }
       },
-      "post": { "operationId": "createBinding", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Create policy binding with optional optimistic PolicyVersion check", "responses": { "201": { "description": "Created binding" } } }
+      "post": {
+        "operationId": "createBinding", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Create policy binding with optional optimistic PolicyVersion check",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "properties": { "expected_policy_version": { "type": "integer", "format": "int64" } } } } } },
+        "responses": { "201": { "description": "Created binding", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMBinding" } } } } }
+      }
     },
     "/api/v1/bindings/preview": {
-      "post": { "operationId": "previewBinding", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Preview policy binding blast radius", "responses": { "200": { "description": "Assignment preview" } } }
+      "post": { "operationId": "previewBinding", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Preview policy binding blast radius", "responses": { "200": { "description": "Assignment preview", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMAssignmentPreview" } } } } } }
     },
     "/api/v1/bindings/{id}": {
       "delete": { "operationId": "deleteBinding", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Delete policy binding", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
@@ -541,37 +585,53 @@
           }
         }
       },
-      "post": { "operationId": "createGrant", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Create resource grant with optional optimistic PolicyVersion check", "responses": { "201": { "description": "Created grant" } } }
+      "post": {
+        "operationId": "createGrant", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Create resource grant with optional optimistic PolicyVersion check",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "properties": { "expected_policy_version": { "type": "integer", "format": "int64" } } } } } },
+        "responses": { "201": { "description": "Created grant", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMGrant" } } } } }
+      }
     },
     "/api/v1/grants/preview": {
-      "post": { "operationId": "previewGrant", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Preview resource grant impact", "responses": { "200": { "description": "Assignment preview" } } }
+      "post": { "operationId": "previewGrant", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Preview resource grant impact", "responses": { "200": { "description": "Assignment preview", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMAssignmentPreview" } } } } } }
     },
     "/api/v1/grants/{id}": {
       "delete": { "operationId": "deleteGrant", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Delete resource grant", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
     },
     "/api/v1/scopes": {
-      "get": { "operationId": "listScopes", "x-fastiam-required-permission": "scope:nodes.read", "summary": "List scope tree nodes and optional ScopeSchema", "responses": { "200": { "description": "Scope tree" } } },
-      "post": { "operationId": "createScope", "x-fastiam-required-permission": "scope:nodes.write", "summary": "Create scope node", "responses": { "201": { "description": "Created scope" } } }
+      "get": {
+        "operationId": "listScopes", "x-fastiam-required-permission": "scope:nodes.read", "summary": "List scope tree nodes and optional ScopeSchema",
+        "parameters": [
+          { "$ref": "#/components/parameters/RealmHeader" },
+          { "name": "deleted", "in": "query", "schema": { "type": "boolean" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Scope tree",
+            "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Page" }, { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMScope" } } } }] } } }
+          }
+        }
+      },
+      "post": { "operationId": "createScope", "x-fastiam-required-permission": "scope:nodes.write", "summary": "Create scope node", "responses": { "201": { "description": "Created scope", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMScope" } } } } } }
     },
     "/api/v1/scopes/{id}": {
-      "patch": { "operationId": "updateScope", "x-fastiam-required-permission": "scope:nodes.write", "summary": "Update scope name or permission boundary", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated scope" } } },
+      "patch": { "operationId": "updateScope", "x-fastiam-required-permission": "scope:nodes.write", "summary": "Update scope name or permission boundary", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated scope", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMScope" } } } } } },
       "delete": { "operationId": "deleteScope", "x-fastiam-required-permission": "scope:nodes.delete", "summary": "Soft-delete scope subtree", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Soft-deleted" } } }
     },
     "/api/v1/scopes/{id}/move": {
-      "patch": { "operationId": "moveScope", "x-fastiam-required-permission": "scope:nodes.write", "summary": "Move scope subtree to a new parent", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Moved scope" } } }
+      "patch": { "operationId": "moveScope", "x-fastiam-required-permission": "scope:nodes.write", "summary": "Move scope subtree to a new parent", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Moved scope", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMScope" } } } } } }
     },
     "/api/v1/scopes/{id}/restore": {
-      "post": { "operationId": "restoreScope", "x-fastiam-required-permission": "scope:nodes.delete", "summary": "Restore soft-deleted scope subtree", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Restored scope" } } }
+      "post": { "operationId": "restoreScope", "x-fastiam-required-permission": "scope:nodes.delete", "summary": "Restore soft-deleted scope subtree", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Restored scope", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMScope" } } } } } }
     },
     "/api/v1/scopes/{id}/purge": {
       "delete": { "operationId": "purgeScope", "x-fastiam-required-permission": "scope:nodes.delete", "summary": "Permanently purge soft-deleted scope subtree", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Purged" }, "500": { "description": "Scope purge committed; host notification failed. Reconcile before retrying." } } }
     },
     "/api/v1/realms": {
-      "get": { "operationId": "listRealms", "x-fastiam-required-permission": "realm:config.read", "summary": "List realms", "responses": { "200": { "description": "Realms" } } },
-      "post": { "operationId": "createRealm", "x-fastiam-required-permission": "realm:config.write", "summary": "Create realm", "responses": { "201": { "description": "Created realm" } } }
+      "get": { "operationId": "listRealms", "x-fastiam-required-permission": "realm:config.read", "summary": "List realms", "responses": { "200": { "description": "Realms", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Page" }, { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMRealm" } } } }] } } } } } },
+      "post": { "operationId": "createRealm", "x-fastiam-required-permission": "realm:config.write", "summary": "Create realm", "responses": { "201": { "description": "Created realm", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMRealm" } } } } } }
     },
     "/api/v1/realms/{id}": {
-      "patch": { "operationId": "updateRealm", "x-fastiam-required-permission": "realm:config.write", "summary": "Update realm configuration, boundary, or policies", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated realm" } } }
+      "patch": { "operationId": "updateRealm", "x-fastiam-required-permission": "realm:config.write", "summary": "Update realm configuration, boundary, or policies", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated realm", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMRealm" } } } } } }
     },
     "/api/v1/sessions": {
       "get": {
@@ -629,37 +689,37 @@
       "delete": { "operationId": "revokeAdminSession", "x-fastiam-required-permission": "iam:sessions.write", "summary": "Administratively revoke a session", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Revoked" } } }
     },
     "/api/v1/invitations": {
-      "get": { "operationId": "listInvitations", "x-fastiam-required-permission": "iam:invitations.read", "summary": "Page realm invitations", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }], "responses": { "200": { "description": "Paged invitations" } } },
-      "post": { "operationId": "createInvitation", "x-fastiam-required-permission": "iam:invitations.write", "summary": "Issue an account invitation", "responses": { "201": { "description": "Created invitation" } } }
+      "get": { "operationId": "listInvitations", "x-fastiam-required-permission": "iam:invitations.read", "summary": "Page realm invitations", "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Offset" }], "responses": { "200": { "description": "Paged invitations", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Page" }, { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMInvitation" } } } }] } } } } } },
+      "post": { "operationId": "createInvitation", "x-fastiam-required-permission": "iam:invitations.write", "summary": "Issue an account invitation", "responses": { "201": { "description": "Created invitation", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMInvitation" } } } } } }
     },
     "/api/v1/invitations/{id}": {
       "delete": { "operationId": "revokeInvitation", "x-fastiam-required-permission": "iam:invitations.write", "summary": "Revoke an invitation", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Revoked" } } }
     },
     "/api/v1/clients": {
-      "get": { "operationId": "listClients", "x-fastiam-required-permission": "client:apps.read", "summary": "List OIDC and SPIFFE workload clients", "responses": { "200": { "description": "Clients" } } },
-      "post": { "operationId": "createClient", "x-fastiam-required-permission": "client:apps.write", "summary": "Register OIDC or workload client", "responses": { "201": { "description": "Created client with one-time secret if confidential" } } }
+      "get": { "operationId": "listClients", "x-fastiam-required-permission": "client:apps.read", "summary": "List OIDC and SPIFFE workload clients", "responses": { "200": { "description": "Clients", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Page" }, { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMClient" } } } }] } } } } } },
+      "post": { "operationId": "createClient", "x-fastiam-required-permission": "client:apps.write", "summary": "Register OIDC or workload client", "responses": { "201": { "description": "Created client with one-time secret if confidential", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMClient" } } } } } }
     },
     "/api/v1/clients/{id}": {
-      "patch": { "operationId": "updateClient", "x-fastiam-required-permission": "client:apps.write", "summary": "Update OIDC or workload client", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated client" } } },
+      "patch": { "operationId": "updateClient", "x-fastiam-required-permission": "client:apps.write", "summary": "Update OIDC or workload client", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated client", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMClient" } } } } } },
       "delete": { "operationId": "deleteClient", "x-fastiam-required-permission": "client:apps.write", "summary": "Delete client and cascade OAuth codes/tokens", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
     },
     "/api/v1/clients/{id}/rotate-secret": {
       "post": { "operationId": "rotateClientSecret", "x-fastiam-required-permission": "client:apps.write", "x-fastiam-step-up-action": "client:apps.rotate_secret", "summary": "Rotate confidential client secret (requires Step-Up)", "parameters": [{ "$ref": "#/components/parameters/ID" }, { "$ref": "#/components/parameters/StepUpHeader" }], "responses": { "200": { "description": "New client_secret" }, "403": { "description": "Step-up verification required" } } }
     },
     "/api/v1/idps": {
-      "get": { "operationId": "listIdPs", "x-fastiam-required-permission": "idp:providers.read", "summary": "List configured realm identity providers", "responses": { "200": { "description": "Identity providers" } } },
-      "post": { "operationId": "upsertIdP", "x-fastiam-required-permission": "idp:providers.write", "summary": "Create or upsert an OAuth2/OIDC or LDAP identity provider", "responses": { "200": { "description": "Saved identity provider" } } }
+      "get": { "operationId": "listIdPs", "x-fastiam-required-permission": "idp:providers.read", "summary": "List configured realm identity providers", "responses": { "200": { "description": "Identity providers", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Page" }, { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/IAMIdentityProvider" } } } }] } } } } } },
+      "post": { "operationId": "upsertIdP", "x-fastiam-required-permission": "idp:providers.write", "summary": "Create or upsert an OAuth2/OIDC or LDAP identity provider", "responses": { "200": { "description": "Saved identity provider", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMIdentityProvider" } } } } } }
     },
     "/api/v1/idps/{id}": {
-      "patch": { "operationId": "updateIdP", "x-fastiam-required-permission": "idp:providers.write", "summary": "Update an existing realm identity provider", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Updated identity provider" } } },
+      "patch": { "operationId": "updateIdP", "x-fastiam-required-permission": "idp:providers.write", "summary": "Upsert or update a realm identity provider", "description": "Behaves as an upsert for id in the target realm.", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Saved identity provider", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMIdentityProvider" } } } } } },
       "delete": { "operationId": "deleteIdP", "x-fastiam-required-permission": "idp:providers.write", "summary": "Delete a realm identity provider", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
     },
     "/api/v1/idps/presets": {
       "get": { "operationId": "listIdPPresets", "x-fastiam-required-permission": "idp:providers.read", "summary": "List built-in OAuth2/OIDC provider presets ordered by global popularity with setup instructions and parameter key schemas", "responses": { "200": { "description": "Preset catalog descriptors" } } }
     },
     "/api/v1/auth-policy": {
-      "get": { "operationId": "getAuthPolicy", "x-fastiam-required-permission": "realm:config.read", "summary": "Read realm auth and session policy bundle", "responses": { "200": { "description": "Auth policy bundle" } } },
-      "put": { "operationId": "updateAuthPolicy", "x-fastiam-required-permission": "realm:config.write", "summary": "Update realm auth and session policy bundle", "responses": { "200": { "description": "Updated auth policy bundle" } } }
+      "get": { "operationId": "getAuthPolicy", "x-fastiam-required-permission": "realm:config.read", "summary": "Read realm auth and session policy bundle", "responses": { "200": { "description": "Auth policy bundle", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMRealmAuthPolicyBundle" } } } } } },
+      "put": { "operationId": "updateAuthPolicy", "x-fastiam-required-permission": "realm:config.write", "summary": "Update realm auth and session policy bundle", "responses": { "200": { "description": "Updated auth policy bundle", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMRealmAuthPolicyBundle" } } } } } }
     },
     "/api/v1/login-events": {
       "get": {
@@ -765,15 +825,28 @@
       }
     },
     "/api/v1/policy/effective": {
-      "get": { "operationId": "getEffectivePermissions", "x-fastiam-required-permission": "iam:bindings.read", "summary": "Compute effective allowed permissions for an account in a scope", "responses": { "200": { "description": "Effective permissions" } } }
+      "get": {
+        "operationId": "getEffectivePermissions", "x-fastiam-required-permission": "iam:bindings.read", "summary": "Compute effective allowed permissions for an account in a scope",
+        "parameters": [
+          { "$ref": "#/components/parameters/RealmHeader" },
+          { "name": "account_id", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "scope_id", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "realm_id", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Effective permissions" } }
+      }
     },
     "/api/v1/policy/explain": {
-      "post": { "operationId": "explainPolicyDecision", "x-fastiam-required-permission": "iam:bindings.read", "summary": "Run 6-step RBAC+ABAC policy simulation with step trace", "responses": { "200": { "description": "Explain result" } } }
+      "post": { "operationId": "explainPolicyDecision", "x-fastiam-required-permission": "iam:bindings.read", "summary": "Run 6-step RBAC+ABAC policy simulation with step trace", "responses": { "200": { "description": "Explain result", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExplainResult" } } } } } }
     },
     "/api/v1/capabilities": {
       "get": {
         "operationId": "getCapabilities",
         "summary": "Describe installed administrative tier and feature flags for UI pruning (requires any read permission)",
+        "parameters": [
+          { "$ref": "#/components/parameters/RealmHeader" },
+          { "name": "realm_id", "in": "query", "schema": { "type": "string" } }
+        ],
         "responses": {
           "200": {
             "description": "Installed capabilities",

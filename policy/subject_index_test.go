@@ -41,7 +41,7 @@ func TestSubjectBindingIndexPreservesDecisionAndTraceOrder(t *testing.T) {
 		return tx
 	}
 	read := build(1, authz.EffectAllow)
-	snap, err := buildCompiledSnapshot(ctx, read, 1, nil)
+	snap, err := buildCompiledSnapshotForRegistry(ctx, read, 1, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

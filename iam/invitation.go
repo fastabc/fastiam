@@ -18,6 +18,7 @@ import (
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 var invitationIDPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$`)
@@ -314,21 +315,21 @@ func (s *InvitationService) Revoke(ctx context.Context, realmID, id string) erro
 }
 
 // List returns paginated invitations for a Realm.
-func (s *InvitationService) List(ctx context.Context, filter storage.InvitationFilter) (domain.Page[domainid.Invitation], error) {
+func (s *InvitationService) List(ctx context.Context, filter storage.InvitationFilter) (pagex.Page[domainid.Invitation], error) {
 	if _, err := requireHumanSessionPrincipal(ctx); err != nil {
-		return domain.Page[domainid.Invitation]{}, err
+		return pagex.Page[domainid.Invitation]{}, err
 	}
 	filter.RealmID = strings.TrimSpace(filter.RealmID)
 	if !realmIDPattern.MatchString(filter.RealmID) {
-		return domain.Page[domainid.Invitation]{}, ErrInvalidInvitation
+		return pagex.Page[domainid.Invitation]{}, ErrInvalidInvitation
 	}
 	filter.Limit, filter.Offset = normalizePage(filter.Limit, filter.Offset, 50, 200)
 	switch filter.Status {
 	case "", domainid.InvitationPending, domainid.InvitationAccepted, domainid.InvitationRevoked, domainid.InvitationExpired:
 	default:
-		return domain.Page[domainid.Invitation]{}, ErrInvalidInvitation
+		return pagex.Page[domainid.Invitation]{}, ErrInvalidInvitation
 	}
-	var page domain.Page[domainid.Invitation]
+	var page pagex.Page[domainid.Invitation]
 	err := s.auth.store.WithSnapshot(ctx, func(tx storage.Store) error {
 		p, err := tx.PageInvitations(ctx, filter, s.auth.now().UTC())
 		if err != nil {
@@ -364,9 +365,9 @@ func (s *InvitationService) Accept(ctx context.Context, proof string) (*authz.Po
 		if !rm.Enabled {
 			return ErrRealmDisabled
 		}
-		acc, err := tx.GetAccount(ctx, rm.ID, actor.AccountID)
-		if err != nil || accountAvailable(acc, now) != nil || acc.Kind != domainid.AccountKindHuman {
-			return ErrUnauthorized
+		acc, _, err := s.auth.verifyActiveHumanSession(ctx, tx, rm, actor, now)
+		if err != nil {
+			return err
 		}
 		inv, err := s.lookupPendingInvitation(ctx, tx, rm.ID, proof, actor.AccountID, acc.Email)
 		if err != nil {
@@ -435,12 +436,19 @@ func (s *InvitationService) consumeInvitationOnTx(
 	// Re-verify the inviter's authority and role digest at consumption time so mutated roles
 	// or revoked inviters cannot silently escalate privileges.
 	inviterPrincipal := domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: inv.InvitedBy}
-	if inviterAcc, err := tx.GetAccountByID(ctx, inv.InvitedBy); err == nil {
+	inviterAcc, err := tx.GetAccountByID(ctx, inv.InvitedBy)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return nil, err
+	}
+	if err == nil {
 		inviterPrincipal.RealmID = inviterAcc.RealmID
 	}
 	currentDigest, err := s.validateAuthorityAndTargets(ctx, tx, inviterPrincipal, rm, inv.ScopeID, inv.RoleID)
 	if err != nil {
-		return nil, ErrInvitationUnavailable
+		if errors.Is(err, ErrForbidden) || errors.Is(err, ErrInvalidInvitation) || errors.Is(err, ErrRealmDisabled) || errors.Is(err, domain.ErrNotFound) {
+			return nil, ErrInvitationUnavailable
+		}
+		return nil, err
 	}
 	if currentDigest != inv.RoleDigest {
 		return nil, ErrInvitationUnavailable

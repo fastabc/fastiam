@@ -122,7 +122,9 @@ func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error)
 	}
 	var rev int64
 	if dirty {
-		draft.PolicyVersion++
+		if draft.PolicyVersion == base {
+			draft.PolicyVersion++
+		}
 		rev = draft.PolicyVersion
 	}
 	draft.Freeze()

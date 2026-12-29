@@ -60,12 +60,3 @@ func (o TableOptions) Resolve() (NormalizedTableOptions, error) {
 	}
 	return NormalizedTableOptions{Schema: schema, Prefix: rawPrefix}, nil
 }
-
-// Normalize validates and returns the effective table prefix, defaulting empty strings to DefaultTablePrefix.
-func (o TableOptions) Normalize() (string, error) {
-	resolved, err := o.Resolve()
-	if err != nil {
-		return "", err
-	}
-	return resolved.Prefix, nil
-}

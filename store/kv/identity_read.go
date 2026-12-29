@@ -80,7 +80,7 @@ func (s *Store) readAuthRecord(ctx context.Context, key string, fn func(store.St
 		return err
 	}
 	state := memstate.New()
-	if err := applyKVRecord(state, key, entry.Value, false); err != nil {
+	if err := applyKVRecord(state, key, entry.Value); err != nil {
 		return err
 	}
 	return fn(&kvTx{st: state, readOnly: true})
@@ -91,9 +91,6 @@ func (s *Store) readAuthCollection(ctx context.Context, collection string, fn fu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, local := s.backend.(*MemoryBackend); local {
-		return s.readOp(ctx, fn) // the mirror is drained under the backend commit lock
-	}
 	prefix := collection + "/"
 	entries, err := s.backend.List(ctx, s.prefix+prefix)
 	if err != nil {
@@ -103,7 +100,7 @@ func (s *Store) readAuthCollection(ctx context.Context, collection string, fn fu
 	for _, entry := range entries {
 		rel := strings.TrimPrefix(entry.Key, s.prefix)
 		if strings.HasPrefix(rel, prefix) && isOwnedRelKey(rel) {
-			if err := applyKVRecord(state, rel, entry.Value, false); err != nil {
+			if err := applyKVRecord(state, rel, entry.Value); err != nil {
 				return err
 			}
 		}

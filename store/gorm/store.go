@@ -13,6 +13,7 @@ import (
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
@@ -185,7 +186,7 @@ func (s *Store) Prefix() string { return s.prefix }
 // Schema returns the optional SQL schema name (empty when using connection default schema).
 func (s *Store) Schema() string { return s.schema }
 
-// AutoMigrate applies the 3 versioned cross-dialect IAM migrations, runs DialectAdapter.AfterAutoMigrate,
+// AutoMigrate applies the 4 versioned cross-dialect IAM migrations, runs DialectAdapter.AfterAutoMigrate,
 // and idempotently seeds meta:policy_version=1 and the root ScopeNode.
 func (s *Store) AutoMigrate(ctx context.Context) error {
 	sqlDB, err := s.db.DB()
@@ -359,8 +360,8 @@ func whereChunkedNotIn(q *gorm.DB, column string, values []string) *gorm.DB {
 	return q
 }
 
-func makePage[T any](items []T, total, limit, offset int) domain.Page[T] {
-	p := domain.NewPage(items)
+func makePage[T any](items []T, total, limit, offset int) pagex.Page[T] {
+	p := pagex.NewPage(items)
 	p.Total = total
 	p.Limit = limit
 	p.Offset = max(0, offset)
@@ -421,7 +422,17 @@ func applyPage(q *gorm.DB, limit, offset int) *gorm.DB {
 	return q
 }
 
+func (s *Store) checkWrite() error {
+	if s.transaction && !s.writeTx {
+		return errSnapshotWrite
+	}
+	return nil
+}
+
 func (s *Store) pruneBefore(ctx context.Context, model any, pkCol, timeCol string, before time.Time) (int64, error) {
+	if err := s.checkWrite(); err != nil {
+		return 0, err
+	}
 	db := s.db.WithContext(ctx)
 	var total int64
 	for {

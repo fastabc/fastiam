@@ -47,7 +47,7 @@ func BuildOTPAuthURI(issuer, accountName, secret string) string {
 		issuer = DefaultIssuer
 	}
 	accountName = strings.TrimSpace(accountName)
-	cleanSecret := normalizeSecret(secret)
+	cleanSecret := NormalizeSecret(secret)
 
 	label := url.PathEscape(issuer + ":" + accountName)
 	q := url.Values{}
@@ -61,7 +61,7 @@ func BuildOTPAuthURI(issuer, accountName, secret string) string {
 
 // FormatSecretGrouped normalizes a Base32 TOTP secret into 4-character space-separated groups.
 func FormatSecretGrouped(secret string) string {
-	clean := normalizeSecret(secret)
+	clean := NormalizeSecret(secret)
 	if len(clean) <= 4 {
 		return clean
 	}
@@ -181,10 +181,6 @@ func NormalizeRecoveryCode(raw string) string {
 	s = strings.ReplaceAll(s, "-", "")
 	s = strings.ReplaceAll(s, " ", "")
 	return s
-}
-
-func normalizeSecret(secret string) string {
-	return NormalizeSecret(secret)
 }
 
 func decodeSecret(secret string) ([]byte, error) {

@@ -195,9 +195,9 @@ func TestRateLimitIdleTimeoutLogoutServiceKeyAndSessionLifecycle(t *testing.T) {
 		cfg.EncryptionKeyID = "ek1"
 		cfg.EncryptionKey = bytes.Repeat([]byte{0xa1}, 32)
 		cfg.PreviousEncryptionKeys = map[string][]byte{"ek0": bytes.Repeat([]byte{0xb2}, 32)}
+		cfg.OAuthClient = oauth2.NewClient()
 	})
 	ctx := f.ctx
-	f.svc.SetOAuthClient(oauth2.NewClient())
 	if f.svc.Audit() == nil || f.svc.SecretBox() == nil || f.svc.TokenRing() == nil || f.svc.Hasher() == nil || f.svc.Ephemeral() == nil {
 		t.Fatal("nil service accessors")
 	}
@@ -309,6 +309,11 @@ func TestRateLimitIdleTimeoutLogoutServiceKeyAndSessionLifecycle(t *testing.T) {
 	if _, err := f.svc.EnableTOTP(ctx, "app", reg.Account.ID, setup.Secret, code); err != nil {
 		t.Fatal(err)
 	}
+	if ok, err := f.svc.VerifyAccountTOTP(ctx, "app", reg.Account.ID, code); ok || !errors.Is(err, identity.ErrTOTPReplayed) {
+		t.Fatalf("VerifyAccountTOTP enrollment replay: ok=%v err=%v", ok, err)
+	}
+	f.now = f.now.Add(30 * time.Second)
+	code, _ = totp.GenerateCode(setup.Secret, f.now)
 	if ok, err := f.svc.VerifyAccountTOTP(ctx, "app", reg.Account.ID, code); err != nil || !ok {
 		t.Fatalf("VerifyAccountTOTP: ok=%v err=%v", ok, err)
 	}
@@ -328,5 +333,52 @@ func TestRateLimitIdleTimeoutLogoutServiceKeyAndSessionLifecycle(t *testing.T) {
 	_ = f.st.UpdateAccount(ctx, acc)
 	if _, err := f.svc.Login(ctx, domainid.LoginInput{RealmID: "app", Identifier: "user1@example.com", Password: "UserPass-2026!", TOTPCode: code}); !errors.Is(err, identity.ErrAccountInactive) {
 		t.Fatalf("disabled account: %v", err)
+	}
+}
+
+func TestIssueServiceKeyAdminActorAndPrincipalUsername(t *testing.T) {
+	f := newAuthFixture(t)
+	ctx := f.ctx
+	f.bootstrapOwner("owner@example.test", "StrongPass-2026!", "Owner")
+	svcAcc := domainid.Account{
+		ID: "svc_bot", RealmID: domainid.SystemRealmID, Kind: domainid.AccountKindService,
+		Username: "deploy-bot", Email: "bot@example.test", DisplayName: "Deploy Bot",
+		AdminState: domainid.AccountAdminEnabled, CreatedAt: f.now, UpdatedAt: f.now,
+	}
+	if err := f.st.CreateAccount(ctx, svcAcc); err != nil {
+		t.Fatal(err)
+	}
+	adminCtx := domainid.WithPrincipal(ctx, domainid.Principal{
+		RealmID: domainid.SystemRealmID, AccountID: "admin_actor", DisplayName: "Ops Admin",
+	})
+	rawKey, _, err := f.svc.IssueServiceKey(adminCtx, domainid.TokenSpec{
+		RealmID: domainid.SystemRealmID, AccountID: svcAcc.ID, Name: "ci-key",
+		ScopeID: authz.RootScopeID, Permissions: []string{"app:job.run"}, TTL: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify audit actor attribution records the admin caller, not the target service account.
+	page, err := f.st.PageAudits(ctx, storage.AuditEventFilter{RealmID: domainid.SystemRealmID, Action: "iam.token.issue", Limit: 10})
+	if err != nil || len(page.Items) == 0 {
+		t.Fatalf("PageAudits: len=%d err=%v", len(page.Items), err)
+	}
+	if ev := page.Items[0]; ev.ActorID != "admin_actor" || ev.ActorName != "Ops Admin" {
+		t.Fatalf("IssueServiceKey audit actor=(%q,%q), want (admin_actor, Ops Admin)", ev.ActorID, ev.ActorName)
+	}
+	// Verify Principal.Username is populated on token auth and deferred re-verification.
+	p, err := f.svc.AuthenticateAnyToken(ctx, rawKey)
+	if err != nil {
+		t.Fatalf("AuthenticateAnyToken: %v", err)
+	}
+	if p.Username != "deploy-bot" {
+		t.Fatalf("token Principal.Username = %q, want deploy-bot", p.Username)
+	}
+	dp, err := f.svc.VerifyDeferredCredentialOnStore(ctx, f.st, p, "")
+	if err != nil {
+		t.Fatalf("VerifyDeferredCredentialOnStore: %v", err)
+	}
+	if dp.Username != "deploy-bot" {
+		t.Fatalf("deferred Principal.Username = %q, want deploy-bot", dp.Username)
 	}
 }

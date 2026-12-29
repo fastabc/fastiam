@@ -4,19 +4,19 @@ import (
 	"context"
 	"time"
 
-	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/internal/memstate"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (s *Store) AppendAudit(ctx context.Context, ev domainaudit.Event) error {
 	return s.mutate(ctx, false, func(st *memstate.State) error { return st.AppendAudit(ev) })
 }
 
-func (s *Store) PageAudits(ctx context.Context, f store.AuditEventFilter) (domain.Page[domainaudit.Event], error) {
+func (s *Store) PageAudits(ctx context.Context, f store.AuditEventFilter) (pagex.Page[domainaudit.Event], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[domainaudit.Event]{}, err
+		return pagex.Page[domainaudit.Event]{}, err
 	}
 	return s.readState().PageAudits(f), nil
 }
@@ -34,9 +34,9 @@ func (s *Store) AppendLoginEvent(ctx context.Context, ev domainaudit.LoginEvent)
 	return s.mutate(ctx, false, func(st *memstate.State) error { return st.AppendLoginEvent(ev) })
 }
 
-func (s *Store) PageLoginEvents(ctx context.Context, f store.LoginEventFilter) (domain.Page[domainaudit.LoginEvent], error) {
+func (s *Store) PageLoginEvents(ctx context.Context, f store.LoginEventFilter) (pagex.Page[domainaudit.LoginEvent], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[domainaudit.LoginEvent]{}, err
+		return pagex.Page[domainaudit.LoginEvent]{}, err
 	}
 	return s.readState().PageLoginEvents(f), nil
 }

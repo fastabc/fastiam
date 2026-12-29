@@ -126,3 +126,26 @@ func TestAdminBFFPolicyVocabulary(t *testing.T) {
 		}
 	}
 }
+
+func TestPatchMeReturnsTOTPEnabledAndRejectsUnknownJSONField(t *testing.T) {
+	f := newSelfFixture(t)
+	f.cfg.CookieOnly = true
+	f.cfg.EnableProfileWrite = true
+	h := f.handler()
+	login := f.call(h, "POST", selfOrigin+"/auth/login", "", selfLogin, nil, "", 200)
+	cookie := selfCookie(t, login)
+
+	res := f.call(h, "PATCH", selfOrigin+"/auth/me", selfOrigin, `{"display_name":"Updated User"}`, cookie, "", 200)
+	var body map[string]any
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	v, has := body["totp_enabled"]
+	if !has {
+		t.Fatalf("PATCH /auth/me missing totp_enabled: %s", res.Body.String())
+	}
+	if b, ok := v.(bool); !ok || b {
+		t.Fatalf("PATCH /auth/me totp_enabled = %#v, want false", v)
+	}
+	f.call(h, "PATCH", selfOrigin+"/auth/me", selfOrigin, `{"display_name":"X","unknown_field":1}`, cookie, "", 400)
+}

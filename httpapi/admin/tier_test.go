@@ -118,4 +118,15 @@ func TestAdminTiersAndCapabilities(t *testing.T) {
 		limited.token = sess.Token
 		requireOperationCode(t, limited.do("GET", "/capabilities", "", nil), http.StatusForbidden, "ERR_FORBIDDEN")
 	})
+
+	t.Run("disabled auth_policy_write blocks realm policy edits", func(t *testing.T) {
+		off := false
+		f := newFixture(t, &Config{Tier: TierEnterprise, Features: FeatureFlags{AllowAuthPolicyWrite: &off}})
+		requireOperationCode(t, f.do("PATCH", "/realms/system", `{"auth_policy":{"self_register_enabled":true}}`, nil), http.StatusForbidden, "ERR_FORBIDDEN")
+		requireOperationCode(t, f.do("PATCH", "/realms/system", `{"session_policy":{"idle_timeout_seconds":600}}`, nil), http.StatusForbidden, "ERR_FORBIDDEN")
+		requireOperationCode(t, f.do("POST", "/realms", `{"id":"biz2","name":"Biz2","boundary":["app:read"],"auth_policy":{"self_register_enabled":true}}`, nil), http.StatusForbidden, "ERR_FORBIDDEN")
+		if w := f.do("PATCH", "/realms/system", `{"description":"ok desc"}`, nil); w.Code != http.StatusOK {
+			t.Fatalf("description-only PATCH /realms/system = %d: %s", w.Code, w.Body.String())
+		}
+	})
 }

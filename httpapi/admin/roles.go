@@ -9,6 +9,7 @@ import (
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 type roleInput struct {
@@ -49,7 +50,7 @@ func (c *request) listRoles() (any, error) {
 		}
 		out = append(out, v)
 	}
-	return domain.NewPage(out), nil
+	return pagex.NewPage(out), nil
 }
 
 func (c *request) roleDraft(key string, in roleInput) (authz.PolicyRole, error) {
@@ -173,7 +174,7 @@ func (c *request) dryRunRole() (any, error) {
 }
 
 func (c *request) listPermissionTree() (any, error) {
-	return domain.NewPage(c.rt.Policy.Registry().Tree(c.realm.System)), nil
+	return pagex.NewPage(c.rt.Policy.Registry().Tree(c.realm.System)), nil
 }
 
 func (c *request) simulation(accountID, scopeID string) (authz.PolicyRequest, error) {

@@ -347,3 +347,45 @@ func TestKVReadOnlySnapshotRejectsWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestKVEventIDAndOwnedKeyAndInvalidKeyParity(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t, kv.NewMemoryBackend())
+	defer st.Close()
+	for _, bad := range []string{"", "a/b"} {
+		if err := st.AppendAudit(ctx, domainaudit.Event{ID: bad, RealmID: "app"}); !errors.Is(err, domain.ErrInvalid) {
+			t.Errorf("AppendAudit(%q) = %v, want ErrInvalid", bad, err)
+		}
+		if err := st.AppendLoginEvent(ctx, domainaudit.LoginEvent{ID: bad, RealmID: "app"}); !errors.Is(err, domain.ErrInvalid) {
+			t.Errorf("AppendLoginEvent(%q) = %v, want ErrInvalid", bad, err)
+		}
+	}
+}
+
+func TestKVTouchCredentialUsageZeroLists(t *testing.T) {
+	ctx := t.Context()
+	cb := &countingBackend{Backend: kv.NewMemoryBackend()}
+	st := openTestStore(t, cb)
+	defer st.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.CreateRealm(ctx, domainid.Realm{ID: "app", RootScopeID: authz.RootScopeID, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(ctx, domainid.Account{ID: "a1", RealmID: "app", Email: "a1@example.test", AdminState: domainid.AccountAdminEnabled}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateCredential(ctx, domainid.Credential{ID: "c1", RealmID: "app", AccountID: "a1", Type: domainid.CredentialTypePAT, SecretHash: "h_c1", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	cb.lists.Store(0)
+	if err := st.TouchCredentialUsage(ctx, "c1", now.Add(time.Minute), now.Add(30*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if lists := cb.lists.Load(); lists != 0 {
+		t.Fatalf("TouchCredentialUsage triggered %d List calls, want 0", lists)
+	}
+	got, err := st.GetCredential(ctx, "app", "c1")
+	if err != nil || got.SecretHash != "h_c1" || got.LastUsedAt == nil || !got.LastUsedAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("TouchCredentialUsage corrupted credential: %+v err=%v", got, err)
+	}
+}

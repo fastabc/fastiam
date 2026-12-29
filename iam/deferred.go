@@ -42,7 +42,7 @@ func (s *AuthService) VerifyDeferredCredentialOnStore(ctx context.Context, st st
 	}
 	p := domainid.Principal{
 		Kind: acc.Kind, RealmID: acc.RealmID, AccountID: acc.ID, DisplayName: acc.DisplayName,
-		Email: acc.Email, AvatarURL: acc.AvatarURL, CredentialKind: old.CredentialKind, CredentialID: old.CredentialID,
+		Username: acc.Username, Email: acc.Email, AvatarURL: acc.AvatarURL, CredentialKind: old.CredentialKind, CredentialID: old.CredentialID,
 	}
 	switch old.CredentialKind {
 	case domainid.AuthenticatedSession:

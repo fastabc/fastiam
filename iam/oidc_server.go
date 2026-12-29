@@ -39,9 +39,6 @@ type OIDCDiscovery struct {
 	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported"`
 	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
 	ScopesSupported                   []string `json:"scopes_supported"`
-	// SubjectTypesSupported is retained for hosts that extend the document.
-	// The embedded OAuth service does not populate this OIDC-specific field.
-	SubjectTypesSupported []string `json:"subject_types_supported,omitempty"`
 }
 
 // AuthorizeRequest represents OAuth 2.0 authorization request parameters.
@@ -160,8 +157,11 @@ func (s *OIDCServer) BeginAuthorization(ctx context.Context, realmID string, pri
 	if !rm.Enabled {
 		return ConsentChallenge{}, ErrRealmDisabled
 	}
-	if principal.RealmID != rm.ID || principal.AccountID == "" || principal.SessionID == "" || principal.Ceiling != nil || !s.interactiveHuman(ctx, rm.ID, principal.AccountID) {
+	if principal.RealmID != rm.ID || principal.AccountID == "" || principal.SessionID == "" || principal.Ceiling != nil {
 		return ConsentChallenge{}, ErrUnauthorized
+	}
+	if _, _, err := s.auth.verifyActiveHumanSession(ctx, s.auth.store, rm, principal, s.auth.now().UTC()); err != nil {
+		return ConsentChallenge{}, err
 	}
 	if len(req.State) > 2048 || len(req.Scope) > 512 || len(req.Nonce) > 512 {
 		return ConsentChallenge{}, ErrInvalidGrant
@@ -247,8 +247,11 @@ func (s *OIDCServer) CompleteAuthorization(ctx context.Context, realmID string, 
 	if !rm.Enabled {
 		return "", ErrRealmDisabled
 	}
-	if principal.RealmID != rm.ID || principal.AccountID == "" || principal.SessionID == "" || principal.Ceiling != nil || !s.interactiveHuman(ctx, rm.ID, principal.AccountID) {
+	if principal.RealmID != rm.ID || principal.AccountID == "" || principal.SessionID == "" || principal.Ceiling != nil {
 		return "", ErrUnauthorized
+	}
+	if _, _, err := s.auth.verifyActiveHumanSession(ctx, s.auth.store, rm, principal, s.auth.now().UTC()); err != nil {
+		return "", err
 	}
 
 	digest, err := s.auth.tokens.Hash(s.auth.tokenPolicy.OIDCConsentPrefixFor(rm.ID), cryptox.Domain("oidc", "consent", rm.ID), strings.TrimSpace(consentToken))
@@ -356,6 +359,15 @@ func (s *OIDCServer) ExchangeCode(ctx context.Context, realmID string, req Token
 			// Commit the single-use code consumption so mismatched probes cannot replay it.
 			authErr = ErrInvalidGrant
 			return nil
+		}
+		acc, err := tx.GetAccount(ctx, rm.ID, authCode.AccountID)
+		if errors.Is(err, domain.ErrNotFound) || (err == nil && (acc.Kind != domainid.AccountKindHuman || accountAvailable(acc, now) != nil)) {
+			// Commit single-use code consumption so revoked/disabled accounts cannot retry exchange.
+			authErr = ErrAccountInactive
+			return nil
+		}
+		if err != nil {
+			return err
 		}
 
 		if authCode.CodeChallenge != "" {
@@ -509,11 +521,4 @@ func (s *OIDCServer) enabledClient(ctx context.Context, realmID, clientID string
 		return domainid.Client{}, ErrClientDisabled
 	}
 	return c, nil
-}
-
-// Interactive browser consent belongs to an active human, not a service
-// account that happens to hold an older password login session.
-func (s *OIDCServer) interactiveHuman(ctx context.Context, realmID, accountID string) bool {
-	a, err := s.auth.store.GetAccount(ctx, realmID, accountID)
-	return err == nil && a.Kind == domainid.AccountKindHuman && accountAvailable(a, s.auth.now().UTC()) == nil
 }

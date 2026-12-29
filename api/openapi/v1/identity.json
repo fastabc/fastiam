@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fastiam Identity API",
-    "version": "0.2.0",
+    "version": "0.3.7",
     "description": "Mountable pure net/http identity endpoints served by httpapi/identity. Login, permitted self-registration, configured invitation redemption and OAuth link callbacks are public. GET /auth/me accepts supported authenticated credentials (session cookie, Bearer, X-API-Key). All other endpoints require an active interactive human session. Cookie-authenticated state-changing requests enforce CSRF protection."
   },
   "components": {
@@ -94,7 +94,9 @@
           "country": { "type": "string" },
           "country_code": { "type": "string" },
           "region": { "type": "string" },
-          "city": { "type": "string" }
+          "city": { "type": "string" },
+          "asn": { "type": "integer", "format": "uint32" },
+          "asn_org": { "type": "string" }
         }
       },
       "SelfSession": {
@@ -149,6 +151,16 @@
           "totp_enabled": { "type": "boolean", "description": "Included only for authenticated human interactive sessions. Omitted for non-session credentials, not false." }
         }
       },
+      "AccountWithTOTP": {
+        "allOf": [
+          { "$ref": "#/components/schemas/Account" },
+          {
+            "type": "object",
+            "required": ["totp_enabled"],
+            "properties": { "totp_enabled": { "type": "boolean" } }
+          }
+        ]
+      },
       "Credential": {
         "type": "object",
         "required": ["id", "realm_id", "account_id", "type", "name", "created_at"],
@@ -156,7 +168,7 @@
           "id": { "type": "string" },
           "realm_id": { "type": "string" },
           "account_id": { "type": "string" },
-          "type": { "type": "string", "enum": ["pat", "service_key", "password", "totp"] },
+          "type": { "type": "string", "enum": ["pat", "service_key", "password", "totp", "totp_recovery"] },
           "name": { "type": "string" },
           "prefix": { "type": "string" },
           "scope_id": { "type": "string" },
@@ -369,7 +381,10 @@
             "description": "ERR_TOTP_REQUIRED starts the TOTP challenge. ERR_INVALID_TOTP means the code was incorrect or already used. ERR_UNAUTHORIZED means credentials were not accepted (account lock/inactive/expired states are normalized to prevent account enumeration).",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
+          "403": {
+            "description": "ERR_TOTP_ENROLLMENT_REQUIRED when realm policy mandates TOTP enrollment before signing in, CSRF failure, or action forbidden",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
           "413": { "$ref": "#/components/responses/PayloadTooLarge" },
           "429": { "$ref": "#/components/responses/RateLimited" },
           "503": { "$ref": "#/components/responses/ServiceUnavailable" }
@@ -447,7 +462,7 @@
         "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProfilePatch" } } } },
         "responses": {
-          "200": { "description": "Updated account", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Account" } } } },
+          "200": { "description": "Updated account including current totp_enabled state", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AccountWithTOTP" } } } },
           "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" },
           "409": { "description": "Username conflict" }, "413": { "$ref": "#/components/responses/PayloadTooLarge" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
@@ -483,7 +498,10 @@
                 "schema": {
                   "type": "object",
                   "required": ["items"],
-                  "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/SelfSession" } } }
+                  "properties": {
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/SelfSession" } },
+                    "total": { "type": "integer" }
+                  }
                 }
               }
             }
@@ -603,7 +621,10 @@
                 "schema": {
                   "type": "object",
                   "required": ["items"],
-                  "properties": { "items": { "type": "array", "items": { "$ref": "#/components/schemas/Credential" } } }
+                  "properties": {
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/Credential" } },
+                    "total": { "type": "integer" }
+                  }
                 }
               }
             }

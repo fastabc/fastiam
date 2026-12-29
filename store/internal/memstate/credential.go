@@ -33,6 +33,13 @@ func (st *State) CreateCredential(c domainid.Credential) error {
 }
 
 func (st *State) UpsertCredential(c domainid.Credential) error {
+	if isTokenCredType(c.Type) && c.SecretHash != "" {
+		for _, other := range st.Credentials {
+			if other.ID != c.ID && other.Type == c.Type && other.SecretHash == c.SecretHash {
+				return domain.ErrConflict
+			}
+		}
+	}
 	var oldHash string
 	var oldType domainid.CredentialType
 	if existing, ok := st.Credentials[c.ID]; ok {
@@ -108,6 +115,13 @@ func (st *State) UpdateCredential(c domainid.Credential) error {
 	}
 	if c.Type == "" {
 		c.Type = existing.Type
+	}
+	if isTokenCredType(c.Type) && c.SecretHash != "" {
+		for _, other := range st.Credentials {
+			if other.ID != c.ID && other.Type == c.Type && other.SecretHash == c.SecretHash {
+				return domain.ErrConflict
+			}
+		}
 	}
 	c.CreatedAt = existing.CreatedAt
 	st.cowCredentials()

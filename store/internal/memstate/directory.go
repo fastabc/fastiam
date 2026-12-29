@@ -10,6 +10,7 @@ import (
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (st *State) CreateAccount(a domainid.Account) error {
@@ -109,7 +110,7 @@ func (st *State) LockAccountForLogin(realmID, identifier string) (domainid.Accou
 	return domainid.Account{}, domain.ErrNotFound
 }
 
-func (st *State) PageAccounts(f store.AccountFilter) domain.Page[domainid.Account] {
+func (st *State) PageAccounts(f store.AccountFilter) pagex.Page[domainid.Account] {
 	var list []domainid.Account
 	for _, a := range st.Accounts {
 		if f.RealmID != "" && a.RealmID != f.RealmID {
@@ -130,10 +131,10 @@ func (st *State) PageAccounts(f store.AccountFilter) domain.Page[domainid.Accoun
 		if f.EligibleAt != nil && !domainid.EvaluateAccountAvailability(a, *f.EligibleAt).Available {
 			continue
 		}
-		if f.Search != "" {
-			hit := containsFold(a.DisplayName, f.Search) || containsFold(a.Username, f.Search) || containsFold(a.ID, f.Search)
+		if search := strings.TrimSpace(f.Search); search != "" {
+			hit := containsFold(a.DisplayName, search) || containsFold(a.Username, search) || containsFold(a.ID, search)
 			if !f.DisplayOnly {
-				hit = hit || containsFold(a.Email, f.Search)
+				hit = hit || containsFold(a.Email, search)
 			}
 			if !hit {
 				continue
@@ -143,7 +144,7 @@ func (st *State) PageAccounts(f store.AccountFilter) domain.Page[domainid.Accoun
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
 	items, total := SlicePage(list, f.Limit, f.Offset)
-	p := domain.NewPage(items)
+	p := pagex.NewPage(items)
 	p.Total = total
 	p.Limit = f.Limit
 	p.Offset = max(0, f.Offset)
@@ -376,7 +377,7 @@ func (st *State) ListGroups(f store.GroupFilter) []domainid.Group {
 		if f.ScopeID != "" && g.ScopeID != f.ScopeID {
 			continue
 		}
-		if f.Search != "" && !(containsFold(g.Name, f.Search) || containsFold(g.Description, f.Search) || containsFold(g.ID, f.Search)) {
+		if search := strings.TrimSpace(f.Search); search != "" && !(containsFold(g.Name, search) || containsFold(g.Description, search) || containsFold(g.ID, search)) {
 			continue
 		}
 		cp := g.Clone()

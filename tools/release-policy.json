@@ -3,17 +3,20 @@
   "roles": {
     ".": "sdk",
     "api/gen/authzv1": "sdk",
+    "authkit/geo": "sdk",
     "coord/redis": "sdk",
     "hasher/argon2": "sdk",
     "pdp/grpcpdp": "sdk",
     "sdk/pdpclient": "sdk",
     "store/gorm": "sdk",
     "store/gorm/internal/integrationtest": "test",
-    "store/gorm/internal/sqlitetest": "test"
+    "store/gorm/internal/sqlitetest": "test",
+    "store/kv/internal/bbolttest": "test"
   },
   "fixtures": {
     ".": "tools/testdata/root_test.go",
     "api/gen/authzv1": "tools/testdata/proto_test.go",
+    "authkit/geo": "tools/testdata/geo_test.go",
     "coord/redis": "tools/testdata/redis_test.go",
     "hasher/argon2": "tools/testdata/argon2_test.go",
     "pdp/grpcpdp": "tools/testdata/grpcpdp_test.go",

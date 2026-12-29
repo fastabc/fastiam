@@ -4,9 +4,9 @@ import (
 	"context"
 	"time"
 
-	"github.com/fastabc/fastiam/domain"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 // --- RealmStore ---
@@ -182,9 +182,9 @@ func (t *kvTx) LockAccountForLogin(ctx context.Context, r, id string) (domainid.
 	}
 	return t.st.LockAccountForLogin(r, id)
 }
-func (t *kvTx) PageAccounts(ctx context.Context, f store.AccountFilter) (domain.Page[domainid.Account], error) {
+func (t *kvTx) PageAccounts(ctx context.Context, f store.AccountFilter) (pagex.Page[domainid.Account], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[domainid.Account]{}, err
+		return pagex.Page[domainid.Account]{}, err
 	}
 	return t.st.PageAccounts(f), nil
 }
@@ -481,9 +481,9 @@ func (t *kvTx) GetInvitationByTokenHash(ctx context.Context, h string) (domainid
 	}
 	return t.st.GetInvitationByTokenHash(h)
 }
-func (t *kvTx) PageInvitations(ctx context.Context, f store.InvitationFilter, now time.Time) (domain.Page[domainid.Invitation], error) {
+func (t *kvTx) PageInvitations(ctx context.Context, f store.InvitationFilter, now time.Time) (pagex.Page[domainid.Invitation], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[domainid.Invitation]{}, err
+		return pagex.Page[domainid.Invitation]{}, err
 	}
 	return t.st.PageInvitations(f, now), nil
 }

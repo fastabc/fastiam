@@ -19,6 +19,7 @@ const (
 	defaultOIDCCodePrefix    = "iam_code_"
 	defaultOIDCTokenPrefix   = "iam_at_"
 	defaultOAuthMFAPrefix    = "iam_omfa_"
+	defaultStepUpPrefixBase  = "iam_su_"
 )
 
 // TokenPolicy holds IAM-specific token prefix and realm domain conventions atop fastkit/cryptox.TokenRing.
@@ -35,6 +36,7 @@ type TokenPolicy struct {
 	OIDCCodePrefix        string // default: "iam_code_"
 	OIDCTokenPrefix       string // default: "iam_at_"
 	OAuthMFAPrefix        string // default: "iam_omfa_"
+	StepUpTokenPrefix     string // default: "iam_su_"
 }
 
 // Normalized returns a copy with default prefixes populated for any blank fields.
@@ -71,6 +73,9 @@ func (p TokenPolicy) Normalized() TokenPolicy {
 	}
 	if p.OAuthMFAPrefix == "" {
 		p.OAuthMFAPrefix = defaultOAuthMFAPrefix
+	}
+	if p.StepUpTokenPrefix == "" {
+		p.StepUpTokenPrefix = defaultStepUpPrefixBase
 	}
 	return p
 }
@@ -180,4 +185,14 @@ func (p TokenPolicy) OIDCCodePrefixFor(realmID string) string {
 // OIDCTokenPrefixFor returns the realm-scoped OIDC access token prefix.
 func (p TokenPolicy) OIDCTokenPrefixFor(realmID string) string {
 	return p.Normalized().OIDCTokenPrefix + strings.TrimSpace(realmID) + "."
+}
+
+// StepUpPrefix returns the realm-scoped single-use step-up proof prefix.
+func (p TokenPolicy) StepUpPrefix(realmID string) string {
+	return p.Normalized().StepUpTokenPrefix + strings.TrimSpace(realmID) + "."
+}
+
+// StepUpDomain returns the canonical HMAC domain for a session-bound step-up proof.
+func (TokenPolicy) StepUpDomain(realmID, sessionID string) string {
+	return cryptox.Domain(stepUpNamespace, strings.TrimSpace(realmID), strings.TrimSpace(sessionID))
 }

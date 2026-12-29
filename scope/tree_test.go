@@ -8,7 +8,9 @@ import (
 
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
+	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/scope"
+	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/memory"
 )
 
@@ -205,5 +207,46 @@ func TestServiceOwnsSchemaAndNormalizesBoundaries(t *testing.T) {
 	got, err := svc.CreateNode(ctx, node)
 	if err != nil || len(got.Boundary) != 1 || got.Boundary[0] != "orders:items.read" {
 		t.Fatalf("original schema / canonical create boundary: got %#v, err %v", got.Boundary, err)
+	}
+}
+
+func TestMoveSubtreeBlocksRealmAnchorAndCrossBoundary(t *testing.T) {
+	ctx := t.Context()
+	st := memory.New()
+	schema := authz.ScopeSchema{
+		Name: "multi-org", MaxDepth: authz.MaxScopeDepth,
+		AllowedChildren: map[string][]string{
+			"platform": {"org"},
+			"org":      {"org", "folder"},
+			"folder":   {"folder"},
+		},
+	}
+	svc := scope.NewService(st, schema)
+	if _, err := svc.EnsureRoot(ctx, "Root"); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []authz.ScopeNode{
+		{ID: "org_a", ParentID: authz.RootScopeID, Kind: "org", Slug: "a", Name: "Org A"},
+		{ID: "org_b", ParentID: authz.RootScopeID, Kind: "org", Slug: "b", Name: "Org B"},
+		{ID: "org_a_sub", ParentID: "org_a", Kind: "folder", Slug: "wa", Name: "Folder A"},
+		{ID: "org_b_sub", ParentID: "org_b", Kind: "folder", Slug: "wb", Name: "Folder B"},
+	} {
+		if _, err := svc.CreateNode(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.CreateRealm(ctx, domainid.Realm{ID: "realm_a", RootScopeID: "org_a", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRealm(ctx, domainid.Realm{ID: "realm_b", RootScopeID: "org_b", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Attempting to move realm_a's anchor under org_b must fail.
+	if _, err := svc.MoveSubtree(ctx, "org_a", "org_b"); !errors.Is(err, storage.ErrScopeAnchoredRealm) {
+		t.Fatalf("move anchored realm root: got %v, want ErrScopeAnchoredRealm", err)
+	}
+	// Attempting to move a child node across realm boundaries must fail.
+	if _, err := svc.MoveSubtree(ctx, "org_a_sub", "org_b"); !errors.Is(err, storage.ErrScopeAnchoredRealm) {
+		t.Fatalf("move across realm boundary: got %v, want ErrScopeAnchoredRealm", err)
 	}
 }

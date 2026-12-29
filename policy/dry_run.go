@@ -12,6 +12,15 @@ import (
 	storage "github.com/fastabc/fastiam/store"
 )
 
+// DryRunImpact describes how a proposed role update would change permissions for an affected account.
+type DryRunImpact struct {
+	AccountID string   `json:"account_id"`
+	RealmID   string   `json:"realm_id"`
+	ScopeID   string   `json:"scope_id"`
+	Gained    []string `json:"gained,omitempty"`
+	Lost      []string `json:"lost,omitempty"`
+}
+
 // RoleDryRunReport counts distinct active (account, scope) evaluations, not
 // changed permissions. Truncated requires an additional, unevaluated pair.
 type RoleDryRunReport struct {
@@ -135,13 +144,7 @@ func (snap *policySnapshot) dryRunSamples(ctx context.Context, tx storage.Store,
 	seen := make(map[dryRunSample]bool)
 	expanded := make(map[dryRunSample]bool)
 	affected := snap.derivedRoles(roleID, rm)
-	scopeChildren := map[string][]string{}
-	for _, n := range snap.scopesByID {
-		scopeChildren[n.ParentID] = append(scopeChildren[n.ParentID], n.ID)
-	}
-	for _, ids := range scopeChildren {
-		slices.Sort(ids)
-	}
+	scopeChildren := snap.childrenByParent
 	// Build only for relevant groups. Reuse the evaluator's membership
 	// expansion, including parent groups, realm checks and cycle handling.
 	groupAccounts := map[string][]string{}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
 
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
@@ -33,29 +34,10 @@ type storeAuthority struct {
 
 // NewStoreService constructs a DecisionService backed by st, engine, and authn.
 func NewStoreService(st store.Store, engine *policy.Engine, authn TokenAuthenticator, opts ...Option) (*DecisionService, error) {
-	return NewObservedStoreService(st, engine, authn, nil, opts...)
-}
-
-// NewObservedStoreService wraps snapshot evaluation without altering fail-closed semantics.
-func NewObservedStoreService(
-	st store.Store,
-	engine *policy.Engine,
-	authn TokenAuthenticator,
-	wrap func(decision.Authority) (decision.Authority, error),
-	opts ...Option,
-) (*DecisionService, error) {
 	if st == nil || engine == nil || authn == nil {
 		return nil, decision.ErrInvalid
 	}
-	var authority decision.Authority = &storeAuthority{store: st, engine: engine, authn: authn}
-	if wrap != nil {
-		var err error
-		authority, err = wrap(authority)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return New(authority, opts...)
+	return New(&storeAuthority{store: st, engine: engine, authn: authn}, opts...)
 }
 
 func isPDPAuthRejection(err error) bool {
@@ -106,6 +88,15 @@ func (a *storeAuthority) Evaluate(ctx context.Context, clientURI, token string, 
 			}
 		}
 		prePrincipal, preAuthErr = a.authn.AuthenticateAnyToken(ctx, token)
+		if preAuthErr != nil {
+			if errors.Is(preAuthErr, context.Canceled) || errors.Is(preAuthErr, context.DeadlineExceeded) {
+				return nil, 0, preAuthErr
+			}
+			if isPDPAuthRejection(preAuthErr) {
+				return nil, 0, decision.ErrUnauthorized
+			}
+			return nil, 0, decision.ErrUnavailable
+		}
 	}
 
 	var revision int64
@@ -158,10 +149,12 @@ func (a *storeAuthority) Evaluate(ctx context.Context, clientURI, token string, 
 		for i, q := range checks {
 			target := authz.EvalTarget{ScopeID: q.ScopeID}
 			if q.ResourceType != "" && q.ResourceID != "" {
+				attrs := maps.Clone(q.ResourceAttributes)
 				target.Resource = &authz.ResourceRef{
 					Type:       q.ResourceType,
 					ID:         q.ResourceID,
-					Attributes: maps.Clone(q.ResourceAttributes),
+					OwnerID:    strings.TrimSpace(attrs["owner_id"]),
+					Attributes: attrs,
 				}
 			}
 			reqs[i] = authz.PolicyRequest{

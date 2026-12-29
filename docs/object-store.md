@@ -1,9 +1,13 @@
 # Run FastIAM on a FastKit object store
 
-Use this adapter when your host already owns a FastKit memory, file, or etcd
+Use this adapter when your host already owns a FastKit memory, file, bbolt, or etcd
 object store and does not need a SQL driver. The FastIAM root imports only
-FastKit's root module. The host chooses and opens its backend; optional etcd,
-encryption and its keys belong to the host.
+FastKit's root module. The host chooses and opens its backend; optional bbolt,
+etcd, encryption and its keys belong to the host. `ObjectStoreBackend` uses
+`objstore.Range{KeysOnly: true}` when validating unchanged cached state, avoiding
+payload copies and decryption on cache hits. The internal conformance module
+`store/kv/internal/bbolttest` verifies `storetest.Run`, `coordtest.Run`,
+`KeysOnly`, and `WatchFrom` against `fastkit/objstore/bbolt v0.3.7`.
 
 ```go
 // objects is an already-open objstore.Store, owned by the host.
@@ -50,7 +54,7 @@ defer iamStore.Close()
   and login appends retry bounded, definite CAS conflicts only (not duplicates,
   fence loss or uncertain I/O). Direct out-of-band changes to IAM-owned keys
   are not supported.
-  Upgrade all writers together: stop older SDK writers before enabling v0.3.5
+  Upgrade all writers together: stop older SDK writers before enabling v0.3.5+
   writers against an existing namespace. Older writers do not participate in
   the generation protocol. Back up the namespace first and validate the
   authoritative records before resuming; do not mix old and new writers.

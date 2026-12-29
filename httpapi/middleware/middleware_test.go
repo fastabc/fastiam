@@ -17,7 +17,10 @@ import (
 )
 
 func TestCSRFAndAuthMiddlewareR3(t *testing.T) {
-	csrf := middleware.CSRF(middleware.CSRFConfig{CookieName: "csrf_tok"})
+	csrf, err := middleware.NewCSRF(middleware.CSRFConfig{CookieName: "csrf_tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	okHandler := csrf(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -98,7 +101,10 @@ func TestCSRFOriginValidation(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	defaultCSRF := middleware.CSRF(middleware.CSRFConfig{})
+	defaultCSRF, err := middleware.NewCSRF(middleware.CSRFConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	handler := defaultCSRF(okNext)
 
 	for _, tc := range []struct {
@@ -140,10 +146,19 @@ func TestCSRFOriginValidation(t *testing.T) {
 		})
 	}
 
-	// Explicit AllowedOrigins canonicalizes default ports and rejects unlisted or malformed entries.
-	allowHandler := middleware.CSRF(middleware.CSRFConfig{
+	// Explicit AllowedOrigins canonicalizes default ports and rejects malformed or unlisted entries.
+	if _, err := middleware.NewCSRF(middleware.CSRFConfig{
 		AllowedOrigins: []string{"https://App.Example.Test:443", "https://bad.example.test/path"},
-	})(okNext)
+	}); err == nil {
+		t.Fatal("NewCSRF accepted malformed AllowedOrigins entry")
+	}
+	allowMW, err := middleware.NewCSRF(middleware.CSRFConfig{
+		AllowedOrigins: []string{"https://App.Example.Test:443"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowHandler := allowMW(okNext)
 
 	rAllowed := httptest.NewRequest(http.MethodPost, "https://api.example.test/api/x", nil)
 	rAllowed.AddCookie(&http.Cookie{Name: "__Host-iam_default_session", Value: "abc"})
@@ -154,12 +169,12 @@ func TestCSRFOriginValidation(t *testing.T) {
 		t.Fatalf("allowed canonical origin expected 200, got %d", rec.Code)
 	}
 
-	rIgnoredBad := httptest.NewRequest(http.MethodPost, "https://api.example.test/api/x", nil)
-	rIgnoredBad.AddCookie(&http.Cookie{Name: "__Host-iam_default_session", Value: "abc"})
-	rIgnoredBad.Header.Set("Origin", "https://bad.example.test")
+	rUnlisted := httptest.NewRequest(http.MethodPost, "https://api.example.test/api/x", nil)
+	rUnlisted.AddCookie(&http.Cookie{Name: "__Host-iam_default_session", Value: "abc"})
+	rUnlisted.Header.Set("Origin", "https://bad.example.test")
 	rec2 := httptest.NewRecorder()
-	allowHandler.ServeHTTP(rec2, rIgnoredBad)
+	allowHandler.ServeHTTP(rec2, rUnlisted)
 	if rec2.Code != http.StatusForbidden {
-		t.Fatalf("malformed AllowedOrigins entry must not be admitted, got %d", rec2.Code)
+		t.Fatalf("unlisted AllowedOrigins entry must not be admitted, got %d", rec2.Code)
 	}
 }

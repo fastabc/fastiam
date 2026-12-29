@@ -41,8 +41,11 @@ func TestSnapshotFailureDiscardsAllow(t *testing.T) {
 	check("CheckDecision", dec.Allowed, err)
 	dec, err = engine.Evaluate(ctx, req)
 	check("Evaluate", dec.Allowed, err)
-	results, err := engine.BatchCheck(ctx, []authz.PolicyRequest{req})
-	check("BatchCheck", results != nil, err)
+	err = failedSnapshotStore{st}.WithSnapshot(ctx, func(tx store.Store) error {
+		_, _, e := engine.EvaluateBatchOnSnapshot(ctx, tx, []authz.PolicyRequest{req})
+		return e
+	})
+	check("EvaluateBatchOnSnapshot", false, err)
 	perms, err := engine.Effective(ctx, req.Principal, req.Target, time.Time{})
 	check("Effective", perms != nil, err)
 	all, scopes, rev, err := engine.CandidateScopes(ctx, req.Principal, time.Time{})

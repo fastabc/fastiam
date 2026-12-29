@@ -15,6 +15,7 @@ import (
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 const RevokeAccessAction = "iam:account.revoke_access"
@@ -60,7 +61,7 @@ func (c *request) listAccounts() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := domain.Page[accountView]{Total: p.Total, Limit: f.Limit, Offset: f.Offset, Items: make([]accountView, 0, len(p.Items))}
+	out := pagex.Page[accountView]{Total: p.Total, Limit: f.Limit, Offset: f.Offset, Items: make([]accountView, 0, len(p.Items))}
 	for _, a := range p.Items {
 		u, err := c.accountView(a)
 		if err != nil {

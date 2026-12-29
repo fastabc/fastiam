@@ -7,10 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fastabc/fastiam/authkit/ldap"
 	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	storage "github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/netx"
 )
 
 // Login authenticates an account in in.RealmID using local password (or enabled LDAP fallback),
@@ -28,7 +30,10 @@ func (s *AuthService) Login(ctx context.Context, in domainid.LoginInput) (Sessio
 	}
 
 	meta := domain.RequestMetaFrom(ctx)
-	ip := domain.NormalizeIP(in.IP)
+	var ip string
+	if addr, err := netx.ParseRemoteAddr(in.IP); err == nil {
+		ip = addr.String()
+	}
 	if ip == "" {
 		ip = meta.IP
 	}
@@ -99,8 +104,12 @@ func (s *AuthService) Login(ctx context.Context, in domainid.LoginInput) (Sessio
 			return res, err
 		}
 		if ldapErr != nil {
-			_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, ident, ip, ua, "ldap", "invalid_credentials")
-			return SessionResult{}, ErrInvalidCredentials
+			if errors.Is(ldapErr, ErrInvalidCredentials) || errors.Is(ldapErr, ldap.ErrInvalidCredentials) ||
+				errors.Is(ldapErr, ldap.ErrUserNotFound) || errors.Is(ldapErr, ldap.ErrAmbiguousUser) {
+				_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, ident, ip, ua, "ldap", "invalid_credentials")
+				return SessionResult{}, ErrInvalidCredentials
+			}
+			return SessionResult{}, ldapErr
 		}
 		_ = s.hasher.Verify(in.Password, s.dummyPasswordHash)
 		_ = s.recordSimpleLoginFailure(ctx, rm.ID, acc.ID, ident, ip, ua, "password", "invalid_credentials")
@@ -189,14 +198,17 @@ func (s *AuthService) recordPasswordFailureAndLockout(
 	now time.Time,
 ) error {
 	pol := toAuthkitPasswordPolicy(rm.AuthPolicy.PasswordPolicy).Normalized()
+	finalOutcome := outcome
 	err := s.store.WithTx(ctx, func(tx storage.Store) error {
-		if acc.ID != "" && pol.MaxFailedAttempts > 0 && (reason == "invalid_password" || reason == "invalid_totp") {
+		attemptOutcome := outcome
+		attemptReason := reason
+		if acc.ID != "" && pol.MaxFailedAttempts > 0 && (attemptReason == "invalid_password" || attemptReason == "invalid_totp") {
 			current, err := lockAccountForLoginOnTx(ctx, tx, rm.ID, acc)
 			if err != nil {
 				return err
 			}
 			if avail := accountAvailable(current, now); avail != nil {
-				outcome = avail
+				attemptOutcome = avail
 			} else if s.passwordHashUnchanged(ctx, tx, rm.ID, current.ID, expectedPWHash) {
 				count := current.FailedLoginAttempts
 				window := pol.LockDuration()
@@ -209,8 +221,8 @@ func (s *AuthService) recordPasswordFailureAndLockout(
 				if count >= pol.MaxFailedAttempts {
 					t := now.Add(window)
 					lockUntil = &t
-					outcome = ErrAccountLocked
-					reason = "locked_account"
+					attemptOutcome = ErrAccountLocked
+					attemptReason = "locked_account"
 				}
 				// Brute-force lockout updates only login attempt metadata, never admin_state.
 				if err := tx.SetAccountLoginAttempts(ctx, rm.ID, current.ID, count, &now, lockUntil); err != nil {
@@ -218,7 +230,7 @@ func (s *AuthService) recordPasswordFailureAndLockout(
 				}
 			}
 		}
-		return s.audit.AppendLoginEventOnTx(ctx, tx, domainaudit.LoginEventInput{
+		if err := s.audit.AppendLoginEventOnTx(ctx, tx, domainaudit.LoginEventInput{
 			RealmID:       rm.ID,
 			AccountID:     acc.ID,
 			Identifier:    identifier,
@@ -226,14 +238,18 @@ func (s *AuthService) recordPasswordFailureAndLockout(
 			UserAgent:     ua,
 			Method:        method,
 			Result:        domainaudit.LoginOutcomeFailure,
-			FailureReason: reason,
+			FailureReason: attemptReason,
 			OccurredAt:    now,
-		})
+		}); err != nil {
+			return err
+		}
+		finalOutcome = attemptOutcome
+		return nil
 	})
 	if err != nil {
 		return err
 	}
-	return outcome
+	return finalOutcome
 }
 
 func (s *AuthService) passwordHashUnchanged(ctx context.Context, tx storage.Store, realmID, accountID, expectedPWHash string) bool {

@@ -190,6 +190,7 @@ func doHTTPWithHeaders(client *http.Client, req *http.Request, allowPrivateIPs, 
 	}
 	if client == nil {
 		client = ssrf.NewHTTPClient(outboundSSRFPolicy(defaultHTTPTimeout, allowPrivateIPs, allowLoopback))
+		defer client.CloseIdleConnections()
 	}
 	guarded := *client
 	guarded.CheckRedirect = func(*http.Request, []*http.Request) error {

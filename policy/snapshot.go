@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fastabc/fastiam/coord"
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
@@ -230,6 +231,42 @@ func (e *Engine) InvalidateCache() {
 	e.cache.Store(nil)
 }
 
+// StartRevisionSync subscribes to broadcaster on ch and invalidates the local compiled
+// snapshot cache whenever a higher policy revision is published. The returned channel closes
+// once ctx is canceled or the subscription ends.
+func (e *Engine) StartRevisionSync(ctx context.Context, broadcaster coord.RevisionBroadcaster, ch coord.RevisionChannel, onRevision ...func(int64)) (<-chan struct{}, error) {
+	if e == nil || broadcaster == nil {
+		done := make(chan struct{})
+		close(done)
+		return done, nil
+	}
+	if ch == "" {
+		ch = coord.PolicyRevision
+	}
+	revs, err := broadcaster.SubscribeRevisions(ctx, ch)
+	if err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for rev := range revs {
+			if rev <= 0 {
+				continue
+			}
+			if cur := e.cache.Load(); cur != nil && rev > cur.version {
+				e.cache.CompareAndSwap(cur, nil)
+			}
+			for _, fn := range onRevision {
+				if fn != nil {
+					fn(rev)
+				}
+			}
+		}
+	}()
+	return done, nil
+}
+
 // compileSnapshot instruments the work rather than waiting on a single-flight
 // leader, so coalesced waiters and cache hits generate no duplicate spans.
 func (e *Engine) compileSnapshot(ctx context.Context, st storage.Store, ver int64) (*policySnapshot, error) {
@@ -247,11 +284,6 @@ func (e *Engine) compileSnapshotForRegistry(ctx context.Context, st storage.Stor
 			defer func() { finish(err) }()
 		}
 	}
-	return buildCompiledSnapshotForRegistry(ctx, st, ver, reservedVersion, prefixes)
-}
-
-func buildCompiledSnapshot(ctx context.Context, st storage.Store, ver int64, reg *Registry) (*policySnapshot, error) {
-	reservedVersion, prefixes := reg.reservedSnapshot()
 	return buildCompiledSnapshotForRegistry(ctx, st, ver, reservedVersion, prefixes)
 }
 
@@ -305,6 +337,9 @@ func buildCompiledSnapshotForRegistry(ctx context.Context, st storage.Store, ver
 		if n.ParentID != "" {
 			snap.childrenByParent[n.ParentID] = append(snap.childrenByParent[n.ParentID], n.ID)
 		}
+	}
+	for _, ids := range snap.childrenByParent {
+		slices.Sort(ids)
 	}
 	for _, n := range scopes {
 		ids := scope.AncestorIDs(n.Path)
@@ -370,27 +405,8 @@ func expandGroupSet(direct []string, parents map[string]string) map[string]bool 
 }
 
 func (s *policySnapshot) resolveAncestors(scopeID string) ([]authz.ScopeNode, bool) {
-	if s.ancestorsByID != nil {
-		chain, ok := s.ancestorsByID[scopeID]
-		return chain, ok
-	}
-	target, ok := s.scopesByID[scopeID]
-	if !ok {
-		return nil, false
-	}
-	ids := scope.AncestorIDs(target.Path)
-	if len(ids) == 0 {
-		return []authz.ScopeNode{target}, true
-	}
-	chain := make([]authz.ScopeNode, 0, len(ids))
-	for _, id := range ids {
-		n, exists := s.scopesByID[id]
-		if !exists {
-			return nil, false
-		}
-		chain = append(chain, n)
-	}
-	return chain, true
+	chain, ok := s.ancestorsByID[scopeID]
+	return chain, ok
 }
 
 func (s *policySnapshot) expandAccountGroups(realmID, accountID string) []string {

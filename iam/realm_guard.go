@@ -40,7 +40,7 @@ func (r *RealmRegistry) guardRealmRootChange(ctx context.Context, tx storage.Sto
 		return ok && scope.IsWithinSubtree(p, nextRoot.Path)
 	}
 
-	var outGroups, outRoles, outBindings, outGrants, outInvites int
+	var outGroups, outRoles, outBindings, outGrants, outInvites, outClients int
 
 	groups, err := tx.ListGroups(ctx, storage.GroupFilter{RealmID: realmID})
 	if err != nil {
@@ -113,7 +113,17 @@ func (r *RealmRegistry) guardRealmRootChange(ctx context.Context, tx storage.Sto
 		}
 	}
 
-	parts := make([]string, 0, 5)
+	clients, err := tx.ListClients(ctx, realmID)
+	if err != nil {
+		return err
+	}
+	for _, cl := range clients {
+		if cl.ClientCredentials != nil && cl.ClientCredentials.ScopeID != "" && !withinNext(cl.ClientCredentials.ScopeID) {
+			outClients++
+		}
+	}
+
+	parts := make([]string, 0, 6)
 	if outGroups > 0 {
 		parts = append(parts, fmt.Sprintf("%d group(s)", outGroups))
 	}
@@ -128,6 +138,9 @@ func (r *RealmRegistry) guardRealmRootChange(ctx context.Context, tx storage.Sto
 	}
 	if outInvites > 0 {
 		parts = append(parts, fmt.Sprintf("%d pending invitation(s)", outInvites))
+	}
+	if outClients > 0 {
+		parts = append(parts, fmt.Sprintf("%d machine client(s)", outClients))
 	}
 	if len(parts) > 0 {
 		return fmt.Errorf("%w: cannot move realm root_scope_id to %q: %s lie outside target subtree", domain.ErrConflict, nextRoot.ID, strings.Join(parts, ", "))

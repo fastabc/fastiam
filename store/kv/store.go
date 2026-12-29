@@ -15,6 +15,7 @@ import (
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/internal/memstate"
+	"github.com/fastabc/fastkit/pagex"
 	"github.com/fastabc/fastkit/syncx"
 )
 
@@ -62,8 +63,6 @@ func ValidatePrefix(raw string) (string, error) {
 
 // Store adapts any versioned Backend to the full 12-port store.Store contract
 // using authoritative snapshots, indexed credential/session reads and epoch-guarded key-set CAS.
-// Only the built-in synchronous memory backend can serve its watch mirror as
-// a committed snapshot.
 type Store struct {
 	backend Backend
 	prefix  string
@@ -74,13 +73,6 @@ type Store struct {
 	// Frozen, version-verified decode cache for authoritative backend Lists.
 	viewMu sync.Mutex
 	view   *committedView
-
-	mirrorMu     sync.Mutex
-	mirror       *committedView
-	mirrorWatch  <-chan WatchEvent
-	mirrorCancel context.CancelFunc
-	mirrorSynced bool
-	closed       bool
 }
 
 var _ store.Store = (*Store)(nil)
@@ -338,7 +330,7 @@ func (s *Store) LockAccountForLogin(ctx context.Context, r, id string) (out doma
 	})
 	return
 }
-func (s *Store) PageAccounts(ctx context.Context, f store.AccountFilter) (out domain.Page[domainid.Account], err error) {
+func (s *Store) PageAccounts(ctx context.Context, f store.AccountFilter) (out pagex.Page[domainid.Account], err error) {
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.PageAccounts(ctx, f); return err })
 	return
 }
@@ -423,10 +415,6 @@ func (s *Store) UpdateCredential(ctx context.Context, c domainid.Credential) err
 	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.UpdateCredential(ctx, c) })
 	return err
 }
-func (s *Store) TouchCredentialUsage(ctx context.Context, id string, at, cutoff time.Time) error {
-	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.TouchCredentialUsage(ctx, id, at, cutoff) })
-	return err
-}
 func (s *Store) RevokeCredential(ctx context.Context, r, id string) error {
 	_, err := s.writeOp(ctx, writeRegular, func(m store.Store) error { return m.RevokeCredential(ctx, r, id) })
 	return err
@@ -482,7 +470,7 @@ func (s *Store) GetInvitationByTokenHash(ctx context.Context, h string) (out dom
 	err = s.readAuthCollection(ctx, "invitations", func(m store.Store) error { out, err = m.GetInvitationByTokenHash(ctx, h); return err })
 	return
 }
-func (s *Store) PageInvitations(ctx context.Context, f store.InvitationFilter, now time.Time) (out domain.Page[domainid.Invitation], err error) {
+func (s *Store) PageInvitations(ctx context.Context, f store.InvitationFilter, now time.Time) (out pagex.Page[domainid.Invitation], err error) {
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.PageInvitations(ctx, f, now); return err })
 	return
 }
@@ -572,7 +560,7 @@ func (s *Store) ListAllBindings(ctx context.Context) (out []authz.PolicyBinding,
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.ListAllBindings(ctx); return err })
 	return
 }
-func (s *Store) PageBindings(ctx context.Context, f store.BindingFilter) (out domain.Page[authz.PolicyBinding], err error) {
+func (s *Store) PageBindings(ctx context.Context, f store.BindingFilter) (out pagex.Page[authz.PolicyBinding], err error) {
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.PageBindings(ctx, f); return err })
 	return
 }
@@ -592,7 +580,7 @@ func (s *Store) ListGrantsForResource(ctx context.Context, r, sc, rt, rid string
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.ListGrantsForResource(ctx, r, sc, rt, rid); return err })
 	return
 }
-func (s *Store) PageGrants(ctx context.Context, f store.GrantFilter) (out domain.Page[authz.ResourceGrant], err error) {
+func (s *Store) PageGrants(ctx context.Context, f store.GrantFilter) (out pagex.Page[authz.ResourceGrant], err error) {
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.PageGrants(ctx, f); return err })
 	return
 }
@@ -601,7 +589,7 @@ func (s *Store) DeleteGrant(ctx context.Context, id string) error {
 	return err
 }
 
-func (s *Store) PageAudits(ctx context.Context, f store.AuditEventFilter) (out domain.Page[domainaudit.Event], err error) {
+func (s *Store) PageAudits(ctx context.Context, f store.AuditEventFilter) (out pagex.Page[domainaudit.Event], err error) {
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.PageAudits(ctx, f); return err })
 	return
 }
@@ -609,7 +597,7 @@ func (s *Store) PruneAudits(ctx context.Context, before time.Time) (out int64, e
 	_, err = s.writeOp(ctx, writeRegular, func(m store.Store) error { out, err = m.PruneAudits(ctx, before); return err })
 	return
 }
-func (s *Store) PageLoginEvents(ctx context.Context, f store.LoginEventFilter) (out domain.Page[domainaudit.LoginEvent], err error) {
+func (s *Store) PageLoginEvents(ctx context.Context, f store.LoginEventFilter) (out pagex.Page[domainaudit.LoginEvent], err error) {
 	err = s.readOp(ctx, func(m store.Store) error { out, err = m.PageLoginEvents(ctx, f); return err })
 	return
 }

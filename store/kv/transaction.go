@@ -63,7 +63,7 @@ func (s *Store) writeLocked(ctx context.Context, mode writeMode, fn func(store.S
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if mode == writePolicyFence && fenceDirty {
+	if mode == writePolicyFence && fenceDirty && draft.PolicyVersion == baseState.PolicyVersion {
 		draft.PolicyVersion++
 	}
 	if mode == writePolicyTx || (mode == writePolicyFence && fenceDirty) {
@@ -121,14 +121,6 @@ func (s *Store) writeLocked(ctx context.Context, mode writeMode, fn func(store.S
 	if err := s.commitAtEpoch(ctx, base.epoch, expected, changes); err != nil {
 		return 0, err
 	}
-	// Drain our own committed Watch events immediately so the local mirror is fresh.
-	s.mirrorMu.Lock()
-	if s.mirrorSynced && s.mirrorWatch != nil {
-		if err := s.drainCommittedWatchLocked(); err != nil {
-			s.resetMirrorLocked()
-		}
-	}
-	s.mirrorMu.Unlock()
 	return rev, nil
 }
 

@@ -38,9 +38,7 @@ func main() {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	st := memory.New()
-	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{SigningSecret: bytes.Repeat([]byte("s"), 48), EncryptionKeyID: "ek1", EncryptionKey: bytes.Repeat([]byte{0x01}, 32), Hasher: password.PBKDF2Hasher{Iterations: 1000}, Now: func() time.Time { return now }})
-	must(err)
-	auth.SetOAuthClient(oauth2.NewClient(oauth2.WithHTTPClient(&http.Client{
+	oauthCl := oauth2.NewClient(oauth2.WithHTTPClient(&http.Client{
 		Transport: fixtureRoundTripper(func(r *http.Request) (*http.Response, error) {
 			jsonResp := func(status int, body string) *http.Response {
 				return &http.Response{
@@ -80,7 +78,9 @@ func main() {
 				return jsonResp(http.StatusNotFound, `{"error":"not_found"}`), nil
 			}
 		}),
-	})))
+	}))
+	auth, err := iam.NewAuthService(st, nil, iam.AuthConfig{SigningSecret: bytes.Repeat([]byte("s"), 48), EncryptionKeyID: "ek1", EncryptionKey: bytes.Repeat([]byte{0x01}, 32), Hasher: password.PBKDF2Hasher{Iterations: 1000}, OAuthClient: oauthCl, Now: func() time.Time { return now }})
+	must(err)
 	_, _, err = auth.BootstrapSystemOwner(ctx, "owner@example.test", "StrongPass-2026!", "Owner")
 	must(err)
 	h, err := identityhttp.NewHandler(identityhttp.Config{RealmID: id.SystemRealmID, Auth: auth})

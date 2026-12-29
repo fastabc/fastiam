@@ -99,7 +99,7 @@ func TestCookieRealmLookupReportsBackendFailure(t *testing.T) {
 	unavailable := errors.New("synthetic storage unavailable")
 	st.revisionErr = unavailable
 	req := httptest.NewRequest(http.MethodGet, "https://app.example.test/", nil).WithContext(ctx)
-	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName(rm, true), Value: "local-fixture"})
+	req.AddCookie(&http.Cookie{Name: identity.DefaultSessionBindingResolver{}.CookieName(ctx, rm, true), Value: "local-fixture"})
 	if _, _, err := svc.AuthenticateAllowedRealms(req, domainid.NewRealmSet(rm.ID)); !errors.Is(err, unavailable) {
 		t.Fatalf("realm lookup error swallowed: %v", err)
 	}

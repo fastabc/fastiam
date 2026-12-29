@@ -9,7 +9,7 @@ import (
 	"github.com/fastabc/fastiam/store"
 )
 
-func TestTableOptionsResolveAndNormalize(t *testing.T) {
+func TestTableOptionsResolve(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		options store.TableOptions
@@ -26,10 +26,6 @@ func TestTableOptionsResolveAndNormalize(t *testing.T) {
 			if err != nil || got != tc.want {
 				t.Fatalf("Resolve = (%+v, %v), want %+v", got, err, tc.want)
 			}
-			prefix, err := tc.options.Normalize()
-			if err != nil || prefix != tc.want.Prefix {
-				t.Fatalf("Normalize = (%q, %v), want %q", prefix, err, tc.want.Prefix)
-			}
 		})
 	}
 	for _, opts := range []store.TableOptions{
@@ -39,9 +35,6 @@ func TestTableOptionsResolveAndNormalize(t *testing.T) {
 	} {
 		if _, err := opts.Resolve(); !errors.Is(err, domain.ErrInvalid) {
 			t.Errorf("Resolve(%+v) = %v, want ErrInvalid", opts, err)
-		}
-		if _, err := opts.Normalize(); !errors.Is(err, domain.ErrInvalid) {
-			t.Errorf("Normalize(%+v) = %v, want ErrInvalid", opts, err)
 		}
 	}
 }

@@ -3,13 +3,11 @@ package policy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/fastabc/fastiam/coord"
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
@@ -20,15 +18,6 @@ import (
 // SpanStarter abstracts optional distributed tracing without coupling policy to any telemetry SDK.
 type SpanStarter interface {
 	Start(ctx context.Context, name string) (context.Context, func(err error))
-}
-
-// DryRunImpact describes how a proposed role update would change permissions for an affected account.
-type DryRunImpact struct {
-	AccountID string   `json:"account_id"`
-	RealmID   string   `json:"realm_id"`
-	ScopeID   string   `json:"scope_id"`
-	Gained    []string `json:"gained,omitempty"`
-	Lost      []string `json:"lost,omitempty"`
 }
 
 // MetricsObserver receives low-cardinality policy evaluation and snapshot rebuild events.
@@ -129,42 +118,6 @@ func NewEngine(store storage.Store, registry *Registry, opts ...EngineOption) *E
 		}
 	}
 	return e
-}
-
-// StartRevisionSync subscribes to broadcaster on ch and invalidates the local compiled
-// snapshot cache whenever a higher policy revision is published. The returned channel closes
-// once ctx is canceled or the subscription ends.
-func (e *Engine) StartRevisionSync(ctx context.Context, broadcaster coord.RevisionBroadcaster, ch coord.RevisionChannel, onRevision ...func(int64)) (<-chan struct{}, error) {
-	if e == nil || broadcaster == nil {
-		done := make(chan struct{})
-		close(done)
-		return done, nil
-	}
-	if ch == "" {
-		ch = coord.PolicyRevision
-	}
-	revs, err := broadcaster.SubscribeRevisions(ctx, ch)
-	if err != nil {
-		return nil, err
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for rev := range revs {
-			if rev <= 0 {
-				continue
-			}
-			if cur := e.cache.Load(); cur != nil && rev > cur.version {
-				e.cache.Store(nil)
-			}
-			for _, fn := range onRevision {
-				if fn != nil {
-					fn(rev)
-				}
-			}
-		}
-	}()
-	return done, nil
 }
 
 // IsPlatformReserved reports whether pattern is reserved for the system realm in this Engine's Registry.
@@ -272,21 +225,6 @@ func (e *Engine) CheckDecision(ctx context.Context, req authz.PolicyRequest) (au
 	return dec, nil
 }
 
-// CheckOnTx evaluates a single boolean authorization check on an active transaction using the
-// low-allocation no-trace fast path. When baseVersion > 0 matches the cached compiled snapshot
-// version (valid before policy writes within the tx), the in-memory snapshot is reused without
-// reloading the 5 policy tables; pass baseVersion <= 0 after policy writes to force a direct tx read.
-func (e *Engine) CheckOnTx(ctx context.Context, tx storage.Store, baseVersion int64, req authz.PolicyRequest) (bool, string, error) {
-	snap, cacheState, err := e.loadSnapshotForTxObserved(ctx, tx, baseVersion)
-	if err != nil {
-		e.observeEvaluation("error", cacheState)
-		return false, "", err
-	}
-	dec, err := e.evaluateWithSnapshot(ctx, tx, snap, req, nil, nil, false, true)
-	e.observeDecision(dec, err, cacheState)
-	return dec.Allowed, dec.Reason, err
-}
-
 // Evaluate executes the 6-step authorization pipeline on a consistent read snapshot using the Revision cache.
 func (e *Engine) Evaluate(ctx context.Context, req authz.PolicyRequest) (authz.PolicyDecision, error) {
 	var dec authz.PolicyDecision
@@ -305,24 +243,6 @@ func (e *Engine) Evaluate(ctx context.Context, req authz.PolicyRequest) (authz.P
 		return authz.PolicyDecision{}, err
 	}
 	return dec, nil
-}
-
-// EvaluateOnTx evaluates a single request directly against an active transaction without touching the global cache.
-func (e *Engine) EvaluateOnTx(ctx context.Context, tx storage.Store, req authz.PolicyRequest) (authz.PolicyDecision, error) {
-	snap, cacheState, err := e.loadSnapshotObserved(ctx, tx, false)
-	if err != nil {
-		e.observeEvaluation("error", cacheState)
-		return authz.PolicyDecision{}, err
-	}
-	dec, err := e.evaluateWithSnapshot(ctx, tx, snap, req, nil, nil, true, true)
-	e.observeDecision(dec, err, cacheState)
-	return dec, err
-}
-
-// EvaluateBatchOnTx evaluates the transaction's state, which can include
-// uncommitted policy changes. It never reads or publishes the shared cache.
-func (e *Engine) EvaluateBatchOnTx(ctx context.Context, tx storage.Store, reqs []authz.PolicyRequest) ([]authz.PolicyDecision, int64, error) {
-	return e.evaluateBatch(ctx, tx, false, true, reqs)
 }
 
 // EvaluateBatchOnSnapshot evaluates requests on a caller-owned, committed
@@ -362,20 +282,6 @@ func (e *Engine) evaluateBatch(ctx context.Context, tx storage.Store, committed,
 		out[i] = dec
 	}
 	return out, snap.version, nil
-}
-
-// BatchCheck evaluates multiple requests atomically on one consistent read snapshot.
-func (e *Engine) BatchCheck(ctx context.Context, reqs []authz.PolicyRequest) ([]authz.PolicyDecision, error) {
-	var out []authz.PolicyDecision
-	err := e.store.WithSnapshot(ctx, func(tx storage.Store) error {
-		var evalErr error
-		out, _, evalErr = e.EvaluateBatchOnSnapshot(ctx, tx, reqs)
-		return evalErr
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // Effective returns all registered permissions currently allowed for principal at target
@@ -454,24 +360,6 @@ func loadAccountCached(ctx context.Context, st storage.Store, realmID, accountID
 	return acc, true, nil
 }
 
-type lazyEvalContext struct {
-	account domainid.Account
-	node    authz.ScopeNode
-	res     *authz.ResourceRef
-	env     map[string]string
-	now     time.Time
-	built   bool
-	ctx     EvalContext
-}
-
-func (l *lazyEvalContext) get() EvalContext {
-	if !l.built {
-		l.ctx = buildEvalContext(l.account, l.node, l.res, l.env, l.now)
-		l.built = true
-	}
-	return l.ctx
-}
-
 func (e *Engine) evaluateWithSnapshot(
 	ctx context.Context,
 	st storage.Store,
@@ -544,175 +432,6 @@ func (e *Engine) evaluateWithSnapshot(
 
 	// Step 6: Deterministic Resolution: Explicit DENY > ALLOW > Default DENY.
 	return resolveFinalDecision(snap.version, len(groupSet), out, wantTrace, wantReason, trace), nil
-}
-
-type roleEvalOutcome struct {
-	effect       authz.Effect
-	roleID       string
-	detailSuffix string
-	condErrs     []string
-}
-
-// walkRoleChain traverses startID and its InheritsFrom ancestors in a cycle-safe,
-// zero-allocation-for-small-chains manner, invoking visit for each compatible role.
-// Returning false from visit stops traversal immediately.
-func (snap *policySnapshot) walkRoleChain(
-	overrides map[string]compiledRole,
-	startID, bindingNodePath string,
-	realmSystem bool,
-	realmID string,
-	visit func(cr compiledRole) bool,
-) {
-	var (
-		visitedBuf [8]string
-		visitedN   int
-		visitedMap map[string]bool
-	)
-	curID := startID
-	for curID != "" {
-		if visitedN > 0 {
-			if visitedMap != nil {
-				if visitedMap[curID] {
-					break
-				}
-				visitedMap[curID] = true
-			} else {
-				seen := false
-				for i := range visitedN {
-					if visitedBuf[i] == curID {
-						seen = true
-						break
-					}
-				}
-				if seen {
-					break
-				}
-				if visitedN < len(visitedBuf) {
-					visitedBuf[visitedN] = curID
-					visitedN++
-				} else {
-					visitedMap = make(map[string]bool, len(visitedBuf)+4)
-					for _, id := range visitedBuf {
-						visitedMap[id] = true
-					}
-					visitedMap[curID] = true
-				}
-			}
-		} else {
-			visitedBuf[0] = curID
-			visitedN = 1
-		}
-
-		cr, ok := snap.roleByID(curID, overrides)
-		if !ok {
-			break
-		}
-		if cr.raw.SystemRealmOnly != realmSystem {
-			break
-		}
-		if cr.raw.RealmID != "" && cr.raw.RealmID != realmID {
-			break
-		}
-		if bindingNodePath != "" {
-			roleScope, rsOK := snap.scopesByID[cr.raw.ScopeID]
-			if !rsOK || !scope.IsWithinSubtree(bindingNodePath, roleScope.Path) {
-				break
-			}
-		}
-		if !visit(cr) {
-			return
-		}
-		curID = cr.raw.InheritsFrom
-	}
-}
-
-func evaluateRoleChain(
-	snap *policySnapshot,
-	overrides map[string]compiledRole,
-	startID, bindingNodePath string,
-	realmSystem bool,
-	realmID, perm string,
-	evalCtx *lazyEvalContext,
-	collectCondErrs bool,
-) roleEvalOutcome {
-	var out roleEvalOutcome
-	snap.walkRoleChain(overrides, startID, bindingNodePath, realmSystem, realmID, func(cr compiledRole) bool {
-		if cr.condErr != nil {
-			if collectCondErrs {
-				out.condErrs = append(out.condErrs, fmt.Sprintf("role %s: %v", cr.raw.ID, cr.condErr))
-			}
-			// Fail-closed on malformed DENY condition: never allow a broken condition to disable a DENY rule.
-			if cr.matchesDenyRule(perm) {
-				out.effect = authz.EffectDeny
-				out.roleID = cr.raw.ID
-				out.detailSuffix = " [fail-closed malformed condition]"
-				return false
-			}
-			return true
-		}
-		if cr.condition != nil {
-			if !cr.matchesAnyRule(perm) {
-				return true
-			}
-			condMatched, _ := cr.condition.Evaluate(evalCtx.get())
-			if !condMatched {
-				return true
-			}
-		}
-		for _, r := range cr.rules {
-			if !MatchPattern(r.pattern, perm) {
-				continue
-			}
-			if r.isDeny {
-				out.effect = authz.EffectDeny
-				out.roleID = cr.raw.ID
-				return false
-			}
-			if r.isAllow && out.effect == "" {
-				out.effect = authz.EffectAllow
-				out.roleID = cr.raw.ID
-			}
-		}
-		return true
-	})
-	return out
-}
-
-func buildEvalContext(account domainid.Account, node authz.ScopeNode, res *authz.ResourceRef, env map[string]string, now time.Time) EvalContext {
-	sub := maps.Clone(account.Attributes)
-	if sub == nil {
-		sub = make(map[string]string, 5)
-	}
-	sub["id"] = account.ID
-	sub["realm_id"] = account.RealmID
-	sub["kind"] = string(account.Kind)
-	sub["email"] = account.Email
-	sub["username"] = account.Username
-
-	sc := maps.Clone(node.Attributes)
-	if sc == nil {
-		sc = make(map[string]string, 5)
-	}
-	sc["id"] = node.ID
-	sc["kind"] = string(node.Kind)
-	sc["slug"] = node.Slug
-	sc["path"] = node.Path
-	sc["owner_id"] = node.OwnerID
-
-	var rc map[string]string
-	if res != nil {
-		if res.Attributes != nil {
-			rc = maps.Clone(res.Attributes)
-		} else {
-			rc = make(map[string]string, 3)
-		}
-		rc["type"] = res.Type
-		rc["id"] = res.ID
-		rc["owner_id"] = res.OwnerID
-	}
-
-	ev := maps.Clone(env)
-	return EvalContext{Subject: sub, Resource: rc, Scope: sc, Env: ev, Now: now}
 }
 
 func isTimeActive(now time.Time, startsAt, expiresAt *time.Time) bool {

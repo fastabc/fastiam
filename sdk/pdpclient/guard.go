@@ -49,7 +49,11 @@ func Guard(o GuardOptions) (func(http.Handler) http.Handler, error) {
 		return nil, ErrInvalid
 	}
 	if o.Timeout == 0 {
-		o.Timeout = 50 * time.Millisecond
+		if o.Mode == ModeEnforce {
+			o.Timeout = 2 * time.Second
+		} else {
+			o.Timeout = 50 * time.Millisecond
+		}
 	}
 	header := strings.TrimSpace(o.DecisionHeader)
 	if header == "" {
@@ -165,7 +169,7 @@ func query(o GuardOptions, r *http.Request) (*pb.CheckRequest, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	if !valid(tok, q) {
+	if !valid(q) {
 		return nil, "", ErrInvalid
 	}
 	return q, tok, nil

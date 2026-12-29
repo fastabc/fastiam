@@ -241,8 +241,8 @@ func (b backend) checkMigrations(t *testing.T) {
 	for _, name := range []string{"_iam_migrations", "_app_migrations"} {
 		var versions []int
 		must(t, base.DB().WithContext(ctx).Raw("SELECT version FROM "+table(name)+" ORDER BY version").Scan(&versions).Error)
-		if !slices.Equal(versions, []int{1, 2, 3}) {
-			t.Fatalf("migration checkpoint set %s = %v, expected [1 2 3]", name, versions)
+		if !slices.Equal(versions, []int{1, 2, 3, 4}) {
+			t.Fatalf("migration checkpoint set %s = %v, expected [1 2 3 4]", name, versions)
 		}
 	}
 	var want []string

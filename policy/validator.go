@@ -52,7 +52,23 @@ func ValidateRoleInheritance(ctx context.Context, tx storage.Store, candidate au
 	if err != nil {
 		return err
 	}
+	return validateRoleInheritanceWithMap(ctx, tx, candidate, roles, candScope, map[string]authz.ScopeNode{candScope.ID: candScope})
+}
 
+func validateRoleInheritanceWithMap(
+	ctx context.Context,
+	tx storage.Store,
+	candidate authz.PolicyRole,
+	roles map[string]authz.PolicyRole,
+	candScope authz.ScopeNode,
+	scopeCache map[string]authz.ScopeNode,
+) error {
+	if candidate.InheritsFrom == "" {
+		return nil
+	}
+	if candidate.InheritsFrom == candidate.ID {
+		return ErrRoleCycle
+	}
 	visited := map[string]bool{candidate.ID: true}
 	cur := candidate.InheritsFrom
 	for cur != "" {
@@ -67,9 +83,14 @@ func ValidateRoleInheritance(ctx context.Context, tx storage.Store, candidate au
 		if next.SystemRealmOnly != candidate.SystemRealmOnly || (next.RealmID != "" && next.RealmID != candidate.RealmID) {
 			return ErrRealmMismatch
 		}
-		parentScope, err := tx.GetScopeNode(ctx, next.ScopeID)
-		if err != nil {
-			return err
+		parentScope, cached := scopeCache[next.ScopeID]
+		if !cached {
+			var err error
+			parentScope, err = tx.GetScopeNode(ctx, next.ScopeID)
+			if err != nil {
+				return err
+			}
+			scopeCache[next.ScopeID] = parentScope
 		}
 		if !scope.IsWithinSubtree(candScope.Path, parentScope.Path) {
 			return ErrOutsideRoleScope
@@ -126,12 +147,26 @@ func (e *Engine) ValidateRoleWrite(
 	if err := e.registry.ValidateRoleForRealm(candidate); err != nil {
 		return err
 	}
-	if err := ValidateRoleInheritance(ctx, tx, candidate); err != nil {
-		return err
-	}
-	allowPatterns, err := collectCandidateAllowPatterns(ctx, tx, candidate)
+	allRoles, err := tx.ListRoles(ctx, storage.RoleFilter{})
 	if err != nil {
 		return err
+	}
+	roles := make(map[string]authz.PolicyRole, len(allRoles)+1)
+	for _, r := range allRoles {
+		roles[r.ID] = r
+	}
+	roles[candidate.ID] = candidate
+	scopeCache := map[string]authz.ScopeNode{roleScope.ID: roleScope}
+	if err := validateRoleInheritanceWithMap(ctx, tx, candidate, roles, roleScope, scopeCache); err != nil {
+		return err
+	}
+	allowPatterns := collectCandidateAllowPatternsFromMap(candidate, roles)
+	if !candidate.SystemRealmOnly {
+		for _, pat := range allowPatterns {
+			if e.registry.IsPlatformReserved(pat) {
+				return domain.ErrPlatformReservedPermission
+			}
+		}
 	}
 	if candidate.RealmID != "" {
 		rm, err := tx.GetRealm(ctx, candidate.RealmID)
@@ -153,7 +188,7 @@ func (e *Engine) ValidateRoleWrite(
 		}
 		if !rm.System {
 			for _, pat := range allowPatterns {
-				if e.registry.IsPlatformReserved(pat) || !PatternCoversAny(rm.Boundary, pat) {
+				if !PatternCoversAny(rm.Boundary, pat) {
 					return domain.ErrPlatformReservedPermission
 				}
 			}
@@ -376,8 +411,16 @@ func (e *Engine) actorCoversWildcard(
 	if !ok || !scope.IsWithinSubtree(targetNode.Path, realmRoot.Path) {
 		return fmt.Errorf("%w: scope %q outside actor realm root", ErrPrivilegeEscalation, scopeID)
 	}
-	if !PatternCoversAny(realmObj.Boundary, targetPattern) {
-		return fmt.Errorf("%w: actor realm boundary does not cover %s", ErrPrivilegeEscalation, targetPattern)
+	if !realmObj.System {
+		if err := snap.realmBoundaryErr[realmObj.ID]; err != nil {
+			return fmt.Errorf("%w: actor realm boundary invalid: %v", ErrPrivilegeEscalation, err)
+		}
+		if domain.IsPlatformReservedWith(targetPattern, snap.reservedResourcePrefixes) {
+			return fmt.Errorf("%w: pattern %q touches platform-reserved namespace", ErrPrivilegeEscalation, targetPattern)
+		}
+		if !PatternCoversAny(realmObj.Boundary, targetPattern) {
+			return fmt.Errorf("%w: actor realm boundary does not cover %s", ErrPrivilegeEscalation, targetPattern)
+		}
 	}
 	if actor.CredentialKind == domainid.AuthenticatedClientCredentials &&
 		(actor.Ceiling == nil || !actor.Ceiling.ExactScope) {
@@ -438,8 +481,7 @@ func (e *Engine) actorCoversWildcard(
 					return true
 				}
 				if cr.condition != nil {
-					matched, _ := cr.condition.Evaluate(evalCtx.get())
-					if !matched {
+					if !cr.condition.matches(evalCtx.get()) {
 						return true
 					}
 				}
@@ -478,7 +520,10 @@ func collectCandidateAllowPatterns(ctx context.Context, tx storage.PolicyStore, 
 		roles[r.ID] = r
 	}
 	roles[candidate.ID] = candidate
+	return collectCandidateAllowPatternsFromMap(candidate, roles), nil
+}
 
+func collectCandidateAllowPatternsFromMap(candidate authz.PolicyRole, roles map[string]authz.PolicyRole) []string {
 	visited := map[string]bool{}
 	seen := map[string]bool{}
 	var out []string
@@ -498,5 +543,5 @@ func collectCandidateAllowPatterns(ctx context.Context, tx storage.PolicyStore, 
 		cur = r.InheritsFrom
 	}
 	slices.Sort(out)
-	return out, nil
+	return out
 }

@@ -32,6 +32,32 @@ func checkParityMatrix(t *testing.T, newStore func(t *testing.T) store.Store) {
 			if err := snap.AppendAudit(ctx, domainaudit.Event{ID: "snapshot-write", RealmID: "app", OccurredAt: time.Now().UTC()}); !errors.Is(err, store.ErrReadOnlySnapshot) {
 				t.Errorf("AppendAudit in snapshot = %v, want ErrReadOnlySnapshot", err)
 			}
+			// F08: empty-table Prune* and empty-arg Revoke* must fail with ErrReadOnlySnapshot.
+			past := time.Now().UTC().Add(-time.Hour)
+			if _, err := snap.PruneAudits(ctx, past); !errors.Is(err, store.ErrReadOnlySnapshot) {
+				t.Errorf("PruneAudits in snapshot = %v, want ErrReadOnlySnapshot", err)
+			}
+			if _, err := snap.PruneLoginEvents(ctx, past); !errors.Is(err, store.ErrReadOnlySnapshot) {
+				t.Errorf("PruneLoginEvents in snapshot = %v, want ErrReadOnlySnapshot", err)
+			}
+			if err := snap.PruneExpiredSessions(ctx, past); !errors.Is(err, store.ErrReadOnlySnapshot) {
+				t.Errorf("PruneExpiredSessions in snapshot = %v, want ErrReadOnlySnapshot", err)
+			}
+			if _, err := snap.PruneExpiredAuthTokens(ctx, past); !errors.Is(err, store.ErrReadOnlySnapshot) {
+				t.Errorf("PruneExpiredAuthTokens in snapshot = %v, want ErrReadOnlySnapshot", err)
+			}
+			if _, err := snap.PruneExpiredInvitations(ctx, past); !errors.Is(err, store.ErrReadOnlySnapshot) {
+				t.Errorf("PruneExpiredInvitations in snapshot = %v, want ErrReadOnlySnapshot", err)
+			}
+			if _, err := snap.RevokePendingAccountInvitations(ctx, "app", "", "", past); !errors.Is(err, store.ErrReadOnlySnapshot) {
+				t.Errorf("RevokePendingAccountInvitations in snapshot = %v, want ErrReadOnlySnapshot", err)
+			}
+			if err := snap.CreateRealm(ctx, domainid.Realm{ID: "app", Name: "Dup"}); !errors.Is(err, store.ErrReadOnlySnapshot) {
+				t.Errorf("CreateRealm in snapshot = %v, want ErrReadOnlySnapshot", err)
+			}
+			if err := snap.DeleteRole(ctx, "missing-role"); !errors.Is(err, store.ErrReadOnlySnapshot) {
+				t.Errorf("DeleteRole in snapshot = %v, want ErrReadOnlySnapshot", err)
+			}
 			return nil
 		}
 		must(t, st.WithSnapshot(ctx, check))
@@ -325,6 +351,110 @@ func checkParityMatrix(t *testing.T, newStore func(t *testing.T) store.Store) {
 		}
 		if lp, err := st.PageLoginEvents(ctx, store.LoginEventFilter{RealmID: "app", Until: &tExact, Limit: 10}); err != nil || lp.Total != 1 {
 			t.Fatalf("PageLoginEvents inclusive Until = %+v err=%v", lp, err)
+		}
+	})
+
+	t.Run("F08ImmutableRoleCredentialUniqueAndMoveSoftDeleted", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		seedAccount(t, st)
+		now := time.Now().UTC().Truncate(time.Millisecond)
+
+		// UpsertRole must reject changing immutable RealmID/ScopeID/BuiltIn/SystemRealmOnly.
+		must(t, st.UpsertRole(ctx, authz.PolicyRole{
+			ID: "r_imm", RealmID: "app", ScopeID: authz.RootScopeID, Name: "Orig",
+			Rules: map[string]authz.Effect{"app:doc.read": authz.EffectAllow}, CreatedAt: now, UpdatedAt: now,
+		}))
+		for _, mut := range []authz.PolicyRole{
+			{ID: "r_imm", RealmID: "other", ScopeID: authz.RootScopeID, Name: "CrossRealm"},
+			{ID: "r_imm", RealmID: "app", ScopeID: "other_scope", Name: "ChangeScope"},
+			{ID: "r_imm", RealmID: "app", ScopeID: authz.RootScopeID, BuiltIn: true, Name: "FlipBuiltIn"},
+			{ID: "r_imm", RealmID: "app", ScopeID: authz.RootScopeID, SystemRealmOnly: true, Name: "FlipSys"},
+		} {
+			if err := st.UpsertRole(ctx, mut); !errors.Is(err, domain.ErrConflict) {
+				t.Errorf("UpsertRole immutable change %+v = %v, want ErrConflict", mut, err)
+			}
+		}
+
+		// UpsertCredential & UpdateCredential must enforce (Type, SecretHash) uniqueness.
+		must(t, st.CreateCredential(ctx, domainid.Credential{ID: "c_a", RealmID: "app", AccountID: "alice", Type: domainid.CredentialTypePAT, SecretHash: "dup_hash_1", CreatedAt: now}))
+		must(t, st.CreateCredential(ctx, domainid.Credential{ID: "c_b", RealmID: "app", AccountID: "alice", Type: domainid.CredentialTypePAT, SecretHash: "uniq_hash_2", CreatedAt: now}))
+		if err := st.UpsertCredential(ctx, domainid.Credential{ID: "c_c", RealmID: "app", AccountID: "alice", Type: domainid.CredentialTypePAT, SecretHash: "dup_hash_1", CreatedAt: now}); !errors.Is(err, domain.ErrConflict) {
+			t.Errorf("UpsertCredential duplicate token hash = %v, want ErrConflict", err)
+		}
+		if err := st.UpdateCredential(ctx, domainid.Credential{ID: "c_b", RealmID: "app", AccountID: "alice", Type: domainid.CredentialTypePAT, SecretHash: "dup_hash_1"}); !errors.Is(err, domain.ErrConflict) {
+			t.Errorf("UpdateCredential duplicate token hash = %v, want ErrConflict", err)
+		}
+
+		// MoveScopeSubtree must update soft-deleted descendants' path and depth.
+		must(t, st.CreateScopeNode(ctx, authz.ScopeNode{ID: "mv_a", ParentID: authz.RootScopeID, Kind: "org", Slug: "mv-a", Name: "A", CreatedAt: now}))
+		must(t, st.CreateScopeNode(ctx, authz.ScopeNode{ID: "mv_c", ParentID: authz.RootScopeID, Kind: "org", Slug: "mv-c", Name: "C", CreatedAt: now}))
+		must(t, st.CreateScopeNode(ctx, authz.ScopeNode{ID: "mv_b", ParentID: "mv_a", Kind: "project", Slug: "mv-b", Name: "B", CreatedAt: now}))
+		must(t, st.SoftDeleteScopeNode(ctx, "mv_b"))
+		must(t, st.MoveScopeSubtree(ctx, "mv_a", "mv_c"))
+		must(t, st.RestoreScopeNode(ctx, "mv_b"))
+		gotB, err := st.GetScopeNode(ctx, "mv_b")
+		must(t, err)
+		if gotB.Path != "/root/mv_c/mv_a/mv_b" || gotB.Depth != 3 {
+			t.Fatalf("restored soft-deleted child after parent move: path=%q depth=%d", gotB.Path, gotB.Depth)
+		}
+		sub, err := st.ListScopeNodes(ctx, store.ScopeFilter{RootPath: "/root/mv_c"})
+		must(t, err)
+		if len(sub) != 3 {
+			t.Fatalf("ListScopeNodes(/root/mv_c) len=%d, want 3", len(sub))
+		}
+	})
+
+	t.Run("F12SearchTrimExplicitExpiredAndDupScopes", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		seedAccount(t, st)
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		must(t, st.AppendAudit(ctx, domainaudit.Event{ID: "trim_a", RealmID: "app", Action: "iam.trimtest", OccurredAt: now}))
+		ap, err := st.PageAudits(ctx, store.AuditEventFilter{RealmID: "app", Search: "  trimtest  "})
+		must(t, err)
+		if ap.Total != 1 {
+			t.Fatalf("PageAudits trimmed search total=%d, want 1", ap.Total)
+		}
+		must(t, st.CreateInvitation(ctx, domainid.Invitation{
+			ID: "inv_exp_explicit", RealmID: "app", ScopeID: authz.RootScopeID, Email: "e@example.test",
+			TokenHash: "th_exp_explicit", InvitedBy: "alice", MaxUses: 1,
+			Status: domainid.InvitationExpired, IssuedAt: now, ExpiresAt: now.Add(time.Hour),
+		}))
+		ip, err := st.PageInvitations(ctx, store.InvitationFilter{RealmID: "app", Status: domainid.InvitationExpired, Limit: 10}, now)
+		must(t, err)
+		if ip.Total != 1 || ip.Items[0].ID != "inv_exp_explicit" {
+			t.Fatalf("PageInvitations(InvitationExpired) = %+v, want inv_exp_explicit", ip.Items)
+		}
+		must(t, st.UpsertRole(ctx, authz.PolicyRole{
+			ID: "r_dup_sc", RealmID: "app", ScopeID: authz.RootScopeID, Name: "DupScopeRole",
+			Rules: map[string]authz.Effect{"app:doc.read": authz.EffectAllow}, CreatedAt: now, UpdatedAt: now,
+		}))
+		must(t, st.CreateBinding(ctx, authz.PolicyBinding{
+			ID: "b_dup_sc", RealmID: "app", ScopeID: authz.RootScopeID,
+			SubjectType: authz.SubjectTypeAccount, SubjectID: "alice", RoleID: "r_dup_sc", CreatedAt: now,
+		}))
+		bs, err := st.ListBindingsByScopes(ctx, "app", []string{authz.RootScopeID, authz.RootScopeID})
+		must(t, err)
+		if len(bs) != 1 {
+			t.Fatalf("ListBindingsByScopes dup scopes len=%d, want 1", len(bs))
+		}
+		// Nested WithPolicyFence + WithPolicyTx must bump PolicyVersion exactly once.
+		v0, err := st.PolicyVersion(ctx)
+		must(t, err)
+		rev, err := st.WithPolicyFence(ctx, func(tx store.Store) error {
+			innerRev, err := tx.WithPolicyTx(ctx, func(store.Store) error { return nil })
+			if err != nil {
+				return err
+			}
+			if innerRev != v0+1 {
+				t.Errorf("inner WithPolicyTx rev=%d, want %d", innerRev, v0+1)
+			}
+			return nil
+		})
+		must(t, err)
+		v1, err := st.PolicyVersion(ctx)
+		must(t, err)
+		if rev != v0+1 || v1 != v0+1 {
+			t.Fatalf("nested WithPolicyFence double-bumped: v0=%d rev=%d v1=%d", v0, rev, v1)
 		}
 	})
 }

@@ -10,16 +10,19 @@ import (
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
-func (st *State) UpsertRole(r authz.PolicyRole) {
+func (st *State) UpsertRole(r authz.PolicyRole) error {
 	now := time.Now().UTC()
 	if existing, ok := st.Roles[r.ID]; ok {
+		if existing.RealmID != r.RealmID ||
+			existing.ScopeID != r.ScopeID ||
+			existing.SystemRealmOnly != r.SystemRealmOnly ||
+			existing.BuiltIn != r.BuiltIn {
+			return domain.ErrConflict
+		}
 		r.CreatedAt = existing.CreatedAt
-		r.RealmID = existing.RealmID
-		r.ScopeID = existing.ScopeID
-		r.SystemRealmOnly = existing.SystemRealmOnly
-		r.BuiltIn = existing.BuiltIn
 	} else if r.CreatedAt.IsZero() {
 		r.CreatedAt = now
 	}
@@ -32,6 +35,7 @@ func (st *State) UpsertRole(r authz.PolicyRole) {
 	st.cowRoles()
 	st.Roles[r.ID] = r.Clone()
 	st.emit("roles", r.ID, false)
+	return nil
 }
 
 func (st *State) GetRole(id string) (authz.PolicyRole, error) {
@@ -141,7 +145,7 @@ func (st *State) ListAllBindings() []authz.PolicyBinding {
 	return out
 }
 
-func (st *State) PageBindings(f store.BindingFilter) domain.Page[authz.PolicyBinding] {
+func (st *State) PageBindings(f store.BindingFilter) pagex.Page[authz.PolicyBinding] {
 	var list []authz.PolicyBinding
 	for _, b := range st.Bindings {
 		if f.RealmID != "" && b.RealmID != f.RealmID {
@@ -166,7 +170,7 @@ func (st *State) PageBindings(f store.BindingFilter) domain.Page[authz.PolicyBin
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
 	items, total := SlicePage(list, f.Limit, f.Offset)
-	p := domain.NewPage(items)
+	p := pagex.NewPage(items)
 	p.Total = total
 	p.Limit = f.Limit
 	p.Offset = max(0, f.Offset)
@@ -223,7 +227,7 @@ func (st *State) ListGrantsForResource(realmID, scopeID, resourceType, resourceI
 	return out
 }
 
-func (st *State) PageGrants(f store.GrantFilter) domain.Page[authz.ResourceGrant] {
+func (st *State) PageGrants(f store.GrantFilter) pagex.Page[authz.ResourceGrant] {
 	var list []authz.ResourceGrant
 	for _, g := range st.Grants {
 		if f.RealmID != "" && g.RealmID != f.RealmID {
@@ -254,7 +258,7 @@ func (st *State) PageGrants(f store.GrantFilter) domain.Page[authz.ResourceGrant
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
 	items, total := SlicePage(list, f.Limit, f.Offset)
-	p := domain.NewPage(items)
+	p := pagex.NewPage(items)
 	p.Total = total
 	p.Limit = f.Limit
 	p.Offset = max(0, f.Offset)

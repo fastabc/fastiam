@@ -4,10 +4,10 @@ import (
 	"context"
 	"time"
 
-	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	"github.com/fastabc/fastiam/domain/authz"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 // --- ScopeStore ---
@@ -97,7 +97,9 @@ func (t *kvTx) UpsertRole(ctx context.Context, r authz.PolicyRole) error {
 	if err := t.writeCheck(ctx); err != nil {
 		return err
 	}
-	t.st.UpsertRole(r)
+	if err := t.st.UpsertRole(r); err != nil {
+		return err
+	}
 	t.markDirty()
 	return nil
 }
@@ -151,9 +153,9 @@ func (t *kvTx) ListAllBindings(ctx context.Context) ([]authz.PolicyBinding, erro
 	}
 	return t.st.ListAllBindings(), nil
 }
-func (t *kvTx) PageBindings(ctx context.Context, f store.BindingFilter) (domain.Page[authz.PolicyBinding], error) {
+func (t *kvTx) PageBindings(ctx context.Context, f store.BindingFilter) (pagex.Page[authz.PolicyBinding], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[authz.PolicyBinding]{}, err
+		return pagex.Page[authz.PolicyBinding]{}, err
 	}
 	return t.st.PageBindings(f), nil
 }
@@ -189,9 +191,9 @@ func (t *kvTx) ListGrantsForResource(ctx context.Context, r, sc, rt, rid string)
 	}
 	return t.st.ListGrantsForResource(r, sc, rt, rid), nil
 }
-func (t *kvTx) PageGrants(ctx context.Context, f store.GrantFilter) (domain.Page[authz.ResourceGrant], error) {
+func (t *kvTx) PageGrants(ctx context.Context, f store.GrantFilter) (pagex.Page[authz.ResourceGrant], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[authz.ResourceGrant]{}, err
+		return pagex.Page[authz.ResourceGrant]{}, err
 	}
 	return t.st.PageGrants(f), nil
 }
@@ -214,9 +216,9 @@ func (t *kvTx) AppendAudit(ctx context.Context, ev domainaudit.Event) error {
 	}
 	return t.st.AppendAudit(ev)
 }
-func (t *kvTx) PageAudits(ctx context.Context, f store.AuditEventFilter) (domain.Page[domainaudit.Event], error) {
+func (t *kvTx) PageAudits(ctx context.Context, f store.AuditEventFilter) (pagex.Page[domainaudit.Event], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[domainaudit.Event]{}, err
+		return pagex.Page[domainaudit.Event]{}, err
 	}
 	return t.st.PageAudits(f), nil
 }
@@ -232,9 +234,9 @@ func (t *kvTx) AppendLoginEvent(ctx context.Context, ev domainaudit.LoginEvent) 
 	}
 	return t.st.AppendLoginEvent(ev)
 }
-func (t *kvTx) PageLoginEvents(ctx context.Context, f store.LoginEventFilter) (domain.Page[domainaudit.LoginEvent], error) {
+func (t *kvTx) PageLoginEvents(ctx context.Context, f store.LoginEventFilter) (pagex.Page[domainaudit.LoginEvent], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[domainaudit.LoginEvent]{}, err
+		return pagex.Page[domainaudit.LoginEvent]{}, err
 	}
 	return t.st.PageLoginEvents(f), nil
 }

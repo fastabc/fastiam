@@ -21,6 +21,31 @@ type OIDCDiscovery struct {
 	JWKSURI               string `json:"jwks_uri"`
 }
 
+const maxMetadataCacheEntries = 256
+
+func pruneMetadataCache[V any](m map[string]V, now time.Time, expiresAt func(V) time.Time) {
+	if len(m) < maxMetadataCacheEntries {
+		return
+	}
+	for k, v := range m {
+		if !now.Before(expiresAt(v)) {
+			delete(m, k)
+		}
+	}
+	for len(m) >= maxMetadataCacheEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, v := range m {
+			t := expiresAt(v)
+			if first || t.Before(oldestTime) {
+				oldestKey, oldestTime, first = k, t, false
+			}
+		}
+		delete(m, oldestKey)
+	}
+}
+
 type cachedDiscovery struct {
 	doc       OIDCDiscovery
 	expiresAt time.Time
@@ -84,7 +109,9 @@ func (c *Client) DiscoverOIDC(ctx context.Context, issuerURL string) (OIDCDiscov
 			if c.discoveryCache == nil {
 				c.discoveryCache = make(map[string]cachedDiscovery)
 			}
-			c.discoveryCache[rawIss] = cachedDiscovery{doc: doc, expiresAt: c.now().UTC().Add(ttl)}
+			exp := c.now().UTC()
+			pruneMetadataCache(c.discoveryCache, exp, func(v cachedDiscovery) time.Time { return v.expiresAt })
+			c.discoveryCache[rawIss] = cachedDiscovery{doc: doc, expiresAt: exp.Add(ttl)}
 		}
 		c.discoveryMu.Unlock()
 		return doc, nil

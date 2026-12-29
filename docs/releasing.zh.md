@@ -1,6 +1,6 @@
 # FastIAM 发版流程
 
-FastIAM 有 7 个可发布的 Go 模块；内部集成测试模块不打标签。
+FastIAM 有 8 个可发布的 Go 模块；内部集成测试模块不打标签。
 只读清单校验、独立候选/公开消费者验证、API 兼容性检查及发版预览统一通过
 `fastrelease` 与 [tools/release-policy.json](../tools/release-policy.json)
 执行（参见 [tools/README.md](../tools/README.md)）。门禁使用 **FastRelease v0.1.5**。两份 CI 工作流都用完整提交 SHA 锁定安装器 Action，并独立固定对应平台归档的 SHA-256。本地把该版本加入 `PATH`，或给 Make 传 `FASTRELEASE=/绝对路径/fastrelease`。
@@ -19,12 +19,12 @@ make fastrelease-check fastrelease-plan fastrelease-status
 ```
 
 FastRelease 读取已提交的源码。最后一次修改完成后，需在签名候选提交上重跑发版门禁，
-并核对同一 SHA 的 CI。先确认根模块依赖已发布的 FastKit v0.3.5。第一批仅对根和协议模块
-执行严格检查。五个依赖模块须保留真实的 v0.3.1 引用，直到各自的 v0.3.5 上游发布。
+并核对同一 SHA 的 CI。先确认根模块依赖已发布的 FastKit v0.3.7。第一批仅对根和协议模块
+执行严格检查。六个依赖模块须保留真实的 v0.3.5 引用，直到各自的 v0.3.7 上游发布。
 
 ```sh
-make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.5
-make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=api/gen/authzv1 VERSION=v0.3.5
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.7
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=api/gen/authzv1 VERSION=v0.3.7
 ```
 
 按 `make module-matrix` 输出的各 SDK 最低 Go 版本（目前为 Go 1.25.0、Go 1.26.0），先预热外部缓存再执行离线独立消费者验收。如需携带经公开 SumDB 认证的外部依赖证据，将证据文件保存在私有临时目录，并将可信 `prefetch` 报告中的 `evidence_sha256` 传给同提交、同策略、同版本、同目标、同 Go 工具链的离线 `candidate`：
@@ -46,10 +46,10 @@ unset FASTRELEASE_EVIDENCE
 使用 Go 1.26+（CI 独立并行作业使用 Go 1.27.5 无损全量模式）执行公开 API 兼容性检查：
 
 ```sh
-make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.1 FASTRELEASE_API_VERSION=v0.3.5 FASTRELEASE_API_GO=/path/to/go1.27.5
+make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.5 FASTRELEASE_API_VERSION=v0.3.7 FASTRELEASE_API_GO=/path/to/go1.27.5
 ```
 
-**API 基线切换：** 七个标签全部发布后，v0.3.5 才是后续版本的 API 基线。本次候选不与自身比较，而是对比完整的 v0.3.1 发布集合。消费者将 `Runtime.IAM` 改为 `Runtime.Identity`。仅接受[逐项审定的根模块差异](../tools/reviewed_api.py)；六个子模块的公开 API 必须不变。门禁绑定各模块、历史提交及候选 SHA，保留 FastRelease 原始 JSON；增删未审定差异、漏测模块或工具异常均拒绝。本次不允许 `--base none`、部分目标或 `API_SKIP_PIN_ONLY=1`。后续版本恢复 FastRelease 原生判定。
+**API 基线切换：** 八个标签全部发布后，v0.3.7 才是后续版本的 API 基线。本次候选对比完整的 v0.3.5 发布集合，并新增 `authkit/geo` SDK 模块。仅接受[逐项审定的 v0.3.5 -> v0.3.7 差异](../tools/reviewed_api.py)（审定死代码与重复入口移除，不保留 `Deprecated` 垫片；保留 `policy.ResourceConstraint.Discoverable` 与 `(*kv.Store).WatchRevisions`）。门禁绑定各模块、历史提交及候选 SHA，保留 FastRelease 原始 JSON；增删未审定差异、漏测模块或工具异常均拒绝。本次不允许 `--base none`、部分目标或 `API_SKIP_PIN_ONLY=1`。后续版本恢复 FastRelease 原生判定。
 
 维护 CHANGELOG 唯一的 `## [vX.Y.Z]` 版本节，发版说明包含 Go 字段迁移与
 [KV 写入进程切换要求](object-store.md)。核对原生 Linux、macOS、Windows 测试矩阵，
@@ -66,7 +66,7 @@ FastIAM 按模块依赖 DAG 分阶段发版（不声明 `same_commit`），因�
 2. 确认上游版本真实可下载后，更新依赖模块 go.mod，使用实际版本执行 tidy。
    发布 SDK 的清单不允许本地 replace；内部测试专用 fixture 保留其有意设置的
    本地替换。重新验收并签名提交。
-3. 再发布 `hasher/argon2`、`coord/redis`、`store/gorm`、
+3. 再发布 `hasher/argon2`、`coord/redis`、`store/gorm`、`authkit/geo`、
    `sdk/pdpclient` 与 `pdp/grpcpdp` 的目录前缀标签。
    实际模块清单、依赖闭包及分批顺序以 `fastrelease plan` 为准。
 
@@ -75,20 +75,20 @@ FastIAM 按模块依赖 DAG 分阶段发版（不声明 `same_commit`），因�
 通过公开 Go Proxy/SumDB 与直连源码验证实际已发布归档。临时候选归档的校验和
 不能写入提交。准备卫星模块时保持根归档不变，严禁重打根标签。
 
-v0.3.5 实际 DAG 按 2+3+2 分三批推送：根 + wire；Redis + Argon2 + gRPC
-服务端；PDP 客户端 + GORM。后两批同属一个依赖层；每批最多三个标签，并须等
+v0.3.7 实际 DAG 按 2+3+3 分三批推送：根 + wire；Redis + Argon2 + gRPC
+服务端；PDP 客户端 + GORM + Geo。后两批同属一个依赖层；每批最多三个标签，并须等
 对应冻结候选与 CI 验收通过后才推送。
 
 因此标签落在两个签名提交上。第一个提交包含全部源码、文档及根/协议模块清单，卫星模块仍引用
-v0.3.1，只打 `v0.3.5` 与 `api/gen/authzv1/v0.3.5`。两者公开可用后，第二个提交只修改五个卫星模块的
-清单，改为引用已发布的 v0.3.5 上游（FastKit 随之升到 v0.3.5）并写入真实校验和。第二、三批标签打在第二个提交上。
+v0.3.5，只打 `v0.3.7` 与 `api/gen/authzv1/v0.3.7`。两者公开可用后，第二个提交只修改六个卫星模块的
+清单，改为引用已发布的 v0.3.7 上游（FastKit 随之升到 v0.3.7）并写入真实校验和。第二、三批标签打在第二个提交上。
 
 以根模块为例，执行严格检查和只读状态预览：
 
 ```sh
-make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.5
+make fastrelease-check RELEASE_CHECK=1 RELEASE_TARGET=. VERSION=v0.3.7
 fastrelease status --repo . --policy-path tools/release-policy.json \
-  --version v0.3.5 --target . --remote-readback
+  --version v0.3.7 --target . --remote-readback
 ```
 
 如果 Git 将 GitHub 地址重写为本机 SSH 别名，预览时增加 `--ssh-config "$HOME/.ssh/config"`。
@@ -103,12 +103,12 @@ fastrelease status --repo . --policy-path tools/release-policy.json \
 不得删除或移动公开标签来重触发 CI。发布后验证真实独立消费者：
 
 ```sh
-make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.5 GO=/path/to/go1.25.0
+make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.7 GO=/path/to/go1.25.0
 ```
 
 子模块将目标 `.` 替换为相应目录，工具链使用该标签声明的 Go 最低版本。全部标签存在后，执行
-`make fastrelease-check PUBLISHED=1 VERSION=v0.3.5`，再分别使用 Go 1.25.0 和 1.26.0 运行
-`make fastrelease-verify VERSION=v0.3.5 GO=/path/to/go<floor>`，按工具链覆盖所有 SDK，
+`make fastrelease-check PUBLISHED=1 VERSION=v0.3.7`，再分别使用 Go 1.25.0 和 1.26.0 运行
+`make fastrelease-verify VERSION=v0.3.7 GO=/path/to/go<floor>`，按工具链覆盖所有 SDK，
 逐个验证准确的标签依赖闭包、祖先关系、标签内测试 fixture、公开代理独立消费及直连源码校验和一致性。
 
 对于 `v0.2.0` 这类早于策略文件的旧标签，在已审核的检出版本中执行上述两条 Make 命令时增加 `FASTRELEASE_POLICY_REF=HEAD`。只借用策略，模块源码与独立消费者 fixture 仍来自原标签。手动运行 **Verify SDK Tags** 时，仅在旧标签缺少策略文件时才这样处理，不需要重打旧标签。
@@ -124,7 +124,7 @@ make fastrelease-verify RELEASE_TARGET=. VERSION=v0.3.5 GO=/path/to/go1.25.0
 
 ```sh
 fastrelease publish --repo . --policy-path tools/release-policy.json \
-  --version v0.3.5 --remote-readback
+  --version v0.3.7 --remote-readback
 ```
 
 只有全部目标标签、真实消费者及准确标签 CI 均验证通过后，再创建 Release。

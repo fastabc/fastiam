@@ -48,24 +48,26 @@ vocabulary. The host owns business objects and resource relationships.
 
 ## Getting started
 
-FastIAM v0.3.5 uses FastKit v0.3.5. Root and GORM require Go 1.25.0. The
-wire, Redis, Argon2, gRPC server and PDP client modules require Go 1.26.0.
+FastIAM v0.3.7 uses FastKit v0.3.7. Root and GORM require Go 1.25.0. The
+wire, Redis, Argon2, gRPC server, PDP client and Geo modules require Go 1.26.0.
 
 ```sh
-go get github.com/fastabc/fastiam@v0.3.5
+go get github.com/fastabc/fastiam@v0.3.7
 ```
 
 Optional modules use the same version independently, for example
-`go get github.com/fastabc/fastiam/store/gorm@v0.3.5`. Tags are published in
+`go get github.com/fastabc/fastiam/store/gorm@v0.3.7` or
+`go get github.com/fastabc/fastiam/authkit/geo@v0.3.7`. Tags are published in
 dependency order; check the [published tags](https://github.com/fastabc/fastiam/tags)
 for each module before installing it.
 
-**Upgrading from v0.3.1:** replace `rt.IAM` with `rt.Identity` and
-`kv.NewStore` with `kv.Open`. KV users must stop all older writers for the
-namespace before starting v0.3.5, because the first write initializes a
-[shared transaction generation](docs/object-store.md). SQL databases still on
-v0.1.x must first migrate with v0.3.1. See the
-[v0.3.5 changelog](CHANGELOG.md#v035).
+**Upgrading from v0.3.5:** `v0.3.7` establishes a clean API baseline (no
+`Deprecated` shims). Replace `domain.Page`/`domain.NewPage` with
+`fastkit/pagex`, `domain.NormalizeIP` with `fastkit/netx.ParseRemoteAddr`,
+`middleware.NormalizeAuthority` with `fastkit/netx.ParseAuthority`, and
+`middleware.CSRF` with `middleware.NewCSRF`. See the
+[v0.3.7 changelog](CHANGELOG.md#v037) for the complete removal list and
+`authkit/geo` / `bbolt` additions.
 
 ### Embed a single realm
 
@@ -230,9 +232,9 @@ are unavailable).
 
 - **Memory:** local development or ephemeral tests.
 - **KV:** host-supplied `kv.Backend`, using `kv.Open` with a validated
-  namespace. The synchronous in-process memory backend can reuse its local mirror;
-  external backends consult authority even for ordinary reads.
-  Authentication-critical reads, snapshots and transaction/fence checks
+  namespace. All reads consult authority (with `KeysOnly: true` version-only
+  validation on cache hits for `ObjectStoreBackend` to skip payload copies and
+  decryption). Authentication-critical reads, snapshots and transaction/fence checks
   never use an asynchronous mirror for authorization. Commits use
   atomic compare-and-set (CAS) on affected keys and a namespace-wide transaction
   generation, plus the policy revision where applicable. The transaction
@@ -240,7 +242,7 @@ are unavailable).
   conflating storage writes with policy changes. A distributed backend must supply authoritative reads,
   consistent List snapshots and atomic key-set CAS; Watch notifications alone
   do not establish current authorization.
-- **FastKit object store:** [attach a memory, file or etcd store](docs/object-store.md) using an explicit physical namespace. Shared storage alone does not share one-time proofs across replicas.
+- **FastKit object store:** [attach a memory, file, bbolt or etcd store](docs/object-store.md) using an explicit physical namespace. Shared storage alone does not share one-time proofs across replicas.
 - **SQL:** supply your own GORM dialector and use `gormstore.New`.
   Set `store.TableOptions` for table prefix or PostgreSQL schema isolation.
   Use SQL persistence and optional Redis coordination for multi-instance hosts.

@@ -10,6 +10,7 @@ import (
 	id "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/policy"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 const RotateSecretAction = "client:apps.rotate_secret"
@@ -41,7 +42,7 @@ func (c *request) listClients() (any, error) {
 	for _, v := range list {
 		out = append(out, publicClient(v))
 	}
-	return domain.NewPage(out), nil
+	return pagex.NewPage(out), nil
 }
 
 func (c *request) clientPermissions(scope string, perms []string) error {
@@ -100,12 +101,6 @@ func (c *request) createClient() (any, error) {
 	if in.Workload != nil {
 		spec.WorkloadSPIFFEURI = *in.Workload
 	}
-	switch in.Kind {
-	case "oidc":
-		spec.Kind = id.ClientKindWeb
-	case "machine":
-		spec.Kind = id.ClientKindM2M
-	}
 	spec.RequirePKCE = spec.Kind == id.ClientKindSPA || spec.Kind == id.ClientKindWeb
 	v, secret, err := c.rt.Identity.Clients().CreateClientOnTx(c.ctx, c.tx, spec)
 	if err != nil {
@@ -154,7 +149,7 @@ func (c *request) rotateClientSecret() (any, error) {
 }
 
 func (c *request) listIdPPresets() (any, error) {
-	return domain.NewPage(c.rt.Identity.IdPs().OAuthProviderCatalog()), nil
+	return pagex.NewPage(c.rt.Identity.IdPs().OAuthProviderCatalog()), nil
 }
 
 func publicProvider(p id.IdentityProvider) map[string]any {
@@ -167,6 +162,7 @@ func publicProvider(p id.IdentityProvider) map[string]any {
 		}
 	}
 	if dn := pub["bind_dn"]; dn != "" {
+		out["bind_dn"] = dn
 		out["public_config"] = map[string]string{"bind_dn": dn}
 	}
 	if pub["issuer"] != "" {
@@ -190,7 +186,7 @@ func (c *request) listIdPs() (any, error) {
 	for _, p := range list {
 		out = append(out, publicProvider(p))
 	}
-	return domain.NewPage(out), nil
+	return pagex.NewPage(out), nil
 }
 
 type providerConfig struct {
@@ -210,7 +206,6 @@ type providerInput struct {
 	IssuerURL    string          `json:"issuer_url"`
 	Enabled      bool            `json:"enabled"`
 	AutoRegister bool            `json:"auto_register"`
-	AutoLink     bool            `json:"auto_link"`
 	DefaultRoles []string        `json:"default_role_ids"`
 	Config       *providerConfig `json:"config"`
 }
@@ -220,7 +215,7 @@ func (c *request) saveIdP() (any, error) {
 	if err := c.decode(&in); err != nil {
 		return nil, err
 	}
-	if in.AutoLink || in.Kind != "" && in.Preset != "" && in.Preset != in.Kind {
+	if in.Kind != "" && in.Preset != "" && in.Preset != in.Kind {
 		return nil, domain.ErrInvalid
 	}
 	if in.Kind == "" {

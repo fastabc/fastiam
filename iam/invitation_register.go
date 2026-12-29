@@ -11,6 +11,7 @@ import (
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/netx"
 )
 
 // Register creates a brand-new account by redeeming a registration invitation proof inside WithPolicyTx.
@@ -26,6 +27,27 @@ func (s *InvitationService) Register(ctx context.Context, realmID string, in Inv
 	if !rm.AuthPolicy.PasswordLoginEnabled {
 		return InvitationRegisterResult{}, ErrLocalPasswordDisabled
 	}
+	if s.auth.loginRateLimit > 0 && s.auth.limiter != nil {
+		ip := meta.IP
+		if ip == "" {
+			ip = domain.RequestMetaFrom(ctx).IP
+		}
+		var rateIP string
+		if addr, err := netx.ParseRemoteAddr(ip); err == nil {
+			rateIP = addr.String()
+		}
+		if rateIP == "" {
+			rateIP = "unknown"
+		}
+		key := "register_invite:" + rm.ID + ":" + rateIP
+		allowed, resetAt, err := s.auth.limiter.Take(ctx, key, s.auth.loginRateLimit, s.auth.loginRateWindow)
+		if err != nil {
+			return InvitationRegisterResult{}, err
+		}
+		if !allowed {
+			return InvitationRegisterResult{}, RateLimitError{Retry: resetAt}
+		}
+	}
 	// Cheap pre-flight check before expensive password hashing: also resolves bound email
 	// when the caller omits email on an email-bound invitation.
 	rawEmail := strings.TrimSpace(in.Email)
@@ -39,6 +61,11 @@ func (s *InvitationService) Register(ctx context.Context, realmID string, in Inv
 	email, err := normalizeEmail(rawEmail)
 	if err != nil {
 		return InvitationRegisterResult{}, ErrInvalidInvitation
+	}
+	if _, err := s.auth.store.GetAccountByEmail(ctx, rm.ID, email); err == nil {
+		return InvitationRegisterResult{}, domain.ErrConflict
+	} else if !errors.Is(err, domain.ErrNotFound) {
+		return InvitationRegisterResult{}, err
 	}
 	username := ""
 	if rawUser := strings.ToLower(strings.TrimSpace(in.Username)); rawUser != "" && rm.AuthPolicy.AllowProfileUsername {

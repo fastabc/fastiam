@@ -47,23 +47,25 @@ FastIAM 是可嵌入的库，而非完整的独立后台应用。业务资源、
 
 ## 快速接入
 
-FastIAM v0.3.5 依赖 FastKit v0.3.5。根 SDK 和 GORM 最低需要 Go 1.25.0；
-协议、Redis、Argon2、gRPC 服务端和 PDP 客户端最低需要 Go 1.26.0。
+FastIAM v0.3.7 依赖 FastKit v0.3.7。根 SDK 和 GORM 最低需要 Go 1.25.0；
+协议、Redis、Argon2、gRPC 服务端、PDP 客户端和 Geo 模块最低需要 Go 1.26.0。
 
 ```sh
-go get github.com/fastabc/fastiam@v0.3.5
+go get github.com/fastabc/fastiam@v0.3.7
 ```
 
 可选模块独立安装并使用相同版本，例如
-`go get github.com/fastabc/fastiam/store/gorm@v0.3.5`。
+`go get github.com/fastabc/fastiam/store/gorm@v0.3.7` 或
+`go get github.com/fastabc/fastiam/authkit/geo@v0.3.7`。
 各 SDK 标签按依赖顺序分阶段发布，请先核对对应模块的
 [公开标签](https://github.com/fastabc/fastiam/tags)。
 
-**从 v0.3.1 升级：** 将 `rt.IAM` 改为 `rt.Identity`，`kv.NewStore` 改为 `kv.Open`。
-使用 KV 的宿主须先停止同一命名空间内的所有旧版写入进程再启动新版，
-因为新版首次写入会初始化[共享事务计数器](docs/object-store.md)。
-仍停留在 v0.1.x 的 SQL 数据库须先用 v0.3.1 完成迁移。
-完整变更见 [v0.3.5 更新记录](CHANGELOG.md#v035)。
+**从 v0.3.5 升级：** `v0.3.7` 建立全新 API 基线（不保留 `Deprecated` 垫片）。
+请将 `domain.Page`/`domain.NewPage` 替换为 `fastkit/pagex`，
+`domain.NormalizeIP` 替换为 `fastkit/netx.ParseRemoteAddr`，
+`middleware.NormalizeAuthority` 替换为 `fastkit/netx.ParseAuthority`，
+`middleware.CSRF` 替换为 `middleware.NewCSRF`。完整移除清单与
+`authkit/geo` / `bbolt` 支持见 [v0.3.7 更新记录](CHANGELOG.md#v037)。
 
 ### 单 Realm 接入
 
@@ -211,11 +213,11 @@ enforce 在不能取得远端授权决策时默认拒绝。
 
 - **Memory**：本地开发、临时测试。
 - **KV**：由宿主提供 `kv.Backend`，通过 `kv.Open` 校验并隔离命名空间，
-  内置同步内存后端可以复用本地镜像；外部后端的普通读也回读权威状态。
+  所有读取均校验权威状态（`ObjectStoreBackend` 缓存命中时通过 `KeysOnly: true` 跳过负载拷贝与解密）。
   认证关键读取、快照、事务及策略版本围栏均不依赖异步镜像判定权限。提交原子校验受影响键、命名空间事务代际及适用的策略版本。事务代际使独立 Store 实例的写入严格隔离，普通写入不提升策略版本。分布式
   Backend 必须提供权威读取、一致的 List 快照及原子键集 CAS；仅凭 Watch
   通知不能判定当前授权。
-- **FastKit 对象存储**：显式指定物理命名空间[接入内存、文件或 etcd](docs/object-store.md)。共享持久化并不代表不同副本共享一次性证明。
+- **FastKit 对象存储**：显式指定物理命名空间[接入内存、文件、bbolt 或 etcd](docs/object-store.md)。共享持久化并不代表不同副本共享一次性证明。
 - **SQL**：由宿主注入 GORM 数据库驱动，通过 `gormstore.New` 初始化。
   可用 `store.TableOptions` 配置表前缀或 PostgreSQL Schema。
   多实例部署可选 SQL 持久化及 Redis 协调。

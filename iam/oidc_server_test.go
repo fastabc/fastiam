@@ -9,6 +9,8 @@ import (
 
 	"github.com/fastabc/fastiam/authkit/oauth2"
 
+	"github.com/fastabc/fastiam/domain"
+	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	identity "github.com/fastabc/fastiam/iam"
 )
@@ -187,5 +189,129 @@ func TestOIDCServerAuthCodePKCEConsentRevokeAndGuards(t *testing.T) {
 	}
 	if err := oidc.RevokeAccessToken(ctx, domainid.SystemRealmID, "not-a-valid-token"); err != nil {
 		t.Fatalf("RFC 7009 silent revoke: %v", err)
+	}
+}
+
+func TestOIDCServerChecksLiveSessionAndExchangeAccount(t *testing.T) {
+	f := newAuthFixture(t)
+	ctx := f.ctx
+	owner := f.bootstrapOwner("oidc@example.test", "StrongPass-2026!", "Owner")
+	res, err := f.svc.Login(ctx, domainid.LoginInput{RealmID: domainid.SystemRealmID, Identifier: owner.Email, Password: "StrongPass-2026!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := f.svc.AuthenticateSession(ctx, domainid.SystemRealmID, res.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl, secret, err := f.svc.Clients().CreateClient(ctx, domainid.ClientSpec{
+		RealmID: domainid.SystemRealmID, Name: "Web", Kind: domainid.ClientKindWeb,
+		RedirectURIs: []string{"https://app.example.test/cb"}, AllowedScopes: []string{"profile"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oidc := identity.NewOIDCServer(f.svc)
+	chal, err := oidc.BeginAuthorization(ctx, domainid.SystemRealmID, p, identity.AuthorizeRequest{
+		ClientID: cl.ID, RedirectURI: "https://app.example.test/cb", Scope: "profile",
+		CodeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", CodeChallengeMethod: "S256",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Revoke session before CompleteAuthorization -> rejected.
+	if err := f.svc.RevokeSession(ctx, p.RealmID, p.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oidc.CompleteAuthorization(ctx, domainid.SystemRealmID, p, chal.ConsentToken, true); !errors.Is(err, identity.ErrSessionExpired) {
+		t.Fatalf("revoked session CompleteAuthorization = %v, want ErrSessionExpired", err)
+	}
+	// Issue valid auth code then disable account before ExchangeCode -> denied.
+	res2, err := f.svc.Login(ctx, domainid.LoginInput{RealmID: domainid.SystemRealmID, Identifier: owner.Email, Password: "StrongPass-2026!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, _, _ := f.svc.AuthenticateSession(ctx, domainid.SystemRealmID, res2.Token)
+	chal2, err := oidc.BeginAuthorization(ctx, domainid.SystemRealmID, p2, identity.AuthorizeRequest{
+		ClientID: cl.ID, RedirectURI: "https://app.example.test/cb", Scope: "profile",
+		CodeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", CodeChallengeMethod: "S256",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redir, err := oidc.CompleteAuthorization(ctx, domainid.SystemRealmID, p2, chal2.ConsentToken, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, _ := f.st.GetAccount(ctx, domainid.SystemRealmID, owner.ID)
+	acc.AdminState = domainid.AccountAdminDisabled
+	_ = f.st.UpdateAccount(ctx, acc)
+	u, err := url.Parse(redir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := u.Query().Get("code")
+	if _, err := oidc.ExchangeCode(ctx, domainid.SystemRealmID, identity.TokenExchangeRequest{
+		GrantType: "authorization_code", ClientID: cl.ID, ClientSecret: secret,
+		Code: code, RedirectURI: "https://app.example.test/cb",
+		CodeVerifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+	}); !errors.Is(err, identity.ErrAccountInactive) {
+		t.Fatalf("disabled account ExchangeCode = %v, want ErrAccountInactive", err)
+	}
+	// Auth code must be consumed even on denial.
+	acc.AdminState = domainid.AccountAdminEnabled
+	_ = f.st.UpdateAccount(ctx, acc)
+	if _, err := oidc.ExchangeCode(ctx, domainid.SystemRealmID, identity.TokenExchangeRequest{
+		GrantType: "authorization_code", ClientID: cl.ID, ClientSecret: secret,
+		Code: code, RedirectURI: "https://app.example.test/cb",
+		CodeVerifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+	}); !errors.Is(err, identity.ErrInvalidGrant) {
+		t.Fatalf("replayed denied auth code = %v, want ErrInvalidGrant", err)
+	}
+}
+
+func TestClientCredentialsScopeValidationAndRootGuard(t *testing.T) {
+	f := newAuthFixture(t)
+	ctx := f.ctx
+	rm := f.createRealm("m2m_rm", "sc_m2m", []string{"app:*"}, false)
+	pol := rm.AuthPolicy
+	pol.ClientCredentialsEnabled = true
+	rm.AuthPolicy = pol
+	_, err := f.svc.Realms().UpdateRealm(ctx, rm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.st.CreateScopeNode(ctx, authz.ScopeNode{ID: "sc_other", ParentID: authz.RootScopeID, Path: "/root/sc_other", Depth: 1, Kind: "org", Slug: "other", Name: "Other"})
+	_ = f.st.CreateScopeNode(ctx, authz.ScopeNode{ID: "sc_child", ParentID: "sc_m2m", Path: "/root/sc_m2m/sc_child", Depth: 2, Kind: "project", Slug: "child", Name: "Child"})
+	svcAcc := domainid.Account{
+		ID: "svc_m2m", RealmID: rm.ID, Email: "svc@m2m.test", DisplayName: "Svc",
+		Kind: domainid.AccountKindService, AdminState: domainid.AccountAdminEnabled,
+		CreatedAt: f.now, UpdatedAt: f.now,
+	}
+	if err := f.st.CreateAccount(ctx, svcAcc); err != nil {
+		t.Fatal(err)
+	}
+	// Out-of-realm ScopeID must be rejected.
+	if _, _, err := f.svc.Clients().CreateClient(ctx, domainid.ClientSpec{
+		RealmID: rm.ID, Name: "BadM2M", Kind: domainid.ClientKindService,
+		ClientCredentials: &domainid.ClientCredentialsGrant{
+			Audience: "https://api.m2m.test", ServiceAccountID: svcAcc.ID, ScopeID: "sc_other", Permissions: []string{"app:read"},
+		},
+	}); err == nil {
+		t.Fatal("expected out-of-realm ClientCredentials.ScopeID rejection")
+	}
+	// Valid child scope succeeds, and moving realm root to a sibling must be blocked by guardRealmRootChange.
+	if _, _, err := f.svc.Clients().CreateClient(ctx, domainid.ClientSpec{
+		RealmID: rm.ID, Name: "GoodM2M", Kind: domainid.ClientKindService,
+		ClientCredentials: &domainid.ClientCredentialsGrant{
+			Audience: "https://api.m2m.test", ServiceAccountID: svcAcc.ID, ScopeID: "sc_child", Permissions: []string{"app:read"},
+		},
+	}); err != nil {
+		t.Fatalf("valid ClientCredentials.ScopeID failed: %v", err)
+	}
+	rm2, _ := f.st.GetRealm(ctx, rm.ID)
+	rm2.RootScopeID = "sc_other"
+	if _, err := f.svc.Realms().UpdateRealm(ctx, rm2); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected ErrConflict moving realm root past active machine client scope, got %v", err)
 	}
 }

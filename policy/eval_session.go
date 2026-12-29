@@ -7,6 +7,7 @@ import (
 
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/scope"
 	storage "github.com/fastabc/fastiam/store"
 )
 
@@ -80,10 +81,16 @@ func (s *EvalSession) Check(scopeID, perm string) (bool, error) {
 	return dec.Allowed, err
 }
 
-func (cr compiledRole) hasAnyAllowRule(snap *policySnapshot) bool {
+func (cr compiledRole) hasAnyAllowRule(snap *policySnapshot, realmObj domainid.Realm) bool {
 	visited := make(map[string]bool, 4)
 	cur := cr
 	for {
+		if cur.raw.SystemRealmOnly != realmObj.System {
+			return false
+		}
+		if cur.raw.RealmID != "" && cur.raw.RealmID != realmObj.ID {
+			return false
+		}
 		for _, r := range cur.rules {
 			if r.isAllow {
 				return true
@@ -120,7 +127,14 @@ func (s *policySnapshot) collectSubtree(rootID string, dst map[string]struct{}) 
 
 func candidateScopesOnSnapshot(snap *policySnapshot, principal domainid.Principal, now time.Time) (bool, map[string]struct{}) {
 	realmObj, ok := snap.realms[principal.RealmID]
-	if !ok || !realmObj.Enabled {
+	if !ok || !realmObj.Enabled || snap.realmBoundaryErr[realmObj.ID] != nil {
+		return false, nil
+	}
+	realmRoot, hasRealmRoot := snap.scopesByID[realmObj.RootScopeID]
+	if !realmObj.System && (realmObj.RootScopeID == "" || (!hasRealmRoot && realmObj.RootScopeID != authz.RootScopeID)) {
+		return false, nil
+	}
+	if realmObj.RootScopeID != "" && realmObj.RootScopeID != authz.RootScopeID && !hasRealmRoot {
 		return false, nil
 	}
 	bindings := snap.subjectBindings(realmObj.ID, principal.AccountID, snap.expandAccountGroupSet(realmObj.ID, principal.AccountID))
@@ -128,6 +142,10 @@ func candidateScopesOnSnapshot(snap *policySnapshot, principal domainid.Principa
 		return false, nil
 	}
 
+	if principal.CredentialKind == domainid.AuthenticatedClientCredentials &&
+		(principal.Ceiling == nil || !principal.Ceiling.ExactScope || principal.Ceiling.ScopeID == "") {
+		return false, nil
+	}
 	ceiling := principal.Ceiling
 	hasScopeLimit := ceiling != nil && (ceiling.ScopeID != "" || ceiling.ExactScope)
 	if hasScopeLimit {
@@ -153,12 +171,16 @@ func candidateScopesOnSnapshot(snap *policySnapshot, principal domainid.Principa
 		if role.raw.RealmID != "" && role.raw.RealmID != realmObj.ID {
 			continue
 		}
-		if !role.hasAnyAllowRule(snap) {
+		if !role.hasAnyAllowRule(snap, realmObj) {
 			continue
 		}
-		if b.ScopeID == authz.RootScopeID && b.Inheritable && !hasScopeLimit {
+		if b.ScopeID == authz.RootScopeID && b.Inheritable && !hasScopeLimit && realmObj.RootScopeID == authz.RootScopeID {
 			allScopes = true
 			break
+		}
+		if b.ScopeID == authz.RootScopeID && b.Inheritable && hasRealmRoot && realmObj.RootScopeID != authz.RootScopeID {
+			snap.collectSubtree(realmObj.RootScopeID, out)
+			continue
 		}
 		if _, exists := snap.scopesByID[b.ScopeID]; !exists {
 			continue
@@ -175,6 +197,14 @@ func candidateScopesOnSnapshot(snap *policySnapshot, principal domainid.Principa
 	}
 	for _, id := range exact {
 		out[id] = struct{}{}
+	}
+	if hasRealmRoot && realmObj.RootScopeID != authz.RootScopeID {
+		for id := range out {
+			n, exists := snap.scopesByID[id]
+			if !exists || !scope.IsWithinSubtree(n.Path, realmRoot.Path) {
+				delete(out, id)
+			}
+		}
 	}
 	if hasScopeLimit {
 		for id := range out {

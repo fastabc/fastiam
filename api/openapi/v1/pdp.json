@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fastiam PDP API",
-    "version": "0.2.0",
+    "version": "0.3.7",
     "description": "Fail-closed TLS 1.3 mTLS HTTP Policy Decision Point served by pdp.DecisionService.Handler. Every request requires a verified TLS 1.3 client certificate carrying a single SPIFFE URI SAN and an Authorization: Bearer <token> header."
   },
   "security": [{ "mTLS": [], "bearerAuth": [] }],
@@ -153,11 +153,12 @@
           "400": { "description": "Missing, duplicate, non-relative, or uncleaned X-Forwarded-Method / X-Forwarded-Uri header" },
           "401": { "description": "Missing or invalid mTLS SPIFFE certificate or Bearer token" },
           "403": {
-            "description": "Route not registered for caller SPIFFE URI or authorization denied",
+            "description": "Untrusted SPIFFE trust domain, route not registered for caller SPIFFE URI, or authorization denied",
             "headers": {
               "X-FastIAM-Decision-ID": { "$ref": "#/components/headers/DecisionID" }
             }
           },
+          "405": { "description": "Method not allowed (GET required)" },
           "503": { "description": "Decision unavailable or policy revision lag" }
         }
       }

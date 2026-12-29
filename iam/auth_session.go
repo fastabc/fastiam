@@ -14,12 +14,8 @@ import (
 	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
 	"github.com/fastabc/fastkit/httpx"
+	"github.com/fastabc/fastkit/netx"
 )
-
-// SessionCookieName returns the deterministic host-only cookie name for rm using DefaultSessionBindingResolver.
-func SessionCookieName(rm domainid.Realm, https bool) string {
-	return DefaultSessionBindingResolver{}.CookieName(context.Background(), rm, https)
-}
 
 func requestIsHTTPS(r *http.Request) bool {
 	if r == nil {
@@ -97,11 +93,11 @@ func (s *AuthService) authenticateSessionOnStore(
 		return domainid.Principal{}, domainid.Session{}, ErrRealmDisabled
 	}
 
-	prefix := s.sessionTokenPrefix(rm.ID)
+	prefix := s.tokenPolicy.SessionPrefix(rm.ID)
 	if !strings.HasPrefix(rawToken, prefix) {
 		return domainid.Principal{}, domainid.Session{}, ErrRealmMismatch
 	}
-	hash, err := s.tokens.Hash(prefix, sessionTokenDomain(rm.ID), rawToken)
+	hash, err := s.tokens.Hash(prefix, s.tokenPolicy.SessionDomain(rm.ID), rawToken)
 	if err != nil {
 		return domainid.Principal{}, domainid.Session{}, ErrUnauthorized
 	}
@@ -256,9 +252,9 @@ func (s *AuthService) Logout(ctx context.Context, realmID, rawToken string, http
 	if err != nil {
 		return nil, err
 	}
-	prefix := s.sessionTokenPrefix(rm.ID)
+	prefix := s.tokenPolicy.SessionPrefix(rm.ID)
 	if strings.HasPrefix(strings.TrimSpace(rawToken), prefix) {
-		if hash, err := s.tokens.Hash(prefix, sessionTokenDomain(rm.ID), strings.TrimSpace(rawToken)); err == nil {
+		if hash, err := s.tokens.Hash(prefix, s.tokenPolicy.SessionDomain(rm.ID), strings.TrimSpace(rawToken)); err == nil {
 			if err := s.withAuditTx(ctx, func(tx storage.Store) error {
 				sess, err := tx.GetSessionByTokenHash(ctx, hash)
 				if errors.Is(err, domain.ErrNotFound) {
@@ -484,7 +480,7 @@ func (s *AuthService) issueSession(
 	if err != nil {
 		return SessionResult{}, err
 	}
-	rawToken, hash, err := s.tokens.Issue(s.sessionTokenPrefix(rm.ID), sessionTokenDomain(rm.ID))
+	rawToken, hash, err := s.tokens.Issue(s.tokenPolicy.SessionPrefix(rm.ID), s.tokenPolicy.SessionDomain(rm.ID))
 	if err != nil {
 		return SessionResult{}, err
 	}
@@ -492,7 +488,10 @@ func (s *AuthService) issueSession(
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
-	normIP := domain.NormalizeIP(ip)
+	var normIP string
+	if addr, err := netx.ParseRemoteAddr(ip); err == nil {
+		normIP = addr.String()
+	}
 	cleanUA := audit.CleanUserAgent(ua)
 	sess := domainid.Session{
 		ID:         sessID,
@@ -545,7 +544,9 @@ func (s *AuthService) issueSession(
 			}
 		}
 		if rehashCred != nil {
-			_ = tx.UpdateCredential(ctx, *rehashCred)
+			if err := tx.UpdateCredential(ctx, *rehashCred); err != nil {
+				return err
+			}
 		}
 		if err := tx.CreateSession(ctx, sess); err != nil {
 			return err

@@ -27,7 +27,11 @@ func TestCSRFBlocksHTTPSchemeDowngradeAndSupportsAllowedOrigins(t *testing.T) {
 	})
 
 	// 1. HTTPS request must reject plain-HTTP Origin of the same host (protocol downgrade).
-	sameOrigin := middleware.CSRF(middleware.CSRFConfig{})(okNext)
+	sameOriginMW, err := middleware.NewCSRF(middleware.CSRFConfig{})
+	if err != nil {
+		t.Fatalf("NewCSRF default config failed: %v", err)
+	}
+	sameOrigin := sameOriginMW(okNext)
 	rDowngrade := httptest.NewRequest(http.MethodPost, "https://app.example.test/api/x", nil)
 	rDowngrade.Host = "app.example.test"
 	rDowngrade.AddCookie(&http.Cookie{Name: "__Host-iam_system_session", Value: "tok"})
@@ -70,23 +74,11 @@ func TestCSRFBlocksHTTPSchemeDowngradeAndSupportsAllowedOrigins(t *testing.T) {
 		}
 	}
 
-	// 4. All-invalid AllowedOrigins must fail closed (never degrade to r.Host) and NewCSRF must return error.
+	// 4. All-invalid AllowedOrigins must fail fast at construction time.
 	if _, err := middleware.NewCSRF(middleware.CSRFConfig{
 		AllowedOrigins: []string{"https://ui.example.test/trailing-slash"},
 	}); err == nil {
 		t.Fatal("NewCSRF accepted invalid AllowedOrigins entry")
-	}
-	badAllow := middleware.CSRF(middleware.CSRFConfig{
-		AllowedOrigins: []string{"https://ui.example.test/trailing-slash"},
-	})(okNext)
-	rBad := httptest.NewRequest(http.MethodPost, "https://app.example.test/api/x", nil)
-	rBad.Host = "app.example.test"
-	rBad.AddCookie(&http.Cookie{Name: "__Host-iam_system_session", Value: "tok"})
-	rBad.Header.Set("Origin", "https://app.example.test")
-	wBad := httptest.NewRecorder()
-	badAllow.ServeHTTP(wBad, rBad)
-	if wBad.Code != http.StatusForbidden {
-		t.Fatalf("all-invalid AllowedOrigins degraded to fail-open, got %d", wBad.Code)
 	}
 }
 
@@ -227,14 +219,14 @@ func TestAuthenticateRequirePermissionAndStepUpSecurityPaths(t *testing.T) {
 		t.Fatalf("RequireAny empty expected 403, got %d", recEmptyAny.Code)
 	}
 
-	// 3. StepUp middleware: PAT rejected (401), nil auth (503), missing proof (403), password proof (200 once, replay 403), TOTP required (403 -> 200), ephemeral store error (503).
+	// 3. StepUp middleware: PAT rejected (403), nil auth (503), missing proof (403 STEP_UP_REQUIRED), password proof (200 once, replay 403), TOTP required (403 STEP_UP_TOTP_REQUIRED -> 200), ephemeral store error (503).
 	stepUpPwd := authn(middleware.StepUp(auth, "acct.revoke", func(*http.Request) string { return "t1" }, false)(okNext))
 	stepUpTOTP := authn(middleware.StepUp(auth, "acct.revoke", func(*http.Request) string { return "t1" }, true)(okNext))
 
 	recStepPAT := httptest.NewRecorder()
 	stepUpPwd.ServeHTTP(recStepPAT, reqPAT)
-	if recStepPAT.Code != http.StatusUnauthorized {
-		t.Fatalf("StepUp with PAT expected 401, got %d", recStepPAT.Code)
+	if recStepPAT.Code != http.StatusForbidden || !strings.Contains(recStepPAT.Body.String(), "ERR_FORBIDDEN") {
+		t.Fatalf("StepUp with PAT expected 403 ERR_FORBIDDEN, got %d (%s)", recStepPAT.Code, recStepPAT.Body.String())
 	}
 	recStepNil := httptest.NewRecorder()
 	authn(middleware.StepUp(nil, "acct.revoke", nil, false)(okNext)).ServeHTTP(recStepNil, reqWithTok())
@@ -243,8 +235,8 @@ func TestAuthenticateRequirePermissionAndStepUpSecurityPaths(t *testing.T) {
 	}
 	recStepMissing := httptest.NewRecorder()
 	stepUpPwd.ServeHTTP(recStepMissing, reqWithTok())
-	if recStepMissing.Code != http.StatusForbidden || !strings.Contains(recStepMissing.Body.String(), "ERR_STEP_UP_REQUIRED") {
-		t.Fatalf("StepUp missing proof expected 403 ERR_STEP_UP_REQUIRED, got %d (%s)", recStepMissing.Code, recStepMissing.Body.String())
+	if recStepMissing.Code != http.StatusForbidden || !strings.Contains(recStepMissing.Body.String(), "STEP_UP_REQUIRED") {
+		t.Fatalf("StepUp missing proof expected 403 STEP_UP_REQUIRED, got %d (%s)", recStepMissing.Code, recStepMissing.Body.String())
 	}
 
 	pSess := domainid.Principal{
@@ -294,8 +286,8 @@ func TestAuthenticateRequirePermissionAndStepUpSecurityPaths(t *testing.T) {
 	reqPwdOnTOTP.Header.Set(iam.StepUpHeader, proofPwd2.Proof)
 	recPwdOnTOTP := httptest.NewRecorder()
 	stepUpTOTP.ServeHTTP(recPwdOnTOTP, reqPwdOnTOTP)
-	if recPwdOnTOTP.Code != http.StatusForbidden {
-		t.Fatalf("password proof on requireTOTP expected 403, got %d", recPwdOnTOTP.Code)
+	if recPwdOnTOTP.Code != http.StatusForbidden || !strings.Contains(recPwdOnTOTP.Body.String(), "STEP_UP_TOTP_REQUIRED") {
+		t.Fatalf("password proof on requireTOTP expected 403 STEP_UP_TOTP_REQUIRED, got %d (%s)", recPwdOnTOTP.Code, recPwdOnTOTP.Body.String())
 	}
 
 	setup, err := auth.SetupTOTP(ctx, domainid.SystemRealmID, owner.ID)

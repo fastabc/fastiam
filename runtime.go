@@ -194,7 +194,7 @@ func NewSingleRealm(st store.Store, cfg SingleRealmConfig) (*Runtime, error) {
 			RootScopeID: authz.RootScopeID,
 			Boundary:    cfg.Boundary,
 		}); err != nil {
-			_ = rt.Close()
+			rt.stopRevisionSync()
 			return nil, err
 		}
 	}
@@ -270,6 +270,15 @@ func (r *Runtime) RecordAudit(ctx context.Context, action, target string, p doma
 	})
 }
 
+func (r *Runtime) stopRevisionSync() {
+	if r != nil && r.stopSync != nil {
+		r.stopSync()
+		if r.syncDone != nil {
+			<-r.syncDone
+		}
+	}
+}
+
 // Close stops background revision synchronization before closing the underlying
 // store. Concurrent and repeated callers share the same cleanup and its result.
 func (r *Runtime) Close() error {
@@ -279,10 +288,7 @@ func (r *Runtime) Close() error {
 	return r.shutdown.Wait(context.Background(), func(progress func(string)) error {
 		if r.stopSync != nil {
 			progress("revision sync")
-			r.stopSync()
-			if r.syncDone != nil {
-				<-r.syncDone
-			}
+			r.stopRevisionSync()
 		}
 		if r.Store == nil {
 			return nil

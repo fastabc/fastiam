@@ -17,6 +17,7 @@ import (
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/netx"
 )
 
 const (
@@ -51,7 +52,10 @@ func (s *AuthService) SelfRegister(ctx context.Context, realmID string, in SelfR
 		return SessionResult{}, ErrLocalPasswordDisabled
 	}
 	if s.loginRateLimit > 0 && s.limiter != nil {
-		rateIP := domain.NormalizeIP(meta.IP)
+		var rateIP string
+		if addr, err := netx.ParseRemoteAddr(meta.IP); err == nil {
+			rateIP = addr.String()
+		}
 		rateKey := fmt.Sprintf("register:%s:%s", rm.ID, rateIP)
 		allowed, resetAt, err := s.limiter.Take(ctx, rateKey, s.loginRateLimit, s.loginRateWindow)
 		if err != nil {
@@ -246,7 +250,7 @@ func (s *AuthService) RedeemPasswordReset(ctx context.Context, realmID, rawToken
 	if !rm.AuthPolicy.PasswordLoginEnabled {
 		return ErrLocalPasswordDisabled
 	}
-	digest, err := s.tokens.Hash(s.resetTokenPrefix(rm.ID), resetTokenDomain(rm.ID), strings.TrimSpace(rawToken))
+	digest, err := s.tokens.Hash(s.tokenPolicy.ResetPrefix(rm.ID), s.tokenPolicy.ResetDomain(rm.ID), strings.TrimSpace(rawToken))
 	if err != nil {
 		return ErrTokenExpired
 	}
@@ -259,25 +263,41 @@ func (s *AuthService) RedeemPasswordReset(ctx context.Context, realmID, rawToken
 	}
 	now := s.now().UTC()
 	_, err = s.withAuditPolicyTx(ctx, func(tx storage.Store) error {
-		accountID, err := tx.ConsumePasswordReset(ctx, rm.ID, digest, now)
+		latestRealm, err := tx.GetRealm(ctx, rm.ID)
+		if errors.Is(err, domain.ErrNotFound) {
+			return ErrRealmNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if !latestRealm.Enabled {
+			return ErrRealmDisabled
+		}
+		if !latestRealm.AuthPolicy.PasswordLoginEnabled {
+			return ErrLocalPasswordDisabled
+		}
+		if err := s.validateRealmPassword(latestRealm, newPassword); err != nil {
+			return err
+		}
+		accountID, err := tx.ConsumePasswordReset(ctx, latestRealm.ID, digest, now)
 		if errors.Is(err, domain.ErrNotFound) {
 			return ErrTokenExpired
 		}
 		if err != nil {
 			return err
 		}
-		acc, err := tx.GetAccount(ctx, rm.ID, accountID)
+		acc, err := tx.GetAccount(ctx, latestRealm.ID, accountID)
 		if err != nil {
 			return ErrUnauthorized
 		}
 		if accountAvailable(acc, now) != nil {
 			return ErrAccountInactive
 		}
-		if err := s.SetPasswordHashOnTx(ctx, tx, rm.ID, acc.ID, pwHash); err != nil {
+		if err := s.SetPasswordHashOnTx(ctx, tx, latestRealm.ID, acc.ID, pwHash); err != nil {
 			return err
 		}
 		return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
-			RealmID: rm.ID, ActorID: acc.ID, ActorName: acc.DisplayName, ScopeID: rm.RootScopeID,
+			RealmID: latestRealm.ID, ActorID: acc.ID, ActorName: acc.DisplayName, ScopeID: latestRealm.RootScopeID,
 			ResourceType: "account", ResourceID: acc.ID, Action: domainaudit.ActionAuthResetPassword, Target: acc.ID,
 			Result: domainaudit.OutcomeSuccess, OccurredAt: now,
 		})
@@ -300,7 +320,7 @@ func (s *AuthService) CreatePasswordResetOnTx(ctx context.Context, tx storage.St
 	if !rm.AuthPolicy.PasswordLoginEnabled {
 		return "", time.Time{}, ErrLocalPasswordDisabled
 	}
-	raw, digest, err := s.tokens.Issue(s.resetTokenPrefix(rm.ID), resetTokenDomain(rm.ID))
+	raw, digest, err := s.tokens.Issue(s.tokenPolicy.ResetPrefix(rm.ID), s.tokenPolicy.ResetDomain(rm.ID))
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -612,7 +632,9 @@ func upsertPasswordCredentialOnTx(ctx context.Context, tx storage.Store, realmID
 			return err
 		}
 		for _, dup := range existing[1:] {
-			_ = tx.DeleteCredential(ctx, realmID, dup.ID)
+			if err := tx.DeleteCredential(ctx, realmID, dup.ID); err != nil && !errors.Is(err, domain.ErrNotFound) {
+				return err
+			}
 		}
 		return nil
 	}

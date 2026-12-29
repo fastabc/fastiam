@@ -10,6 +10,7 @@ import (
 
 	"github.com/fastabc/fastiam/domain"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
 )
 
@@ -86,7 +87,7 @@ func (s *AuthService) IssueStepUpToken(ctx context.Context, in StepUpInput) (Ste
 		return StepUpResult{}, errors.New("iam: step-up ephemeral store unavailable")
 	}
 	now := s.now().UTC()
-	rm, err := s.store.GetRealm(ctx, p.RealmID)
+	rm, err := s.realms.Get(ctx, p.RealmID)
 	if err != nil {
 		return StepUpResult{}, err
 	}
@@ -180,7 +181,10 @@ func (s *AuthService) IssueStepUpToken(ctx context.Context, in StepUpInput) (Ste
 			if valid {
 				totpVerified = true
 			} else {
-				redeemed, rerr := s.redeemRecoveryCode(ctx, rm, acc, code, now)
+				redeemed, rerr := s.redeemRecoveryCodeGuarded(ctx, rm, acc, code, now, func(tx storage.Store, latestRealm domainid.Realm) error {
+					_, _, verr := s.verifyActiveHumanSession(ctx, tx, latestRealm, p, s.now().UTC())
+					return verr
+				})
 				if rerr != nil {
 					return StepUpResult{}, rerr
 				}
@@ -197,7 +201,7 @@ func (s *AuthService) IssueStepUpToken(ctx context.Context, in StepUpInput) (Ste
 		_ = s.limiter.Reset(ctx, rateKey)
 	}
 
-	proof, digest, err := s.tokens.Issue(stepUpPrefix(rm.ID), stepUpDomain(rm.ID, p.SessionID))
+	proof, digest, err := s.tokens.Issue(s.tokenPolicy.StepUpPrefix(rm.ID), s.tokenPolicy.StepUpDomain(rm.ID, p.SessionID))
 	if err != nil {
 		return StepUpResult{}, fmt.Errorf("iam: generate step-up proof: %w", err)
 	}
@@ -252,7 +256,7 @@ func (s *AuthService) consumeStepUpToken(ctx context.Context, currentSessionID, 
 	if currentSessionID == "" || realmID == "" || accountID == "" || strings.TrimSpace(action) == "" || strings.TrimSpace(targetID) == "" {
 		return ErrStepUpInvalid
 	}
-	digest, err := s.tokens.Hash(stepUpPrefix(realmID), stepUpDomain(realmID, currentSessionID), proof)
+	digest, err := s.tokens.Hash(s.tokenPolicy.StepUpPrefix(realmID), s.tokenPolicy.StepUpDomain(realmID, currentSessionID), proof)
 	if err != nil {
 		return ErrStepUpInvalid
 	}
@@ -278,12 +282,4 @@ func (s *AuthService) consumeStepUpToken(ctx context.Context, currentSessionID, 
 		return ErrStepUpTOTPRequired
 	}
 	return nil
-}
-
-func stepUpPrefix(realmID string) string {
-	return "iam_su_" + strings.TrimSpace(realmID) + "."
-}
-
-func stepUpDomain(realmID, sessionID string) string {
-	return cryptox.Domain(stepUpNamespace, strings.TrimSpace(realmID), strings.TrimSpace(sessionID))
 }

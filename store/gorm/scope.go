@@ -16,29 +16,37 @@ import (
 )
 
 func (s *Store) CreateScopeNode(ctx context.Context, n authz.ScopeNode) error {
-	s.markPolicyDirty()
-	if n.ParentID == "" {
-		n.Path = "/" + n.ID
-		n.Depth = 0
-	} else {
-		var parent scopeNodeModel
-		if err := s.db.WithContext(ctx).Take(&parent, "id = ? AND deleted_at_epoch = 0", n.ParentID).Error; err != nil {
-			return s.mapErr(err)
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
+		if n.ParentID == "" {
+			n.Path = "/" + n.ID
+			n.Depth = 0
+		} else {
+			var parent scopeNodeModel
+			if err := db.Take(&parent, "id = ? AND deleted_at_epoch = 0", n.ParentID).Error; err != nil {
+				return s.mapErr(err)
+			}
+			n.Path = parent.Path + "/" + n.ID
+			n.Depth = parent.Depth + 1
 		}
-		n.Path = parent.Path + "/" + n.ID
-		n.Depth = parent.Depth + 1
+		now := time.Now().UTC()
+		if n.CreatedAt.IsZero() {
+			n.CreatedAt = now
+		}
+		n.UpdatedAt = n.CreatedAt
+		m := scopeNodeModel{
+			ID: n.ID, ParentID: n.ParentID, Path: n.Path, Depth: n.Depth, Kind: string(n.Kind), Slug: n.Slug, Name: n.Name,
+			BoundaryJSON: mustMarshal(n.Boundary, "[]"), OwnerID: n.OwnerID,
+			AttributesJSON: mustMarshal(n.Attributes, "{}"), CreatedAt: n.CreatedAt, UpdatedAt: n.UpdatedAt,
+		}
+		return s.mapErr(db.Create(&m).Error)
+	})
+	if err == nil {
+		s.markPolicyDirty()
 	}
-	now := time.Now().UTC()
-	if n.CreatedAt.IsZero() {
-		n.CreatedAt = now
-	}
-	n.UpdatedAt = n.CreatedAt
-	m := scopeNodeModel{
-		ID: n.ID, ParentID: n.ParentID, Path: n.Path, Depth: n.Depth, Kind: string(n.Kind), Slug: n.Slug, Name: n.Name,
-		BoundaryJSON: mustMarshal(n.Boundary, "[]"), OwnerID: n.OwnerID,
-		AttributesJSON: mustMarshal(n.Attributes, "{}"), CreatedAt: n.CreatedAt, UpdatedAt: n.UpdatedAt,
-	}
-	return s.mapErr(s.db.WithContext(ctx).Create(&m).Error)
+	return err
 }
 
 func (s *Store) GetScopeNode(ctx context.Context, id string) (authz.ScopeNode, error) {
@@ -125,18 +133,26 @@ func (s *Store) ListScopeNodes(ctx context.Context, filter store.ScopeFilter) ([
 }
 
 func (s *Store) UpdateScopeNode(ctx context.Context, n authz.ScopeNode) error {
-	s.markPolicyDirty()
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
 	n.UpdatedAt = time.Now().UTC()
 	res := s.db.WithContext(ctx).Model(&scopeNodeModel{}).Where("id = ? AND deleted_at_epoch = 0", n.ID).Updates(map[string]any{
 		"kind": n.Kind, "slug": n.Slug, "name": n.Name, "boundary_json": mustMarshal(n.Boundary, "[]"),
 		"owner_id": n.OwnerID, "attributes_json": mustMarshal(n.Attributes, "{}"), "updated_at": n.UpdatedAt,
 	})
-	return s.checkAffectedOrExists(ctx, res, &scopeNodeModel{}, "id = ? AND deleted_at_epoch = 0", n.ID)
+	err := s.checkAffectedOrExists(ctx, res, &scopeNodeModel{}, "id = ? AND deleted_at_epoch = 0", n.ID)
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) MoveScopeSubtree(ctx context.Context, nodeID, newParentID string) error {
-	s.markPolicyDirty()
-	return s.runDBTx(ctx, func(db *gorm.DB) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		var node scopeNodeModel
 		if err := db.Take(&node, "id = ? AND deleted_at_epoch = 0", nodeID).Error; err != nil {
 			return s.mapErr(err)
@@ -154,7 +170,7 @@ func (s *Store) MoveScopeSubtree(ctx context.Context, nodeID, newParentID string
 		oldPath, newPath, depthDelta, now := node.Path, newParent.Path+"/"+node.ID, (newParent.Depth+1)-node.Depth, time.Now().UTC()
 
 		var subtree []scopeNodeModel
-		if err := db.Where("deleted_at_epoch = 0 AND (path = ? OR path LIKE ? ESCAPE '!')", oldPath, escapeLike(oldPath)+"/%").Find(&subtree).Error; err != nil {
+		if err := db.Where("path = ? OR path LIKE ? ESCAPE '!'", oldPath, escapeLike(oldPath)+"/%").Find(&subtree).Error; err != nil {
 			return err
 		}
 		for _, cur := range subtree {
@@ -170,6 +186,10 @@ func (s *Store) MoveScopeSubtree(ctx context.Context, nodeID, newParentID string
 		}
 		return nil
 	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func ensureSubtreeUnanchored(db *gorm.DB, subtreeIDs []string) error {
@@ -188,8 +208,10 @@ func ensureSubtreeUnanchored(db *gorm.DB, subtreeIDs []string) error {
 }
 
 func (s *Store) SoftDeleteScopeNode(ctx context.Context, id string) error {
-	s.markPolicyDirty()
-	return s.runDBTx(ctx, func(db *gorm.DB) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		var node scopeNodeModel
 		if err := db.Take(&node, "id = ? AND deleted_at_epoch = 0", id).Error; err != nil {
 			return s.mapErr(err)
@@ -211,11 +233,17 @@ func (s *Store) SoftDeleteScopeNode(ctx context.Context, id string) error {
 			Where("deleted_at_epoch = 0 AND (path = ? OR path LIKE ? ESCAPE '!')", node.Path, escapeLike(node.Path)+"/%").
 			Updates(map[string]any{"deleted_at": &now, "deleted_at_epoch": nextDeletedEpoch(now), "updated_at": now}).Error
 	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) RestoreScopeNode(ctx context.Context, id string) error {
-	s.markPolicyDirty()
-	return s.runDBTx(ctx, func(db *gorm.DB) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		var node scopeNodeModel
 		if err := db.Take(&node, "id = ? AND deleted_at_epoch <> 0", id).Error; err != nil {
 			return s.mapErr(err)
@@ -235,11 +263,17 @@ func (s *Store) RestoreScopeNode(ctx context.Context, id string) error {
 			Updates(map[string]any{"deleted_at": nil, "deleted_at_epoch": 0, "updated_at": now})
 		return s.mapErr(res.Error)
 	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }
 
 func (s *Store) PurgeScopeNode(ctx context.Context, id string) error {
-	s.markPolicyDirty()
-	return s.runDBTx(ctx, func(db *gorm.DB) error {
+	if err := s.checkWrite(); err != nil {
+		return err
+	}
+	err := s.runDBTx(ctx, func(db *gorm.DB) error {
 		var node scopeNodeModel
 		if err := db.Take(&node, "id = ?", id).Error; err != nil {
 			return s.mapErr(err)
@@ -286,4 +320,8 @@ func (s *Store) PurgeScopeNode(ctx context.Context, id string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.markPolicyDirty()
+	}
+	return err
 }

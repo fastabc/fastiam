@@ -2,6 +2,69 @@
 
 All notable changes to `fastiam` are documented in this file.
 
+## [v0.3.7]
+
+### New API baseline (upgrade from v0.3.5, zero `Deprecated` shims)
+
+- **Pagination unified on `fastkit/pagex`.** Removed `domain.Page[T]` and
+  `domain.NewPage[T]`; all store ports, `audit.Recorder`, `iam.InvitationService`,
+  and HTTP handlers now return `github.com/fastabc/fastkit/pagex.Page[T]`.
+- **Network & authority helpers unified on `fastkit/netx`.** Removed
+  `domain.NormalizeIP` (use `netx.ParseRemoteAddr`),
+  `httpapi/middleware.NormalizeAuthority`, and `httpapi/middleware.ErrInvalidAuthority`
+  (use `netx.ParseAuthority`).
+- **Removed dead or superseded public symbols (verified 0 host callers across
+  FastMesh, FastGate, and FastWorkQ):**
+  - `policy`: `CheckPreloaded`, `CheckOnTx`, `EvaluateOnTx`, `EvaluateBatchOnTx`, `BatchCheck`
+  - `scope`: `PurgeOnTx` (use `PurgeSubtreeOnTx` + `NotifyPurged`)
+  - `pdp`: `ObserveAuthority`, `NewObservedStoreService` (use `ObserveDecider` + `NewHTTPHandler`)
+  - `domain/identity`: `IssuedToken`, `IssuedInvitation`, `RegisteredClient`, `ServiceAccountSpec`
+  - `authkit/oauth2`: `VerifyAppleIDToken`, package-level `VerifyIDToken` (use `(*Client).VerifyIDToken`)
+  - `iam`: `SetOAuthClient` (use `AuthConfig.OAuthClient`), `SessionCookieName` (use `DefaultSessionBindingResolver`), `OIDCDiscovery.SubjectTypesSupported`
+  - `httpapi/middleware`: `CSRF` (use fail-fast `NewCSRF`)
+  - `store`: `TableOptions.Normalize` (use `Resolve`)
+  - `store/gorm`: `RowLockNone`, `RowLockRangeUpdate`, `DialectAdapter.{Dialect,QuoteIdent}` (and adapter methods); package-level `QuoteIdent` remains.
+- **Preserved host SPIs:** `policy.ResourceConstraint.Discoverable(string) bool`
+  and `(*kv.Store).WatchRevisions` remain intact.
+
+### SDKs, FastKit v0.3.7, and storage
+
+- Upgrade root and `sdk/pdpclient` (and satellite indirect locks) to **FastKit v0.3.7**;
+  root and `store/gorm` remain on **Go 1.25.0** with zero SQL drivers in `store/gorm`.
+- Add 8th publishable SDK module **`authkit/geo`** (Go 1.26.0, wrapping
+  `fastkit/geo v0.3.7` with strict `netx.ParseRemoteAddr` + `IsNonPublicAddr`):
+  `SessionLookup`, `LoadIPFilter`, and `EnrichEnv`. Publish DAG is now `2 + 3 + 3`.
+- Add `authkit/ipfilter.NewFromPrefixes` and optional `SessionGeo.{ASN,ASNOrg}`
+  (synced with OpenAPI v1 `0.3.7` and FastUI).
+- Remove `store/kv` `*MemoryBackend` watch-mirror dual-track and use
+  `objstore.Range{KeysOnly: true}` for zero-copy/zero-decryption cache validation
+  on `ObjectStoreBackend`. Add internal test module `store/kv/internal/bbolttest`
+  covering `fastkit/objstore/bbolt v0.3.7`.
+- Add `store/gorm` v4 migration (`audit_events_ip_index`), `checkWrite()` guards
+  across write paths, TiDB/MySQL migration locking fixes, and `store/kv` O(1)
+  `TouchCredentialUsage`.
+
+### Security, reliability, and performance
+
+- Harden policy evaluation, ABAC condition validation, role anti-escalation,
+  `scope.MoveSubtreeOnTx` realm anchors, `pdp.NewHTTPHandler`, dynamic mTLS
+  rotation (`WithGetCertificate`, `WithGetConfigForClient`, `WithMaxConnectionAge`,
+  `pdpclient.Options.GetClientCertificate`), `middleware.StepUp` (`401`/`403` +
+  `STEP_UP_REQUIRED`/`STEP_UP_TOTP_REQUIRED`), `middleware.NewCSRF` authority
+  matching, OIDC/LDAP/OAuth link checks, and `iam.TokenPolicy.StepUpPrefix`.
+- Add 4-Tier admin capability APIs (`TierSimple`, `TierStandard`, `TierScoped`,
+  `TierEnterprise`, `TierPreset`, `CapabilitiesResponse`) and strict JSON
+  validation across admin/identity endpoints; remove `oidc`/`machine` client kind
+  aliases in `httpapi/admin`.
+- Optimize ABAC hot paths with zero-alloc `Condition.matches`, zero-copy
+  `EvalContext.Lookup`, pre-sorted `childrenByParent`, and deduplicated
+  `ValidateRoleWrite` lookups. Split all non-generated Go source files exceeding
+  750 lines (`authkit/oauth2/catalog`, `authkit/ldap`, `authkit/oauth2/driver_standard`,
+  `iam/realm`, `policy/engine`).
+- Coordinate cross-repo FastUI cleanup (`packages/auth-ui` and `plugins/iam`):
+  removed `createFastIAMAuthAdapter`, unified step-up `{ proof }`, gated all
+  4 workbenches & drawers by capabilities/permissions, and synced Geo ASN fields.
+
 ## [v0.3.5]
 
 ### Upgrade from v0.3.1

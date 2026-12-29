@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"net/url"
 	"slices"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	da "github.com/fastabc/fastiam/domain/audit"
 	id "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func TestSecurityFiltersAndFacets(t *testing.T) {
@@ -176,4 +178,48 @@ func TestSecurityFiltersAndFacets(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("biz realm audit filters = %d: %s", w.Code, w.Body.String())
 	}
+}
+
+func TestSecurityGeoFilterZeroScanWithoutGeoLookup(t *testing.T) {
+	f := newFixture(t, &Config{Mode: ModeSingleRealm})
+	baseStore := f.rt.Store
+	var auditCalls, loginCalls int
+	wrap := &funcCountingStore{
+		Store:   baseStore,
+		onAudit: func() { auditCalls++ },
+		onLogin: func() { loginCalls++ },
+	}
+	f.rt.Store = wrap
+	for _, p := range []string{"/audit?country=US", "/login-events?country=US", "/login-events?country=US&q=alice"} {
+		res := operation(t, f, "GET", p, nil, 200)
+		items := res["items"].([]any)
+		if len(items) != 0 || (res["total"] != nil && int(res["total"].(float64)) != 0) {
+			t.Fatalf("%s expected empty result, got %+v", p, res)
+		}
+	}
+	if auditCalls != 0 || loginCalls != 0 {
+		t.Fatalf("expected 0 DB page calls without GeoLookup, got audit=%d login=%d", auditCalls, loginCalls)
+	}
+}
+
+type funcCountingStore struct {
+	store.Store
+	onAudit func()
+	onLogin func()
+}
+
+func (c *funcCountingStore) WithSnapshot(ctx context.Context, fn func(store.Store) error) error {
+	return c.Store.WithSnapshot(ctx, func(tx store.Store) error {
+		return fn(&funcCountingStore{Store: tx, onAudit: c.onAudit, onLogin: c.onLogin})
+	})
+}
+
+func (c *funcCountingStore) PageAudits(ctx context.Context, f store.AuditEventFilter) (pagex.Page[da.Event], error) {
+	c.onAudit()
+	return c.Store.PageAudits(ctx, f)
+}
+
+func (c *funcCountingStore) PageLoginEvents(ctx context.Context, f store.LoginEventFilter) (pagex.Page[da.LoginEvent], error) {
+	c.onLogin()
+	return c.Store.PageLoginEvents(ctx, f)
 }

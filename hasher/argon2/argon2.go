@@ -120,7 +120,7 @@ func (h *Hasher) Hash(pw string) (string, error) {
 		return "", ErrInvalidParams
 	}
 	if pw == "" || len(pw) > password.MaxPasswordBytes {
-		return "", fmt.Errorf("argon2: password length must be in [1, %d]", password.MaxPasswordBytes)
+		return "", fmt.Errorf("%w: password length must be in [1, %d]", password.ErrInvalidPassword, password.MaxPasswordBytes)
 	}
 	p := h.params
 	salt := make([]byte, int(p.SaltLen))

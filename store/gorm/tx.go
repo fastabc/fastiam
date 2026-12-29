@@ -15,8 +15,9 @@ import (
 // Savepoints inherit the outer writer's state. A rolled-back write may
 // cause a redundant rebuild, but must never re-enable a stale snapshot.
 type policyFence struct {
-	base  int64
-	dirty atomic.Bool
+	base   int64
+	dirty  atomic.Bool
+	bumped atomic.Bool
 }
 
 // PolicySnapshotBaseVersion returns the base policy revision seen by an active fence
@@ -57,14 +58,23 @@ type sqliteImmediateTx struct {
 }
 
 func (t *sqliteImmediateTx) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return t.conn.PrepareContext(ctx, query)
 }
 
 func (t *sqliteImmediateTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return t.conn.ExecContext(ctx, query, args...)
 }
 
 func (t *sqliteImmediateTx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return t.conn.QueryContext(ctx, query, args...)
 }
 
@@ -122,11 +132,14 @@ func (s *Store) withSQLiteImmediateTx(ctx context.Context, fn func(store.Store) 
 }
 
 func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
-	if s.transaction && !s.writeTx {
-		return errSnapshotWrite
+	if err := s.checkWrite(); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !s.transaction && s.dialect == SQLite {
+		return s.withSQLiteImmediateTx(ctx, fn)
 	}
 	// GORM executes both SAVEPOINT and ROLLBACK TO on the receiver. A
 	// canceled child context must not prevent the still-live parent from
@@ -229,10 +242,17 @@ func (s *Store) WithPolicyTx(ctx context.Context, fn func(store.Store) error) (i
 		}
 		if !s.transaction {
 			tx.fence = &policyFence{base: rev - 1}
+			tx.fence.bumped.Store(true)
 		} else {
 			tx.markPolicyDirty()
+			if tx.fence != nil {
+				tx.fence.bumped.Store(true)
+			}
 		}
 		if err := fn(st); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		// Nested policy transactions may also advance the revision.
@@ -303,6 +323,10 @@ func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error)
 			return nil
 		}
 		var err error
+		if tx.fence.bumped.Load() {
+			rev, err = tx.PolicyVersion(ctx)
+			return err
+		}
 		rev, err = tx.advancePolicyVersion(ctx)
 		return err
 	}

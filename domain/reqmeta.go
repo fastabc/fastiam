@@ -1,11 +1,6 @@
 package domain
 
-import (
-	"context"
-	"net"
-	"net/netip"
-	"strings"
-)
+import "context"
 
 // RequestMeta carries normalized request origin and transport metadata without
 // tying domain services to any HTTP framework or proxy configuration package.
@@ -31,22 +26,4 @@ func RequestMetaFrom(ctx context.Context) RequestMeta {
 	}
 	m, _ := ctx.Value(requestMetaContextKey{}).(RequestMeta)
 	return m
-}
-
-// NormalizeIP parses a bare IP or host:port string, rejects zoned IPv6 addresses,
-// unmaps IPv4-mapped IPv6 literals, and returns the canonical string or "".
-func NormalizeIP(address string) string {
-	s := strings.TrimSpace(address)
-	if s == "" {
-		return ""
-	}
-	host := s
-	if h, _, err := net.SplitHostPort(s); err == nil {
-		host = h
-	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil || ip.Zone() != "" {
-		return ""
-	}
-	return ip.Unmap().String()
 }

@@ -4,10 +4,10 @@ import (
 	"context"
 	"time"
 
-	"github.com/fastabc/fastiam/domain"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/internal/memstate"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (s *Store) CreateAccount(ctx context.Context, a domainid.Account) error {
@@ -52,9 +52,9 @@ func (s *Store) LockAccountForLogin(ctx context.Context, realmID, identifier str
 	return s.readState().LockAccountForLogin(realmID, identifier)
 }
 
-func (s *Store) PageAccounts(ctx context.Context, f store.AccountFilter) (domain.Page[domainid.Account], error) {
+func (s *Store) PageAccounts(ctx context.Context, f store.AccountFilter) (pagex.Page[domainid.Account], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[domainid.Account]{}, err
+		return pagex.Page[domainid.Account]{}, err
 	}
 	return s.readState().PageAccounts(f), nil
 }

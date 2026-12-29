@@ -97,29 +97,23 @@ func Rebind(d Dialect, query string) string {
 type RowLockMode uint8
 
 const (
-	RowLockNone RowLockMode = iota
-	RowLockUpdate
+	RowLockUpdate RowLockMode = iota + 1
 	RowLockUpdateSkipLocked
-	RowLockRangeUpdate
 )
 
 // DialectAdapter encapsulates engine-specific GORM SQL behaviors.
 type DialectAdapter interface {
-	Dialect() Dialect
 	SnapshotTxOptions() *sql.TxOptions
 	ApplyRowLock(stmt *gorm.DB, mode RowLockMode) *gorm.DB
 	IsDuplicateKeyError(err error) bool
 	AfterAutoMigrate(ctx context.Context, db *gorm.DB) error
 	NeedsMySQLRowsAffectedRecheck() bool
-	QuoteIdent(ident string) string
 }
 
 // BaseAdapter provides ANSI-SQL defaults for DialectAdapter.
 type BaseAdapter struct {
 	Name Dialect
 }
-
-func (a BaseAdapter) Dialect() Dialect { return a.Name }
 
 func (BaseAdapter) SnapshotTxOptions() *sql.TxOptions {
 	return &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}
@@ -129,7 +123,7 @@ func (BaseAdapter) ApplyRowLock(stmt *gorm.DB, mode RowLockMode) *gorm.DB {
 	switch mode {
 	case RowLockUpdateSkipLocked:
 		return stmt.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
-	case RowLockUpdate, RowLockRangeUpdate:
+	case RowLockUpdate:
 		return stmt.Clauses(clause.Locking{Strength: "UPDATE"})
 	default:
 		return stmt
@@ -143,14 +137,8 @@ func (BaseAdapter) IsDuplicateKeyError(err error) bool {
 func (BaseAdapter) AfterAutoMigrate(context.Context, *gorm.DB) error { return nil }
 func (BaseAdapter) NeedsMySQLRowsAffectedRecheck() bool              { return false }
 
-func (a BaseAdapter) QuoteIdent(ident string) string {
-	return QuoteIdent(a.Name, ident)
-}
-
 // SQLiteAdapter implements DialectAdapter for SQLite.
 type SQLiteAdapter struct{ BaseAdapter }
-
-func (SQLiteAdapter) Dialect() Dialect { return SQLite }
 
 func (SQLiteAdapter) SnapshotTxOptions() *sql.TxOptions {
 	return &sql.TxOptions{ReadOnly: true}
@@ -167,13 +155,6 @@ type PostgresAdapter struct {
 	BaseAdapter
 }
 
-func (a PostgresAdapter) Dialect() Dialect {
-	if a.Name != "" {
-		return a.Name
-	}
-	return Postgres
-}
-
 func (PostgresAdapter) IsDuplicateKeyError(err error) bool {
 	return err != nil && (errors.Is(err, gorm.ErrDuplicatedKey) || strings.Contains(err.Error(), "duplicate key value"))
 }
@@ -183,22 +164,11 @@ type MySQLAdapter struct {
 	BaseAdapter
 }
 
-func (a MySQLAdapter) Dialect() Dialect {
-	if a.Name != "" {
-		return a.Name
-	}
-	return MySQL
-}
-
 func (MySQLAdapter) IsDuplicateKeyError(err error) bool {
 	return err != nil && (errors.Is(err, gorm.ErrDuplicatedKey) || strings.Contains(err.Error(), "Duplicate entry"))
 }
 
 func (MySQLAdapter) NeedsMySQLRowsAffectedRecheck() bool { return true }
-
-func (MySQLAdapter) QuoteIdent(ident string) string {
-	return QuoteIdent(MySQL, ident)
-}
 
 // ResolveAdapter selects the matching DialectAdapter for dialect and db.
 func ResolveAdapter(dialect Dialect, db *gorm.DB) DialectAdapter {

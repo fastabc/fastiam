@@ -9,7 +9,6 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -18,6 +17,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 // ErrInvalidIDToken indicates an OIDC/Apple id_token failed signature or claim validation.
@@ -39,7 +40,6 @@ type idTokenClaims struct {
 	Subject         string          `json:"sub"`
 	Nonce           string          `json:"nonce"`
 	Email           string          `json:"email"`
-	EmailVerified   json.RawMessage `json:"email_verified"`
 	Name            string          `json:"name"`
 	Picture         string          `json:"picture"`
 }
@@ -73,49 +73,6 @@ func (c *Client) VerifyIDToken(
 	rawJWT string,
 ) (ExternalProfile, error) {
 	return c.verifyIDTokenCached(ctx, jwksURL, expectedIssuer, expectedAudience, expectedNonce, rawJWT, c.now())
-}
-
-// VerifyIDToken verifies an RS256, ES256, ES384, or EdDSA OIDC id_token against jwksURL
-// using only the Go standard library and fastkit/netx/ssrf.
-func VerifyIDToken(
-	ctx context.Context,
-	httpClient *http.Client,
-	jwksURL string,
-	expectedIssuer string,
-	expectedAudience string,
-	expectedNonce string,
-	rawJWT string,
-	now time.Time,
-	allowPrivateIPs bool,
-) (ExternalProfile, error) {
-	return verifyIDTokenWithPolicy(ctx, httpClient, jwksURL, expectedIssuer, expectedAudience, expectedNonce, rawJWT, now, allowPrivateIPs, false)
-}
-
-func verifyIDTokenWithPolicy(
-	ctx context.Context,
-	httpClient *http.Client,
-	jwksURL string,
-	expectedIssuer string,
-	expectedAudience string,
-	expectedNonce string,
-	rawJWT string,
-	now time.Time,
-	allowPrivateIPs bool,
-	allowLoopback bool,
-) (ExternalProfile, error) {
-	parts, hdr, sig, err := parseJWTEnvelope(expectedIssuer, expectedAudience, rawJWT)
-	if err != nil {
-		return ExternalProfile{}, err
-	}
-	keys, _, err := fetchJWKSKeys(ctx, httpClient, jwksURL, allowPrivateIPs, allowLoopback)
-	if err != nil {
-		return ExternalProfile{}, err
-	}
-	signingInput := []byte(parts[0] + "." + parts[1])
-	if !verifyWithKeySet(keys, hdr, signingInput, sig) {
-		return ExternalProfile{}, ErrInvalidIDToken
-	}
-	return validateIDTokenClaims(parts[1], expectedIssuer, expectedAudience, expectedNonce, now)
 }
 
 func (c *Client) verifyIDTokenCached(
@@ -175,6 +132,7 @@ func (c *Client) getJWKSKeys(ctx context.Context, jwksURL string, forceRefresh b
 			if c.jwksCache == nil {
 				c.jwksCache = make(map[string]cachedJWKS)
 			}
+			pruneMetadataCache(c.jwksCache, fetched, func(v cachedJWKS) time.Time { return v.expiresAt })
 			c.jwksCache[jwksURL] = res
 		}
 		c.jwksMu.Unlock()
@@ -208,6 +166,9 @@ func fetchJWKSKeys(ctx context.Context, httpClient *http.Client, jwksURL string,
 func parseJWTEnvelope(expectedIssuer, expectedAudience, rawJWT string) ([]string, jwtHeader, []byte, error) {
 	if expectedAudience == "" || expectedIssuer == "" {
 		return nil, jwtHeader{}, nil, fmt.Errorf("%w: expected issuer and audience are required", ErrInvalidIDToken)
+	}
+	if len(rawJWT) > 64<<10 {
+		return nil, jwtHeader{}, nil, ErrInvalidIDToken
 	}
 	parts := strings.Split(strings.TrimSpace(rawJWT), ".")
 	if len(parts) != 3 {
@@ -285,7 +246,7 @@ func validateIDTokenClaims(payloadSegment, expectedIssuer, expectedAudience, exp
 		return ExternalProfile{}, ErrInvalidIDToken
 	}
 	if expectedNonce != "" {
-		if subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
+		if !cryptox.ConstantTimeEqual(claims.Nonce, expectedNonce) {
 			return ExternalProfile{}, ErrInvalidIDToken
 		}
 	}

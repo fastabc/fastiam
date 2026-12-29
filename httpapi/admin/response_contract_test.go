@@ -57,6 +57,9 @@ func TestAdminPageContracts(t *testing.T) {
 		if err := tx.AppendLoginEvent(ctx, da.LoginEvent{ID: "anonymous", RealmID: realm, IP: "192.0.2.2", OccurredAt: now}); err != nil {
 			return err
 		}
+		if err := tx.CreateGroup(ctx, id.Group{ID: "grp_contract", RealmID: realm, ScopeID: authz.RootScopeID, Name: "Ops", MemberIDs: []string{account.ID}, CreatedAt: now, UpdatedAt: now}); err != nil {
+			return err
+		}
 		return tx.CreateGrant(ctx, authz.ResourceGrant{
 			ID: "grant", RealmID: realm, ScopeID: authz.RootScopeID, ResourceID: "doc-1", ResourceType: "doc",
 			SubjectType: authz.SubjectTypeAccount, SubjectID: account.ID, Action: "app:doc.read", Effect: authz.EffectAllow, CreatedAt: now,
@@ -66,6 +69,7 @@ func TestAdminPageContracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ path, name, field string }{
+		{"/groups", "IAMGroup", "member_count"},
 		{"/bindings", "IAMBinding", "subject_username"},
 		{"/grants", "IAMGrant", "subject_username"},
 		{"/sessions", "IAMSession", "username"},
@@ -146,6 +150,26 @@ func TestListAuditsEnrichesAccountActorName(t *testing.T) {
 	for idStr, wantName := range want {
 		if got[idStr] != wantName {
 			t.Errorf("audit %s actor_name = %q, want %q", idStr, got[idStr], wantName)
+		}
+	}
+}
+
+func TestOpenAPIVersionsAlignedTo037(t *testing.T) {
+	for _, name := range []string{"admin", "identity", "pdp"} {
+		raw, err := os.ReadFile("../../api/openapi/v1/" + name + ".json")
+		if err != nil {
+			t.Fatalf("%s.json: %v", name, err)
+		}
+		var doc struct {
+			Info struct {
+				Version string `json:"version"`
+			} `json:"info"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("%s.json: %v", name, err)
+		}
+		if doc.Info.Version != "0.3.7" {
+			t.Errorf("%s.json info.version = %q, want 0.3.7", name, doc.Info.Version)
 		}
 	}
 }

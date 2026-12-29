@@ -3,6 +3,8 @@ package iam
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/fastabc/fastiam/domain"
@@ -11,6 +13,8 @@ import (
 	storage "github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
 )
+
+var avatarPresetPattern = regexp.MustCompile(`^preset:[a-zA-Z0-9_-]{1,64}$`)
 
 // ProfilePatch only permits non-privileged account fields. Hosts validate
 // avatar origins at the HTTP boundary.
@@ -58,7 +62,14 @@ func (s *AuthService) UpdateProfile(ctx context.Context, p domainid.Principal, p
 			}
 		}
 		if patch.AvatarURL != nil {
-			acc.AvatarURL = *patch.AvatarURL
+			rawAvatar := strings.TrimSpace(*patch.AvatarURL)
+			if rawAvatar != "" && !avatarPresetPattern.MatchString(rawAvatar) {
+				u, uerr := url.Parse(rawAvatar)
+				if uerr != nil || len(rawAvatar) > 512 || u.Hostname() == "" || u.User != nil || strings.Contains(rawAvatar, "\\") || (u.Scheme != "https" && u.Scheme != "http") {
+					return domain.ErrInvalid
+				}
+			}
+			acc.AvatarURL = rawAvatar
 		}
 		acc.UpdatedAt = now
 		if err := tx.UpdateAccount(ctx, acc); err != nil {
@@ -66,7 +77,7 @@ func (s *AuthService) UpdateProfile(ctx context.Context, p domainid.Principal, p
 		}
 		return s.audit.RecordOnTx(ctx, tx, domainaudit.Input{
 			RealmID: rm.ID, ScopeID: rm.RootScopeID, ActorID: p.AccountID, ActorName: p.DisplayName,
-			ResourceType: "account", ResourceID: acc.ID, Target: acc.ID, Action: "identity.profile.update", Result: domainaudit.OutcomeSuccess, OccurredAt: now,
+			ResourceType: "account", ResourceID: acc.ID, Target: acc.ID, Action: domainaudit.ActionAccountUpdateProfile, Result: domainaudit.OutcomeSuccess, OccurredAt: now,
 		})
 	})
 	if err != nil {
@@ -98,7 +109,10 @@ func (s *AuthService) changePassword(ctx context.Context, principal domainid.Pri
 	if err != nil {
 		return err
 	}
-	if !rm.Enabled || !rm.AuthPolicy.PasswordLoginEnabled {
+	if !rm.Enabled {
+		return ErrRealmDisabled
+	}
+	if !rm.AuthPolicy.PasswordLoginEnabled {
 		return ErrLocalPasswordDisabled
 	}
 	now := s.now().UTC()
@@ -151,6 +165,9 @@ func (s *AuthService) changePassword(ctx context.Context, principal domainid.Pri
 		if err != nil {
 			return err
 		}
+		if !current.Enabled {
+			return ErrRealmDisabled
+		}
 		if !current.AuthPolicy.PasswordLoginEnabled {
 			return ErrLocalPasswordDisabled
 		}
@@ -177,7 +194,7 @@ func (s *AuthService) changePassword(ctx context.Context, principal domainid.Pri
 		if err != nil {
 			return err
 		}
-		token, hash, err := s.tokens.Issue(s.sessionTokenPrefix(current.ID), sessionTokenDomain(current.ID))
+		token, hash, err := s.tokens.Issue(s.tokenPolicy.SessionPrefix(current.ID), s.tokenPolicy.SessionDomain(current.ID))
 		if err != nil {
 			return err
 		}

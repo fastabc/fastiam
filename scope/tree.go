@@ -186,13 +186,6 @@ func (s *Service) CreateNodeOnTx(ctx context.Context, tx storage.Store, n authz.
 			return authz.ScopeNode{}, err
 		}
 	} else {
-		if n.ID == "" {
-			id, err := cryptox.RandomID("scp")
-			if err != nil {
-				return authz.ScopeNode{}, err
-			}
-			n.ID = id
-		}
 		if err := authz.ValidateScopeID(n.ID); err != nil {
 			return authz.ScopeNode{}, err
 		}
@@ -308,6 +301,12 @@ func (s *Service) MoveSubtreeOnTx(ctx context.Context, tx storage.Store, nodeID,
 	if newParent.Depth+1+maxRelDepth > maxDepth {
 		return authz.ScopeNode{}, authz.ScopeNode{}, authz.ErrMaxDepthExceeded
 	}
+	if err := ensureSubtreeNotAnchoredByRealm(ctx, tx, node, subtree); err != nil {
+		return authz.ScopeNode{}, authz.ScopeNode{}, err
+	}
+	if err := ensureMovePreservesRealmBoundary(ctx, tx, node.Path, newParent.Path); err != nil {
+		return authz.ScopeNode{}, authz.ScopeNode{}, err
+	}
 	guards := s.snapshotGuards()
 	if len(guards) > 0 {
 		subtreeIDs := collectSubtreeIDs(node, subtree)
@@ -337,6 +336,31 @@ func (s *Service) MoveSubtree(ctx context.Context, nodeID, newParentID string) (
 		return err
 	})
 	return moved, err
+}
+
+// ensureMovePreservesRealmBoundary rejects moving a node across any non-system
+// Realm's RootScopeID boundary so scopes cannot be shifted into or out of another realm.
+func ensureMovePreservesRealmBoundary(ctx context.Context, tx storage.Store, oldPath, newParentPath string) error {
+	realms, err := tx.ListRealms(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rm := range realms {
+		if rm.System || rm.RootScopeID == "" || rm.RootScopeID == authz.RootScopeID {
+			continue
+		}
+		rootNode, err := tx.GetScopeNode(ctx, rm.RootScopeID)
+		if errors.Is(err, domain.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if IsWithinSubtree(oldPath, rootNode.Path) != IsWithinSubtree(newParentPath, rootNode.Path) {
+			return fmt.Errorf("%w: move crosses boundary of realm %q (root_scope_id=%q)", storage.ErrScopeAnchoredRealm, rm.ID, rm.RootScopeID)
+		}
+	}
+	return nil
 }
 
 // ensureSubtreeNotAnchoredByRealm rejects deleting or purging any scope whose subtree
@@ -462,12 +486,6 @@ func (s *Service) PurgeSubtreeOnTx(ctx context.Context, tx storage.Store, id str
 		return nil, err
 	}
 	return subtreeIDs, nil
-}
-
-// PurgeOnTx permanently deletes a soft-deleted node inside an existing transaction.
-func (s *Service) PurgeOnTx(ctx context.Context, tx storage.Store, id string) error {
-	_, err := s.PurgeSubtreeOnTx(ctx, tx, id)
-	return err
 }
 
 // Purge permanently deletes a soft-deleted node and its scoped policy/group/credential/module state,

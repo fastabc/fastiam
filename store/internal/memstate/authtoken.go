@@ -8,6 +8,10 @@ import (
 )
 
 func (st *State) PutPasswordReset(reset domainid.PasswordReset) error {
+	if existing, exists := st.PasswordResets[reset.TokenHash]; exists &&
+		!(existing.RealmID == reset.RealmID && existing.AccountID == reset.AccountID) {
+		return domain.ErrConflict
+	}
 	if reset.CreatedAt.IsZero() {
 		reset.CreatedAt = time.Now().UTC()
 	}
@@ -19,9 +23,6 @@ func (st *State) PutPasswordReset(reset domainid.PasswordReset) error {
 			st.emit("password_resets", k, true)
 		}
 	}
-	if _, exists := st.PasswordResets[reset.TokenHash]; exists {
-		return domain.ErrConflict
-	}
 	st.PasswordResets[reset.TokenHash] = reset
 	st.emit("password_resets", reset.TokenHash, false)
 	return nil
@@ -29,15 +30,12 @@ func (st *State) PutPasswordReset(reset domainid.PasswordReset) error {
 
 func (st *State) ConsumePasswordReset(realmID, tokenHash string, now time.Time) (string, error) {
 	r, ok := st.PasswordResets[tokenHash]
-	if !ok || r.RealmID != realmID {
+	if !ok || r.RealmID != realmID || !now.Before(r.ExpiresAt) {
 		return "", domain.ErrNotFound
 	}
 	st.cowPasswordResets()
 	delete(st.PasswordResets, tokenHash)
 	st.emit("password_resets", tokenHash, true)
-	if !now.Before(r.ExpiresAt) {
-		return "", domain.ErrNotFound
-	}
 	return r.AccountID, nil
 }
 
@@ -66,15 +64,12 @@ func (st *State) CreateOAuthAuthCode(code domainid.OAuthAuthCode) error {
 
 func (st *State) ConsumeOAuthAuthCode(codeHash string, now time.Time) (domainid.OAuthAuthCode, error) {
 	code, ok := st.AuthCodes[codeHash]
-	if !ok {
+	if !ok || !now.Before(code.ExpiresAt) {
 		return domainid.OAuthAuthCode{}, domain.ErrNotFound
 	}
 	st.cowAuthCodes()
 	delete(st.AuthCodes, codeHash)
 	st.emit("auth_codes", codeHash, true)
-	if !now.Before(code.ExpiresAt) {
-		return domainid.OAuthAuthCode{}, domain.ErrNotFound
-	}
 	return code, nil
 }
 

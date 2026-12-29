@@ -13,8 +13,8 @@ import (
 	"github.com/fastabc/fastiam/domain"
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
+	"github.com/fastabc/fastiam/scope"
 	storage "github.com/fastabc/fastiam/store"
-	"github.com/fastabc/fastkit/cryptox"
 )
 
 const (
@@ -43,7 +43,7 @@ func machinePermissions(raw string, allowed []string) ([]string, error) {
 
 // IsClientCredentialsToken identifies tokens issued for client_credentials grants.
 func (s *AuthService) IsClientCredentialsToken(raw string) bool {
-	return strings.HasPrefix(raw, s.machinePrefixBase())
+	return strings.HasPrefix(raw, s.tokenPolicy.MachineTokenPrefix)
 }
 
 func machineRealmEnabled(r domainid.Realm) bool {
@@ -74,6 +74,22 @@ func validateClientCredentialsBinding(ctx context.Context, st storage.Store, rea
 			return fmt.Errorf("%w: %w", ErrInvalidClient, err)
 		}
 	}
+	if grant.ScopeID != "" {
+		targetNode, err := st.GetScopeNode(ctx, grant.ScopeID)
+		if errors.Is(err, domain.ErrNotFound) || (err == nil && targetNode.DeletedAt != nil) {
+			return fmt.Errorf("%w: client_credentials scope_id does not exist or is deleted", ErrInvalidClient)
+		}
+		if err != nil {
+			return err
+		}
+		realmRoot, err := st.GetScopeNode(ctx, realm.RootScopeID)
+		if err != nil {
+			return err
+		}
+		if !scope.IsWithinSubtree(targetNode.Path, realmRoot.Path) {
+			return fmt.Errorf("%w: client_credentials scope_id lies outside realm root subtree", ErrInvalidClient)
+		}
+	}
 	account, err := st.GetAccount(ctx, realm.ID, grant.ServiceAccountID)
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return err
@@ -85,10 +101,6 @@ func validateClientCredentialsBinding(ctx context.Context, st storage.Store, rea
 		return fmt.Errorf("%w: client_credentials requires an active same-realm service account", ErrInvalidClient)
 	}
 	return nil
-}
-
-func machineSecretKey(realmID string) string {
-	return cryptox.Domain("oidc", "client_credentials", realmID)
 }
 
 func (s *OIDCServer) takeMachineLimit(ctx context.Context, key string, limit int) error {
@@ -115,8 +127,51 @@ func (s *OIDCServer) ExchangeClientCredentials(ctx context.Context, realmID, cli
 			return OIDCTokenResponse{}, err
 		}
 	}
+	// Perform client lookup, host grant resolver callback, and per-client rate limiting
+	// outside the audit write transaction so external callbacks cannot prolong DB locks.
+	preRm, err := s.auth.realms.Get(ctx, realmID)
+	if errors.Is(err, domain.ErrNotFound) || (err == nil && !machineRealmEnabled(preRm)) {
+		return OIDCTokenResponse{}, ErrUnsupportedGrantType
+	}
+	if err != nil {
+		return OIDCTokenResponse{}, err
+	}
+	preClient, err := s.auth.store.GetClient(ctx, preRm.ID, clientID)
+	if errors.Is(err, domain.ErrNotFound) {
+		return OIDCTokenResponse{}, ErrInvalidClientSecret
+	}
+	if err != nil {
+		return OIDCTokenResponse{}, err
+	}
+	preGrant := preClient.ClientCredentials
+	if !preClient.Enabled || preClient.Kind != domainid.ClientKindService || preClient.Public || preGrant == nil ||
+		!s.auth.clients.VerifySecret(preClient, secret) {
+		return OIDCTokenResponse{}, ErrInvalidClientSecret
+	}
+	if audience != "" && preGrant.Audience != "" && preGrant.Audience != audience {
+		return OIDCTokenResponse{}, ErrInvalidGrant
+	}
+	effAud := cmp.Or(audience, preGrant.Audience)
+	allowed := preGrant.Permissions
+	if s.auth.clientGrants != nil {
+		hostAllowed, err := s.auth.clientGrants(ctx, preClient, effAud)
+		if err != nil || len(hostAllowed) == 0 {
+			return OIDCTokenResponse{}, ErrUnsupportedGrantType
+		}
+		allowed = hostAllowed
+	}
+	perm, err := machinePermissions(scope, preGrant.Permissions)
+	if err != nil {
+		return OIDCTokenResponse{}, err
+	}
+	if _, err := machinePermissions(strings.Join(perm, " "), allowed); err != nil {
+		return OIDCTokenResponse{}, err
+	}
+	if err := s.takeMachineLimit(ctx, "oidc:machine:issue:"+preRm.ID+":"+preClient.ID, 30); err != nil {
+		return OIDCTokenResponse{}, err
+	}
 	var out OIDCTokenResponse
-	err := s.auth.withAuditTx(ctx, func(st storage.Store) error {
+	err = s.auth.withAuditTx(ctx, func(st storage.Store) error {
 		rm, err := st.GetRealm(ctx, realmID)
 		if errors.Is(err, domain.ErrNotFound) || (err == nil && !machineRealmEnabled(rm)) {
 			return ErrUnsupportedGrantType
@@ -133,26 +188,13 @@ func (s *OIDCServer) ExchangeClientCredentials(ctx context.Context, realmID, cli
 		}
 		grant := c.ClientCredentials
 		if !c.Enabled || c.Kind != domainid.ClientKindService || c.Public || grant == nil ||
-			!s.auth.clients.VerifySecret(c, secret) {
+			c.Revision != preClient.Revision || !s.auth.clients.VerifySecret(c, secret) {
 			return ErrInvalidClientSecret
 		}
 		if audience != "" && grant.Audience != "" && grant.Audience != audience {
 			return ErrInvalidGrant
 		}
-		effAud := cmp.Or(audience, grant.Audience)
-		allowed := grant.Permissions
-		if s.auth.clientGrants != nil {
-			hostAllowed, err := s.auth.clientGrants(ctx, c, effAud)
-			if err != nil || len(hostAllowed) == 0 {
-				return ErrUnsupportedGrantType
-			}
-			allowed = hostAllowed
-		}
-		perm, err := machinePermissions(scope, grant.Permissions)
-		if err != nil {
-			return err
-		}
-		if _, err := machinePermissions(strings.Join(perm, " "), allowed); err != nil {
+		if _, err := machinePermissions(strings.Join(perm, " "), grant.Permissions); err != nil {
 			return err
 		}
 		account, err := st.GetAccount(ctx, rm.ID, grant.ServiceAccountID)
@@ -166,10 +208,7 @@ func (s *OIDCServer) ExchangeClientCredentials(ctx context.Context, realmID, cli
 		if account.Kind != domainid.AccountKindService || accountAvailable(account, now) != nil {
 			return ErrInvalidGrant
 		}
-		if err := s.takeMachineLimit(ctx, "oidc:machine:issue:"+rm.ID+":"+c.ID, 30); err != nil {
-			return err
-		}
-		raw, tokenHash, err := s.auth.tokens.Issue(s.auth.machinePrefixBase()+rm.ID+".", machineSecretKey(rm.ID))
+		raw, tokenHash, err := s.auth.tokens.Issue(s.auth.tokenPolicy.MachinePrefix(rm.ID), s.auth.tokenPolicy.MachineDomain(rm.ID))
 		if err != nil {
 			return err
 		}
@@ -206,7 +245,7 @@ func (s *OIDCServer) ExchangeClientCredentials(ctx context.Context, realmID, cli
 
 // AuthenticateClientCredentials verifies a machine bearer token for audience.
 func (s *OIDCServer) AuthenticateClientCredentials(ctx context.Context, realmID, raw, audience string) (domainid.Principal, error) {
-	ref, err := s.auth.tokens.Hash(s.auth.machinePrefixBase()+realmID+".", machineSecretKey(realmID), raw)
+	ref, err := s.auth.tokens.Hash(s.auth.tokenPolicy.MachinePrefix(realmID), s.auth.tokenPolicy.MachineDomain(realmID), raw)
 	if err != nil {
 		return domainid.Principal{}, ErrInvalidAccessToken
 	}
@@ -263,7 +302,7 @@ func (s *AuthService) verifyMachineCredential(ctx context.Context, st storage.St
 		return invalid()
 	}
 	return domainid.Principal{
-		Kind: acc.Kind, RealmID: acc.RealmID, AccountID: acc.ID, DisplayName: acc.DisplayName, ClientID: c.ID,
+		Kind: acc.Kind, RealmID: acc.RealmID, AccountID: acc.ID, DisplayName: acc.DisplayName, Username: acc.Username, Email: acc.Email, ClientID: c.ID,
 		CredentialKind: domainid.AuthenticatedClientCredentials, CredentialID: ref,
 		Ceiling: &domainid.CredentialCeiling{OwnerID: acc.ID, ScopeID: cmp.Or(t.Audience.ScopeID, rm.RootScopeID), Permissions: perm, ExactScope: true},
 	}, nil

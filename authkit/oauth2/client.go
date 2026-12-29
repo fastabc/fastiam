@@ -250,14 +250,14 @@ func (c *Client) FetchUserInfo(ctx context.Context, p *Provider, token TokenResp
 	}
 
 	var idProfile *ExternalProfile
-	if p.kind != PresetApple && p.kind != PresetAzureADB2C && p.jwksURL != "" {
+	if p.kind != PresetApple && p.jwksURL != "" {
 		if strings.TrimSpace(token.IDToken) != "" {
 			verified, err := c.fetchIDTokenProfile(ctx, p, token, opts)
 			if err != nil {
 				return ExternalProfile{}, err
 			}
 			idProfile = &verified
-		} else if p.kind == PresetOIDC && strings.TrimSpace(opts.Nonce) != "" {
+		} else if strings.TrimSpace(opts.Nonce) != "" {
 			return ExternalProfile{}, fmt.Errorf("%w: oidc id_token is required to verify nonce", ErrInvalidIDToken)
 		}
 	}

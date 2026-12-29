@@ -17,7 +17,7 @@ import (
 func BenchmarkPolicyEngine_HighCardinalityScope(b *testing.B) {
 	for _, n := range []int{1, 1000} {
 		b.Run(fmt.Sprintf("bindings=%d", n), func(b *testing.B) {
-			eng, reqs := policyBenchmarkFixture(b, n)
+			_, eng, reqs := policyBenchmarkFixture(b, n)
 			ctx := b.Context()
 			b.ReportAllocs()
 			for b.Loop() {
@@ -32,7 +32,7 @@ func BenchmarkPolicyEngine_HighCardinalityScope(b *testing.B) {
 // Each op is the same five permissions for one principal and scope. Preserve
 // both baselines when adding a batch API that does not construct traces.
 func BenchmarkPolicyEngine_CheckMany(b *testing.B) {
-	eng, reqs := policyBenchmarkFixture(b, 1)
+	st, eng, reqs := policyBenchmarkFixture(b, 1)
 	b.Run("serial_5", func(b *testing.B) {
 		ctx := b.Context()
 		b.ReportAllocs()
@@ -48,7 +48,12 @@ func BenchmarkPolicyEngine_CheckMany(b *testing.B) {
 		ctx := b.Context()
 		b.ReportAllocs()
 		for b.Loop() {
-			decisions, err := eng.BatchCheck(ctx, reqs)
+			var decisions []authz.PolicyDecision
+			err := st.WithSnapshot(ctx, func(tx storage.Store) error {
+				var e error
+				decisions, _, e = eng.EvaluateBatchOnSnapshot(ctx, tx, reqs)
+				return e
+			})
 			if err != nil || len(decisions) != len(reqs) {
 				b.Fatalf("batch: length=%d err=%v", len(decisions), err)
 			}
@@ -76,7 +81,7 @@ func BenchmarkPolicyEngine_CheckMany(b *testing.B) {
 	})
 }
 
-func policyBenchmarkFixture(b *testing.B, bindings int) (*policy.Engine, []authz.PolicyRequest) {
+func policyBenchmarkFixture(b *testing.B, bindings int) (storage.Store, *policy.Engine, []authz.PolicyRequest) {
 	b.Helper()
 	ctx := b.Context()
 	st := memory.New()
@@ -132,5 +137,5 @@ func policyBenchmarkFixture(b *testing.B, bindings int) (*policy.Engine, []authz
 	if ok, err := eng.Check(ctx, reqs[0]); err != nil || !ok {
 		b.Fatalf("warm up: allowed=%v err=%v", ok, err)
 	}
-	return eng, reqs
+	return st, eng, reqs
 }

@@ -62,7 +62,7 @@ func (b *ObjectStoreBackend) selector(prefix string) objstore.Range {
 
 func (b *ObjectStoreBackend) Get(ctx context.Context, key string) (Entry, error) {
 	obj, err := b.st.Get(ctx, b.key(key))
-	if errors.Is(err, objstore.ErrNotFound) {
+	if errors.Is(err, objstore.ErrNotFound) || errors.Is(err, objstore.ErrInvalidKey) {
 		return Entry{Key: key}, domain.ErrNotFound
 	}
 	if err != nil {
@@ -80,6 +80,21 @@ func (b *ObjectStoreBackend) List(ctx context.Context, prefix string) ([]Entry, 
 	out := make([]Entry, 0, len(view.Objects[r]))
 	for _, obj := range view.Objects[r] {
 		out = append(out, Entry{Key: obj.Key.Name, Value: obj.Data, Version: obj.Revision})
+	}
+	return out, nil
+}
+
+func (b *ObjectStoreBackend) listVersions(ctx context.Context, prefix string) (map[string]int64, error) {
+	r := b.selector(prefix)
+	r.KeysOnly = true
+	view, err := b.st.View(ctx, []objstore.Range{r})
+	if err != nil {
+		return nil, err
+	}
+	objs := view.Objects[r]
+	out := make(map[string]int64, len(objs))
+	for _, obj := range objs {
+		out[obj.Key.Name] = obj.Revision
 	}
 	return out, nil
 }

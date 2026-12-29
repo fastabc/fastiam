@@ -248,6 +248,12 @@ func TestOAuthTwoStageMFAChallengeTypoRateLimitAndRecovery(t *testing.T) {
 	if _, _, err := f.svc.VerifyOAuthMFAChallenge(ctx, "app", chal1.ChallengeToken, wrongCode, "198.51.100.2", "TestUA", true); !errors.Is(err, identity.ErrInvalidTOTP) {
 		t.Fatalf("typo attempt: %v", err)
 	}
+	// Enrollment code replay is rejected immediately (F15); advance to the next 30s step.
+	if _, _, err := f.svc.VerifyOAuthMFAChallenge(ctx, "app", chal1.ChallengeToken, enrollCode, "198.51.100.2", "TestUA", true); !errors.Is(err, identity.ErrTOTPReplayed) {
+		t.Fatalf("enrollment code replay: %v", err)
+	}
+	f.now = f.now.Add(30 * time.Second)
+	enrollCode, _ = totp.GenerateCode(setup.Secret, f.now)
 	if res1, prof1, err := f.svc.VerifyOAuthMFAChallenge(ctx, "app", chal1.ChallengeToken, enrollCode, "198.51.100.2", "TestUA", true); err != nil || res1.Token == "" || prof1.Subject != "mfa_user_1" {
 		t.Fatalf("VerifyOAuthMFAChallenge: res=%+v prof=%+v err=%v", res1, prof1, err)
 	}

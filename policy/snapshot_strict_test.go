@@ -117,14 +117,14 @@ func TestActiveWritePolicyDoesNotReadOrPublishSharedCache(t *testing.T) {
 	if ok, err := e.Check(t.Context(), req); err != nil || ok {
 		t.Fatalf("committed check: allowed=%v err=%v", ok, err)
 	}
-	dirty, rev, err := e.EvaluateBatchOnTx(t.Context(), writing, []authz.PolicyRequest{req})
+	dirty, rev, err := e.evaluateBatch(t.Context(), writing, false, true, []authz.PolicyRequest{req})
 	if err != nil || rev != 8 || len(dirty) != 1 || !dirty[0].Allowed {
 		t.Fatalf("write snapshot: rev=%d decisions=%+v err=%v", rev, dirty, err)
 	}
 	// Before any writes, a cold transaction may build its base snapshot
 	// privately. That computation must never make an active tx the publisher.
 	e.cache.Store(nil)
-	if _, _, err := e.CheckOnTx(t.Context(), committed, 7, req); err != nil {
+	if _, _, err := e.loadSnapshotForTxObserved(t.Context(), committed, 7); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.CachedVersion(); got != 0 {

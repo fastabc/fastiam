@@ -9,12 +9,9 @@ import (
 	"github.com/fastabc/fastkit/netx"
 )
 
-// ErrInvalidAuthority is returned when an HTTP Host or authority string is malformed.
-var ErrInvalidAuthority = errors.New("middleware: invalid authority")
-
-// NormalizeAuthority canonicalizes an ASCII HTTP host[:port] via fastkit/netx,
+// normalizeAuthority canonicalizes an ASCII HTTP host[:port] via fastkit/netx,
 // stripping a single trailing DNS dot and default ports (80 for HTTP, 443 for HTTPS).
-func NormalizeAuthority(raw string, https bool) (string, error) {
+func normalizeAuthority(raw string, https bool) (string, error) {
 	defaultPort := uint16(80)
 	if https {
 		defaultPort = 443
@@ -26,7 +23,7 @@ func NormalizeAuthority(raw string, https bool) (string, error) {
 		UnmapIPv4Mapped:  true,
 	})
 	if err != nil {
-		return "", ErrInvalidAuthority
+		return "", errors.New("middleware: invalid authority")
 	}
 	return a.Canonical, nil
 }
@@ -41,11 +38,13 @@ func RequestMetaForRequest(r *http.Request) domain.RequestMeta {
 		return m
 	}
 	m := domain.RequestMeta{
-		IP:        domain.NormalizeIP(r.RemoteAddr),
 		HTTPS:     r.TLS != nil,
 		UserAgent: r.UserAgent(),
 	}
-	if auth, err := NormalizeAuthority(r.Host, m.HTTPS); err == nil {
+	if addr, err := netx.ParseRemoteAddr(r.RemoteAddr); err == nil {
+		m.IP = addr.String()
+	}
+	if auth, err := normalizeAuthority(r.Host, m.HTTPS); err == nil {
 		m.Authority = auth
 	}
 	return m

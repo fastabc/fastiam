@@ -9,6 +9,7 @@ import (
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/policy"
+	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/memory"
 )
 
@@ -97,5 +98,54 @@ func TestResourceConstraintGrantEnforcement(t *testing.T) {
 	})
 	if err != nil || allowedNil {
 		t.Fatalf("nil constraint target must fail closed: allowed=%v err=%v", allowedNil, err)
+	}
+
+	// F02: constrained DENY grant must fail closed when ConstraintTarget is absent (including typed nil).
+	if _, err := st.WithPolicyTx(ctx, func(tx store.Store) error {
+		if err := tx.UpsertRole(ctx, authz.PolicyRole{
+			ID: "r_read", RealmID: "r1", ScopeID: authz.RootScopeID, Name: "Read",
+			Rules:     map[string]authz.Effect{"cfg:item.read": authz.EffectAllow},
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		if err := tx.CreateBinding(ctx, authz.PolicyBinding{
+			ID: "b_read", RealmID: "r1", ScopeID: authz.RootScopeID,
+			SubjectType: authz.SubjectTypeAccount, SubjectID: "acc1", RoleID: "r_read", CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		return tx.CreateGrant(ctx, authz.ResourceGrant{
+			ID: "g_deny_prod", ScopeID: authz.RootScopeID, RealmID: "r1",
+			ResourceType: "appconfig", ResourceID: "cfg2",
+			SubjectType: authz.SubjectTypeAccount, SubjectID: "acc1",
+			Action: "cfg:item.read", Effect: authz.EffectDeny,
+			ConstraintJSON: json.RawMessage(`{"namespace":"prod"}`),
+			CreatedAt:      now,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		target any
+		want   bool
+	}{
+		{"dev allowed", "dev", true},
+		{"prod denied", "prod", false},
+		{"nil fail-closed", nil, false},
+		{"typed nil fail-closed", (*string)(nil), false},
+	} {
+		dec, err := eng.CheckDecision(ctx, authz.PolicyRequest{
+			Principal: p, Permission: "cfg:item.read", Now: now,
+			Target: authz.EvalTarget{
+				ScopeID:          authz.RootScopeID,
+				Resource:         &authz.ResourceRef{Type: "appconfig", ID: "cfg2"},
+				ConstraintTarget: tc.target,
+			},
+		})
+		if err != nil || dec.Allowed != tc.want {
+			t.Fatalf("deny grant %s: dec=%+v err=%v want=%v", tc.name, dec, err, tc.want)
+		}
 	}
 }

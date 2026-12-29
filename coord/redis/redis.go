@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/fastabc/fastiam/coord"
+	"github.com/fastabc/fastkit/syncx"
 	goredis "github.com/redis/go-redis/v9"
 )
 
@@ -402,18 +403,41 @@ func (hub *channelHub) advanceLocked(rev int64) {
 }
 
 // runChannelHub combines Redis Pub/Sub push notifications with periodic reconciliation
-// polling and bounded exponential backoff on transient Redis errors.
+// polling, jittered exponential backoff, and automatic Pub/Sub resubscribe on disconnects.
 func (c *Coordinator) runChannelHub(ctx context.Context, channel coord.RevisionChannel, hub *channelHub) {
 	pubsubChName := c.pubsubChannel(channel)
-	ps := c.db.Subscribe(ctx, pubsubChName)
-	var msgCh <-chan *goredis.Message
-	if ps != nil {
-		defer func() { _ = ps.Close() }()
-		msgCh = ps.Channel()
+	var (
+		ps             *goredis.PubSub
+		msgCh          <-chan *goredis.Message
+		subscribedAt   time.Time
+		nextSubAttempt time.Time
+	)
+	subscribe := func() {
+		if ps != nil {
+			_ = ps.Close()
+			ps = nil
+			msgCh = nil
+		}
+		if next := c.db.Subscribe(ctx, pubsubChName); next != nil {
+			ps = next
+			msgCh = next.Channel()
+		}
 	}
+	pollBackoff := syncx.Backoff{Base: c.poll, Max: max(c.poll*16, 10*time.Second)}
+	subBackoff := syncx.Backoff{Base: c.poll, Max: max(c.poll*16, 10*time.Second)}
+	healthyWindow := max(c.poll*2, time.Second)
+	subscribe()
+	if ps != nil {
+		subscribedAt = time.Now()
+	} else {
+		nextSubAttempt = time.Now().Add(subBackoff.Next())
+	}
+	defer func() {
+		if ps != nil {
+			_ = ps.Close()
+		}
+	}()
 
-	backoff := c.poll
-	maxBackoff := max(c.poll*16, 10*time.Second)
 	timer := time.NewTimer(c.poll)
 	defer timer.Stop()
 
@@ -423,8 +447,13 @@ func (c *Coordinator) runChannelHub(ctx context.Context, channel coord.RevisionC
 			return
 		case msg, ok := <-msgCh:
 			if !ok {
-				// Pub/Sub dropped; fall back to reconciliation timer only.
+				if ps != nil {
+					_ = ps.Close()
+					ps = nil
+				}
 				msgCh = nil
+				subBackoff.ResetIfHealthy(time.Since(subscribedAt), healthyWindow)
+				nextSubAttempt = time.Now().Add(subBackoff.Next())
 				continue
 			}
 			if msg == nil {
@@ -434,17 +463,26 @@ func (c *Coordinator) runChannelHub(ctx context.Context, channel coord.RevisionC
 				hub.broadcast(n)
 			}
 		case <-timer.C:
+			if ps == nil && !time.Now().Before(nextSubAttempt) {
+				subscribe()
+				if ps != nil {
+					subscribedAt = time.Now()
+					nextSubAttempt = time.Time{}
+				} else {
+					nextSubAttempt = time.Now().Add(subBackoff.Next())
+				}
+			}
 			n, err := c.revision(ctx, channel)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				c.logger.Warn("coord/redis: revision poll failed", "channel", string(channel), "err", err, "retry_in", backoff)
-				backoff = min(backoff*2, maxBackoff)
-				timer.Reset(backoff)
+				wait := pollBackoff.Next()
+				c.logger.Warn("coord/redis: revision poll failed", "channel", string(channel), "err", err, "retry_in", wait)
+				timer.Reset(wait)
 				continue
 			}
-			backoff = c.poll
+			pollBackoff.Reset()
 			hub.broadcast(n)
 			timer.Reset(c.poll)
 		}

@@ -9,7 +9,7 @@ GO ?= go
 PYTHON ?= python3
 GOPROXY ?= direct
 GOPRIVATE ?= github.com/fastabc/*
-VERSION ?= v0.3.5
+VERSION ?= v0.3.7
 RELEASE_TARGET ?=
 FASTRELEASE ?= fastrelease
 FASTRELEASE_POLICY_PATH ?= tools/release-policy.json
@@ -18,9 +18,7 @@ FASTRELEASE_VERSION ?= $(VERSION)
 FASTRELEASE_BASE ?=
 FASTRELEASE_API_VERSION ?= $(VERSION)
 FASTRELEASE_BASE_VERSION ?= v0.3.5
-# The one-time migration still compares against the previous published cohort;
-# never compare the v0.3.5 candidate against itself.
-FASTRELEASE_API_COMPARE_BASE = $(if $(and $(filter v0.3.5,$(FASTRELEASE_API_VERSION)),$(filter v0.3.5,$(FASTRELEASE_BASE_VERSION))),v0.3.1,$(FASTRELEASE_BASE_VERSION))
+FASTRELEASE_API_COMPARE_BASE = $(FASTRELEASE_BASE_VERSION)
 FASTRELEASE_API_GO ?= $(GO)
 FASTRELEASE_APIDIFF ?=
 FASTRELEASE_EVIDENCE ?=
@@ -54,8 +52,9 @@ check-imports:
 	$(GORUN) run tools/check-imports.go
 
 check-contracts:
-	$(GORUN) vet -mod=readonly ./httpapi/identity/testdata/fastui ./httpapi/admin/testdata/fastui
+	$(GORUN) vet -mod=readonly ./httpapi/identity/testdata/fastui ./httpapi/admin/testdata/fastui ./httpapi/admin/testdata/tiers
 	$(GORUN) build -mod=readonly -o /dev/null ./httpapi/identity/testdata/fastui
+	$(GORUN) build -mod=readonly -o /dev/null ./httpapi/admin/testdata/tiers
 	$(PYTHON) -m json.tool api/openapi/v1/identity.json > /dev/null
 	$(PYTHON) -m json.tool api/openapi/v1/pdp.json > /dev/null
 	$(PYTHON) -m json.tool api/openapi/v1/admin.json > /dev/null
@@ -64,7 +63,8 @@ check-contracts:
 	$(ASSERT_TESTS) "$$log" TestMeResponseContract TestIdentityResponseSchemasMatchWireFields TestAdminBFFPolicyVocabulary TestAdminOpenAPIRegistry TestAdminMountsAndCredentialBoundaries TestAdminRealmRoutingAndCommitEvents \
 		TestOperationsNativeSecretRotation TestOperationsLastSystemAdminGuard TestOperationsSeparationOfAccountAndRoleAdministration \
 		TestCookieOnlySelfServiceHTTP TestAdminInviteToCookieOnlyIdentity TestInviteOnlyRegistrationChecksAuthorityAtRedemption \
-		TestAdminPageContracts TestSelfSessionProjection TestLoginEventPageEnrichment
+		TestAdminPageContracts TestSelfSessionProjection TestLoginEventPageEnrichment \
+		TestAdminTiersAndCapabilities TestSecurityFiltersAndFacets
 
 docs-check:
 	PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B tools/doc_links.py

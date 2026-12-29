@@ -292,9 +292,9 @@ func TestSnapshotCacheSingleflightMetricsAndZeroNPlusOne(t *testing.T) {
 		t.Fatalf("Effective N+1: %+v", st.counts)
 	}
 
-	// EvaluateOnTx -> bypass metric.
-	if dec, err := eng.EvaluateOnTx(ctx, st, allowReq); err != nil || !dec.Allowed {
-		t.Fatalf("EvaluateOnTx: %+v %v", dec, err)
+	// EvaluateBatchOnSnapshot -> direct snapshot path.
+	if decs, _, err := eng.EvaluateBatchOnSnapshot(ctx, st, []authz.PolicyRequest{allowReq}); err != nil || len(decs) != 1 || !decs[0].Allowed {
+		t.Fatalf("EvaluateBatchOnSnapshot: %+v %v", decs, err)
 	}
 
 	// 200 concurrent goroutines on PolicyVersion bump -> singleflight coalesces to 1 ListAllBindings!
@@ -331,7 +331,7 @@ func TestSnapshotCacheSingleflightMetricsAndZeroNPlusOne(t *testing.T) {
 	}
 	metrics.mu.Lock()
 	defer metrics.mu.Unlock()
-	for _, want := range []string{"allow/miss", "allow/hit", "deny/hit", "allow/bypass", "deny/miss"} {
+	for _, want := range []string{"allow/miss", "allow/hit", "deny/hit", "deny/miss"} {
 		if metrics.evals[want] == 0 {
 			t.Errorf("missing metric %q: %+v", want, metrics.evals)
 		}
@@ -589,4 +589,58 @@ func BenchmarkPolicyEngine(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestActorCoversWildcardAndSharedRoleInheritedReserved(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	now := time.Now().UTC()
+	if err := st.CreateRealm(ctx, domainid.Realm{
+		ID: "biz", Name: "Biz", Enabled: true, RootScopeID: authz.RootScopeID,
+		Boundary: []string{"reports:*"}, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(ctx, domainid.Account{
+		ID: "u1", RealmID: "biz", Kind: domainid.AccountKindHuman, Email: "u1@example.test",
+		AdminState: domainid.AccountAdminEnabled, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertRole(ctx, authz.PolicyRole{
+		ID: "parent_admin", RealmID: "", SystemRealmOnly: false, ScopeID: authz.RootScopeID, Name: "Parent",
+		Rules:     map[string]authz.Effect{"reports:admin.read": authz.EffectAllow},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertRole(ctx, authz.PolicyRole{
+		ID: "biz_wild", RealmID: "biz", ScopeID: authz.RootScopeID, Name: "BizWild",
+		Rules:     map[string]authz.Effect{"reports:*": authz.EffectAllow},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateBinding(ctx, authz.PolicyBinding{
+		ID: "b1", RealmID: "biz", ScopeID: authz.RootScopeID,
+		SubjectType: authz.SubjectTypeAccount, SubjectID: "u1", RoleID: "biz_wild", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := policy.NewRegistry()
+	reg.RegisterPlatformReservedResourcePrefixes("reports:admin.")
+	eng := policy.NewEngine(st, reg)
+	actor := domainid.Principal{RealmID: "biz", AccountID: "u1"}
+
+	if err := eng.CheckAntiEscalationStrict(ctx, st, actor, authz.RootScopeID, []string{"reports:*"}); !errors.Is(err, policy.ErrPrivilegeEscalation) {
+		t.Fatalf("expected ErrPrivilegeEscalation for invalid realm boundary, got %v", err)
+	}
+	err := eng.ValidateRoleWrite(ctx, st, domainid.Principal{RealmID: domainid.SystemRealmID, AccountID: "sys"}, authz.PolicyRole{
+		ID: "shared_child", RealmID: "", SystemRealmOnly: false, ScopeID: authz.RootScopeID, Name: "SharedChild",
+		InheritsFrom: "parent_admin",
+	})
+	if !errors.Is(err, domain.ErrPlatformReservedPermission) {
+		t.Fatalf("expected ErrPlatformReservedPermission for shared role inheriting reserved rule, got %v", err)
+	}
 }

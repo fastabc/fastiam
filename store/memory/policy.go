@@ -3,14 +3,14 @@ package memory
 import (
 	"context"
 
-	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/internal/memstate"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (s *Store) UpsertRole(ctx context.Context, r authz.PolicyRole) error {
-	return s.mutate(ctx, true, func(st *memstate.State) error { st.UpsertRole(r); return nil })
+	return s.mutate(ctx, true, func(st *memstate.State) error { return st.UpsertRole(r) })
 }
 
 func (s *Store) GetRole(ctx context.Context, id string) (authz.PolicyRole, error) {
@@ -56,9 +56,9 @@ func (s *Store) ListAllBindings(ctx context.Context) ([]authz.PolicyBinding, err
 	return s.readState().ListAllBindings(), nil
 }
 
-func (s *Store) PageBindings(ctx context.Context, f store.BindingFilter) (domain.Page[authz.PolicyBinding], error) {
+func (s *Store) PageBindings(ctx context.Context, f store.BindingFilter) (pagex.Page[authz.PolicyBinding], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[authz.PolicyBinding]{}, err
+		return pagex.Page[authz.PolicyBinding]{}, err
 	}
 	return s.readState().PageBindings(f), nil
 }
@@ -85,9 +85,9 @@ func (s *Store) ListGrantsForResource(ctx context.Context, realmID, scopeID, res
 	return s.readState().ListGrantsForResource(realmID, scopeID, resourceType, resourceID), nil
 }
 
-func (s *Store) PageGrants(ctx context.Context, f store.GrantFilter) (domain.Page[authz.ResourceGrant], error) {
+func (s *Store) PageGrants(ctx context.Context, f store.GrantFilter) (pagex.Page[authz.ResourceGrant], error) {
 	if err := ctx.Err(); err != nil {
-		return domain.Page[authz.ResourceGrant]{}, err
+		return pagex.Page[authz.ResourceGrant]{}, err
 	}
 	return s.readState().PageGrants(f), nil
 }

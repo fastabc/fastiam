@@ -51,7 +51,7 @@ func (q CheckInput) Valid() bool {
 		return false
 	}
 	if q.ResourceID == "" && q.ResourceType == "" {
-		return true
+		return len(q.ResourceAttributes) == 0
 	}
 	return idPattern.MatchString(q.ResourceID) && idPattern.MatchString(q.ResourceType)
 }

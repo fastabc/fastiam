@@ -13,12 +13,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	pb "github.com/fastabc/fastiam/api/gen/authzv1"
+	"github.com/fastabc/fastkit/httpx"
 	"github.com/fastabc/fastkit/jsonx"
+	"github.com/fastabc/fastkit/netx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -44,11 +45,12 @@ var (
 )
 
 type Options struct {
-	Transport   string
-	Endpoint    string
-	Roots       *x509.CertPool
-	Certificate tls.Certificate
-	Timeout     time.Duration
+	Transport            string
+	Endpoint             string
+	Roots                *x509.CertPool
+	Certificate          tls.Certificate
+	GetClientCertificate func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
+	Timeout              time.Duration
 }
 
 type Client struct {
@@ -60,10 +62,17 @@ type Client struct {
 }
 
 func New(opts Options) (*Client, error) {
-	if opts.Roots == nil || len(opts.Certificate.Certificate) == 0 || opts.Certificate.PrivateKey == nil || opts.Timeout < 0 {
+	hasStaticCert := len(opts.Certificate.Certificate) > 0 && opts.Certificate.PrivateKey != nil
+	if opts.Roots == nil || (!hasStaticCert && opts.GetClientCertificate == nil) || opts.Timeout < 0 {
 		return nil, ErrInvalid
 	}
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: opts.Roots.Clone(), Certificates: []tls.Certificate{opts.Certificate}}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: opts.Roots.Clone()}
+	if hasStaticCert {
+		cfg.Certificates = []tls.Certificate{opts.Certificate}
+	}
+	if opts.GetClientCertificate != nil {
+		cfg.GetClientCertificate = opts.GetClientCertificate
+	}
 	c := &Client{timeout: opts.Timeout}
 	if c.timeout == 0 {
 		c.timeout = 2 * time.Second
@@ -76,15 +85,11 @@ func New(opts Options) (*Client, error) {
 			targetPrefix = "dns:///"
 			rawEndpoint = strings.TrimPrefix(rawEndpoint, "dns:///")
 		}
-		host, portStr, err := net.SplitHostPort(rawEndpoint)
-		if err != nil || host == "" || portStr == "" || strings.ContainsAny(rawEndpoint, "/?#@") {
+		auth, err := netx.ParseAuthority(rawEndpoint, netx.AuthorityOptions{RequireCanonical: true})
+		if err != nil || !auth.ExplicitPort || strings.ContainsAny(rawEndpoint, "/?#@") {
 			return nil, ErrInvalid
 		}
-		portNum, err := strconv.Atoi(portStr)
-		if err != nil || portNum < 1 || portNum > 65535 || strconv.Itoa(portNum) != portStr {
-			return nil, ErrInvalid
-		}
-		cfg.ServerName = host
+		cfg.ServerName = auth.Host
 		c.conn, err = grpc.NewClient(targetPrefix+rawEndpoint,
 			grpc.WithTransportCredentials(credentials.NewTLS(cfg)),
 			grpc.WithDisableRetry(),
@@ -227,20 +232,19 @@ func validToken(token string) bool {
 	if len(token) == 0 || len(token) > MaxTokenBytes {
 		return false
 	}
-	for _, ch := range token {
-		if ch <= 32 || ch > 126 || ch == ',' {
-			return false
-		}
-	}
-	return true
+	extracted := httpx.ExtractBearerHeader("Bearer " + token)
+	return extracted != "" && extracted == token
 }
 
-func valid(token string, q *pb.CheckRequest) bool {
-	if !validToken(token) || q == nil || q.ScopeId == "" || q.Permission == "" ||
+func valid(q *pb.CheckRequest) bool {
+	if q == nil || q.ScopeId == "" || q.Permission == "" ||
 		q.AtLeastRevision < 0 || len(q.ResourceAttributes) > MaxResourceAttributes || proto.Size(q) > maxBytes {
 		return false
 	}
 	if (q.ResourceType == "") != (q.ResourceId == "") {
+		return false
+	}
+	if q.ResourceType == "" && len(q.ResourceAttributes) > 0 {
 		return false
 	}
 	return true
@@ -271,7 +275,10 @@ func (c *Client) Check(ctx context.Context, token string, q *pb.CheckRequest) (*
 	if c == nil {
 		return nil, ErrUnavailable
 	}
-	if !valid(token, q) {
+	if !validToken(token) {
+		return nil, ErrUnauthorized
+	}
+	if !valid(q) {
 		return nil, ErrInvalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
@@ -306,8 +313,11 @@ func (c *Client) BatchCheck(ctx context.Context, token string, qs []*pb.CheckReq
 	if len(qs) == 0 || len(qs) > MaxBatchItems {
 		return nil, ErrInvalid
 	}
+	if !validToken(token) {
+		return nil, ErrUnauthorized
+	}
 	for _, q := range qs {
-		if !valid(token, q) {
+		if !valid(q) {
 			return nil, ErrInvalid
 		}
 	}

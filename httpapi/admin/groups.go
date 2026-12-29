@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/pagex"
 )
 
 func (c *request) listGroups() (any, error) {
@@ -23,7 +25,26 @@ func (c *request) listGroups() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return domain.NewPage(groups), nil
+	type groupView struct {
+		id.Group
+		ScopeName   string `json:"scope_name,omitempty"`
+		MemberCount int    `json:"member_count"`
+	}
+	scopes := make(map[string]string, len(groups))
+	out := make([]groupView, 0, len(groups))
+	for _, g := range groups {
+		scName, seen := scopes[g.ScopeID]
+		if !seen && g.ScopeID != "" {
+			if sc, err := c.scope(g.ScopeID); err == nil {
+				scName = sc.Name
+			} else if !errors.Is(err, domain.ErrNotFound) && !errors.Is(err, iam.ErrForbidden) {
+				return nil, err
+			}
+			scopes[g.ScopeID] = scName
+		}
+		out = append(out, groupView{Group: g, ScopeName: scName, MemberCount: len(g.MemberIDs)})
+	}
+	return pagex.NewPage(out), nil
 }
 
 type groupInput struct {
@@ -234,7 +255,7 @@ func (c *request) listGroupMembers() (any, error) {
 		}
 		out = append(out, v)
 	}
-	return domain.NewPage(out), nil
+	return pagex.NewPage(out), nil
 }
 
 func (c *request) changeMembers() (any, error) {

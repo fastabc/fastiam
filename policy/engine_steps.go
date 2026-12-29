@@ -320,26 +320,41 @@ func evaluateResourceGrants(
 		if !MatchPattern(g.Action, permission) {
 			continue
 		}
+		effect := authz.Effect(strings.ToUpper(string(g.Effect)))
 		if len(g.ConstraintJSON) > 0 {
 			var c ResourceConstraint
 			if lookupConstraint != nil {
 				c = lookupConstraint(g.ResourceType)
 			}
 			rule, parseErr := parseConstraint(c, g.ResourceType, []string{g.Action}, g.ConstraintJSON)
-			if parseErr != nil {
-				if authz.Effect(strings.ToUpper(string(g.Effect))) == authz.EffectDeny {
+			if parseErr != nil || absentValue(constraintTarget) {
+				if effect == authz.EffectDeny {
 					out.hasDeny = true
+					reasonTag := "fail-closed invalid constraint"
+					if parseErr == nil {
+						reasonTag = "fail-closed missing constraint target"
+					}
+					if !wantTrace {
+						if !wantReason {
+							return out, true, authz.PolicyDecision{Allowed: false, Revision: rev}, nil
+						}
+						return out, true, authz.PolicyDecision{
+							Allowed:  false,
+							Reason:   fmt.Sprintf("explicit DENY via resource_grant %s [%s]", g.ID, reasonTag),
+							Revision: rev,
+						}, nil
+					}
 					if out.denySource == "" {
-						out.denySource = fmt.Sprintf("resource_grant %s [fail-closed invalid constraint]", g.ID)
+						out.denySource = fmt.Sprintf("resource_grant %s [%s]", g.ID, reasonTag)
 					}
 				}
 				continue
 			}
-			if absentValue(constraintTarget) || !rule.Covers(constraintTarget) {
+			if !rule.Covers(constraintTarget) {
 				continue
 			}
 		}
-		switch authz.Effect(strings.ToUpper(string(g.Effect))) {
+		switch effect {
 		case authz.EffectDeny:
 			out.hasDeny = true
 			if !wantTrace {

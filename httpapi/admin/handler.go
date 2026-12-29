@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,7 +77,6 @@ type Config struct {
 
 type Handler struct {
 	cfg         Config
-	tier        Tier
 	rt          *fastiam.Runtime
 	handler     http.Handler
 	operations  []Operation
@@ -139,7 +139,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		(cfg.Mode == ModeSingleRealm && cfg.RealmRouting == RealmRoutingPath) || (cfg.Mode == ModeMultiRealm && cfg.RealmID != id.SystemRealmID) {
 		return nil, errors.New("httpapi/admin: invalid realm configuration")
 	}
-	h := &Handler{cfg: cfg, tier: tier, rt: rt}
+	h := &Handler{cfg: cfg, rt: rt}
 	h.invitations = rt.Invitations.WithAuthorizer(h.authorizeInvitation)
 	mux := http.NewServeMux()
 	for _, op := range routes {
@@ -170,6 +170,9 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 	// Mounted outside routes/h.operations so Operations() keeps permission-bearing domain routes only.
 	mux.HandleFunc("GET /capabilities", h.serveCapabilities)
+	if cfg.RealmRouting == RealmRoutingPath {
+		mux.HandleFunc("GET /realms/{realmId}/capabilities", h.serveCapabilities)
+	}
 	h.handler = mux
 	if cfg.HostSecurity != nil {
 		if cfg.CSRF.CookieName != "" || cfg.CSRF.HeaderName != "" || len(cfg.CSRF.AllowedOrigins) != 0 {
@@ -473,6 +476,16 @@ func writeError(w http.ResponseWriter, err error) {
 		middleware.WriteError(w, 404, "ERR_NOT_FOUND", "resource not found")
 	case is(domain.ErrConflict, iam.ErrInvitationUnavailable, authz.ErrScopeAnchored, authz.ErrScopeMoveBlocked):
 		middleware.WriteError(w, 409, "ERR_CONFLICT", "conflicting resource or policy version")
+	case is(iam.ErrRateLimited):
+		var rl iam.RateLimitError
+		if errors.As(err, &rl) && rl.Retry > 0 {
+			secs := int((rl.Retry + time.Second - 1) / time.Second)
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+		}
+		middleware.WriteError(w, http.StatusTooManyRequests, "ERR_RATE_LIMITED", "too many requests")
 	case is(httpx.ErrBodyTooLarge):
 		middleware.WriteError(w, 413, "ERR_PAYLOAD_TOO_LARGE", "request body too large")
 	case is(domain.ErrInvalid, httpx.ErrInvalidJSON, iam.ErrInvalidInvitation, iam.ErrInvalidClient, iam.ErrInvalidIdP, iam.ErrInvalidRealm, iam.ErrInvalidBoundary, iam.ErrInvalidRedirectURI, iam.ErrInvalidSPIFFEURI, policy.ErrInvalidPolicyWrite, policy.ErrInvalidCondition, policy.ErrRoleCycle, policy.ErrRoleScopeImmutable, policy.ErrScopeKindDisallowed, authz.ErrInvalidScopeKind, authz.ErrInvalidScopeID, authz.ErrInvalidScopePath, authz.ErrMaxDepthExceeded, authz.ErrScopeCycle):

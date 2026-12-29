@@ -16,7 +16,7 @@ func (s *AuthService) AuthenticateBoundSessionOnTx(ctx context.Context, tx stora
 	}
 	wantBinding := resolveBindingKey(ctx, s.sessionBinding)
 	rawToken = strings.TrimSpace(rawToken)
-	actual, ok := parseRealmFromToken(rawToken, s.sessionPrefixBase())
+	actual, ok := parseRealmFromToken(rawToken, s.tokenPolicy.SessionTokenPrefix)
 	if !ok {
 		return domainid.Principal{}, ErrUnauthorized
 	}

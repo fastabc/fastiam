@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -30,14 +31,21 @@ type securityFilterOptions struct {
 	IPs       []string `json:"ips"`
 	Countries []string `json:"countries"`
 	Cities    []string `json:"cities"`
+	Truncated bool     `json:"truncated,omitempty"`
 }
 
 func parseSecurityQuery(q url.Values) (securityQuery, error) {
 	out := securityQuery{
 		q:       strings.TrimSpace(q.Get("q")),
-		ip:      strings.TrimSpace(q.Get("ip")),
 		city:    strings.TrimSpace(q.Get("city")),
 		country: strings.TrimSpace(q.Get("country")),
+	}
+	if rawIP := strings.TrimSpace(q.Get("ip")); rawIP != "" {
+		addr, err := netip.ParseAddr(rawIP)
+		if err != nil || addr.Zone() != "" {
+			return securityQuery{}, domain.ErrInvalid
+		}
+		out.ip = addr.Unmap().String()
 	}
 	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
 		t, err := time.Parse(time.RFC3339Nano, raw)
@@ -62,14 +70,15 @@ func parseSecurityQuery(q url.Values) (securityQuery, error) {
 }
 
 func lookupGeoCached(cache map[string]*id.SessionGeo, lookup func(string) *id.SessionGeo, ip string) *id.SessionGeo {
-	if lookup == nil || ip == "" {
+	clean := strings.TrimSpace(ip)
+	if lookup == nil || clean == "" {
 		return nil
 	}
-	if geo, ok := cache[ip]; ok {
+	if geo, ok := cache[clean]; ok {
 		return geo
 	}
-	geo := lookup(ip)
-	cache[ip] = geo
+	geo := lookup(clean)
+	cache[clean] = geo
 	return geo
 }
 
@@ -144,23 +153,28 @@ func (fc *facetCollector) add(ip string, geo *id.SessionGeo, filterCountry, filt
 	}
 }
 
-func sortedFacetSlice(set map[string]struct{}) []string {
+func sortedFacetSlice(set map[string]struct{}) ([]string, bool) {
 	out := make([]string, 0, len(set))
 	for v := range set {
 		out = append(out, v)
 	}
 	slices.Sort(out)
-	if len(out) > maxFacetValues {
+	truncated := len(out) > maxFacetValues
+	if truncated {
 		out = out[:maxFacetValues]
 	}
-	return out
+	return out, truncated
 }
 
-func (fc *facetCollector) finalize() securityFilterOptions {
+func (fc *facetCollector) finalize(scanTruncated bool) securityFilterOptions {
+	ips, t1 := sortedFacetSlice(fc.ips)
+	countries, t2 := sortedFacetSlice(fc.countries)
+	cities, t3 := sortedFacetSlice(fc.cities)
 	return securityFilterOptions{
-		IPs:       sortedFacetSlice(fc.ips),
-		Countries: sortedFacetSlice(fc.countries),
-		Cities:    sortedFacetSlice(fc.cities),
+		IPs:       ips,
+		Countries: countries,
+		Cities:    cities,
+		Truncated: scanTruncated || t1 || t2 || t3,
 	}
 }
 
@@ -169,7 +183,7 @@ func (c *request) listSessionFilters() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	list, err := c.activeSessions("")
+	list, err := c.activeSessions(c.query.Get("account_id"))
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +196,7 @@ func (c *request) listSessionFilters() (any, error) {
 		geo := lookupGeoCached(geoCache, c.cfg.GeoLookup, s.IP)
 		fc.add(s.IP, geo, sf.country, sf.city)
 	}
-	return fc.finalize(), nil
+	return fc.finalize(false), nil
 }
 
 func (c *request) listAuditFilters() (any, error) {
@@ -192,7 +206,15 @@ func (c *request) listAuditFilters() (any, error) {
 	}
 	geoCache := make(map[string]*id.SessionGeo)
 	fc := newFacetCollector()
-	for offset, scanned := 0, 0; scanned < maxFilterScanRows; {
+	truncated := false
+	for offset, scanned := 0, 0; ; {
+		if scanned >= maxFilterScanRows {
+			truncated = true
+			break
+		}
+		if err := c.ctx.Err(); err != nil {
+			return nil, err
+		}
 		page, err := c.tx.PageAudits(c.ctx, store.AuditEventFilter{
 			RealmID: c.realm.ID,
 			Since:   sf.since,
@@ -213,7 +235,7 @@ func (c *request) listAuditFilters() (any, error) {
 			break
 		}
 	}
-	return fc.finalize(), nil
+	return fc.finalize(truncated), nil
 }
 
 func (c *request) listLoginEventFilters() (any, error) {
@@ -223,7 +245,15 @@ func (c *request) listLoginEventFilters() (any, error) {
 	}
 	geoCache := make(map[string]*id.SessionGeo)
 	fc := newFacetCollector()
-	for offset, scanned := 0, 0; scanned < maxFilterScanRows; {
+	truncated := false
+	for offset, scanned := 0, 0; ; {
+		if scanned >= maxFilterScanRows {
+			truncated = true
+			break
+		}
+		if err := c.ctx.Err(); err != nil {
+			return nil, err
+		}
 		page, err := c.tx.PageLoginEvents(c.ctx, store.LoginEventFilter{
 			RealmID: c.realm.ID,
 			Since:   sf.since,
@@ -244,5 +274,5 @@ func (c *request) listLoginEventFilters() (any, error) {
 			break
 		}
 	}
-	return fc.finalize(), nil
+	return fc.finalize(truncated), nil
 }

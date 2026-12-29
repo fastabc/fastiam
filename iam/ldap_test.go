@@ -11,6 +11,7 @@ import (
 
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	identity "github.com/fastabc/fastiam/iam"
+	"github.com/fastabc/fastkit/cryptox"
 )
 
 func TestLDAPMockFallbackLoginAndTestConnection(t *testing.T) {
@@ -176,4 +177,24 @@ func readBER(r interface{ Read([]byte) (int, error) }) (byte, []byte, error) {
 	}
 	buf, err := readExact(length)
 	return hdr[0], buf, err
+}
+
+func TestTestLDAPConfigForcesAllowLoopbackFalse(t *testing.T) {
+	f := newAuthFixture(t)
+	box, err := cryptox.NewSecretBox("k1", map[string][]byte{"k1": make([]byte, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idps, err := identity.NewIdPService(f.st, identity.NewRealmRegistry(f.st), box, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Caller attempts to smuggle AllowLoopback=true while service allowLoopbackLDAP=false.
+	err = idps.TestLDAPConfig(t.Context(), ldap.Config{
+		Enabled: true, Host: "127.0.0.1", Port: 389, BaseDN: "dc=example,dc=test",
+		UserFilter: "(uid=%s)", AllowLoopback: true,
+	})
+	if err == nil {
+		t.Fatal("TestLDAPConfig must reject loopback when allowLoopbackLDAP is false")
+	}
 }

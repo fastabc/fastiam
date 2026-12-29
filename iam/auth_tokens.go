@@ -104,11 +104,11 @@ func (s *AuthService) issueTokenCredentialOnStore(ctx context.Context, st storag
 
 	var prefix, domain string
 	if credType == domainid.CredentialTypeServiceKey {
-		prefix = s.svcTokenPrefix(rm.ID)
-		domain = svcTokenDomain(rm.ID)
+		prefix = s.tokenPolicy.ServiceKeyPrefix(rm.ID)
+		domain = s.tokenPolicy.ServiceKeyDomain(rm.ID)
 	} else {
-		prefix = s.patTokenPrefix(rm.ID)
-		domain = patTokenDomain(rm.ID)
+		prefix = s.tokenPolicy.PATPrefix(rm.ID)
+		domain = s.tokenPolicy.PATDomain(rm.ID)
 	}
 
 	raw, digest, err := s.tokens.Issue(prefix, domain)
@@ -141,10 +141,20 @@ func (s *AuthService) issueTokenCredentialOnStore(ctx context.Context, st storag
 		return "", domainid.Credential{}, err
 	}
 	if recordStandaloneAudit {
+		actorID, actorName := auditActorFromContext(ctx, acc.ID)
+		if actorID == acc.ID && actorName == "" {
+			actorName = strings.TrimSpace(acc.DisplayName)
+			if actorName == "" {
+				actorName = strings.TrimSpace(acc.Username)
+			}
+			if actorName == "" {
+				actorName = strings.TrimSpace(acc.Email)
+			}
+		}
 		if err := s.audit.RecordOnTx(ctx, st, domainaudit.Input{
 			RealmID:      rm.ID,
-			ActorID:      acc.ID,
-			ActorName:    acc.DisplayName,
+			ActorID:      actorID,
+			ActorName:    actorName,
 			ScopeID:      scopeOrDefault(scopeID, rm.RootScopeID),
 			ResourceType: "credential",
 			ResourceID:   cred.ID,
@@ -208,11 +218,11 @@ func (s *AuthService) authenticateTokenCredentialOnStore(
 
 	var prefix, domain string
 	if credType == domainid.CredentialTypeServiceKey {
-		prefix = s.svcTokenPrefix(rm.ID)
-		domain = svcTokenDomain(rm.ID)
+		prefix = s.tokenPolicy.ServiceKeyPrefix(rm.ID)
+		domain = s.tokenPolicy.ServiceKeyDomain(rm.ID)
 	} else {
-		prefix = s.patTokenPrefix(rm.ID)
-		domain = patTokenDomain(rm.ID)
+		prefix = s.tokenPolicy.PATPrefix(rm.ID)
+		domain = s.tokenPolicy.PATDomain(rm.ID)
 	}
 	if !strings.HasPrefix(rawToken, prefix) {
 		return domainid.Principal{}, domainid.Credential{}, ErrRealmMismatch
@@ -269,6 +279,7 @@ func (s *AuthService) authenticateTokenCredentialOnStore(
 		RealmID:     cred.RealmID,
 		AccountID:   cred.AccountID,
 		DisplayName: acc.DisplayName,
+		Username:    acc.Username,
 		Email:       acc.Email,
 		AvatarURL:   acc.AvatarURL,
 		Ceiling:     ceiling,
@@ -299,10 +310,10 @@ func (s *AuthService) authenticateTokenOnStore(ctx context.Context, st storage.S
 	}
 	rawToken = strings.TrimSpace(rawToken)
 	var prefix string
-	sessBase := s.sessionPrefixBase()
-	patBase := s.patPrefixBase()
-	svcBase := s.svcPrefixBase()
-	machineBase := s.machinePrefixBase()
+	sessBase := s.tokenPolicy.SessionTokenPrefix
+	patBase := s.tokenPolicy.PATTokenPrefix
+	svcBase := s.tokenPolicy.ServiceKeyTokenPrefix
+	machineBase := s.tokenPolicy.MachineTokenPrefix
 	switch {
 	case strings.HasPrefix(rawToken, sessBase):
 		prefix = sessBase
@@ -330,7 +341,7 @@ func (s *AuthService) authenticateTokenOnStore(ctx context.Context, st storage.S
 	case svcBase:
 		p, _, err = s.authenticateTokenCredentialOnStore(ctx, st, realmID, domainid.CredentialTypeServiceKey, rawToken, allowTouch && allowed)
 	case machineBase:
-		ref, hashErr := s.tokens.Hash(machineBase+realmID+".", machineSecretKey(realmID), rawToken)
+		ref, hashErr := s.tokens.Hash(s.tokenPolicy.MachinePrefix(realmID), s.tokenPolicy.MachineDomain(realmID), rawToken)
 		if hashErr != nil {
 			return domainid.Principal{}, ErrInvalidAccessToken
 		}

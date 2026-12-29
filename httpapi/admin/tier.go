@@ -6,7 +6,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
+	"github.com/fastabc/fastiam/httpapi/middleware"
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/httpx"
@@ -82,7 +84,21 @@ func TierPreset(t Tier) FeatureFlags {
 			AllowSimulator:       boolPtr(true),
 		}
 	default:
-		return FeatureFlags{}
+		off := false
+		return FeatureFlags{
+			AllowGroups:          &off,
+			AllowRolesWrite:      &off,
+			AllowGrants:          &off,
+			AllowConditions:      &off,
+			AllowScopes:          &off,
+			AllowScopesWrite:     &off,
+			AllowClients:         &off,
+			AllowIdPs:            &off,
+			AllowInvitations:     &off,
+			AllowAuthPolicy:      &off,
+			AllowAuthPolicyWrite: &off,
+			AllowSimulator:       &off,
+		}
 	}
 }
 
@@ -118,6 +134,9 @@ func resolveFeatures(cfg Config) (Tier, Mode, FeatureFlags, error) {
 		case TierSimple, TierStandard, TierScoped:
 			if mode == "" {
 				mode = ModeSingleRealm
+			}
+			if mode == ModeMultiRealm {
+				return "", "", FeatureFlags{}, errors.New("httpapi/admin: multi_realm mode requires enterprise tier")
 			}
 		case TierEnterprise:
 			if mode == "" {
@@ -163,7 +182,7 @@ func resolveFeatures(cfg Config) (Tier, Mode, FeatureFlags, error) {
 func (h *Handler) capabilitiesResponse() CapabilitiesResponse {
 	f := h.cfg.Features
 	return CapabilitiesResponse{
-		Tier:         h.tier,
+		Tier:         h.cfg.Tier,
 		Mode:         h.cfg.Mode,
 		RealmRouting: h.cfg.RealmRouting,
 		Features: map[string]bool{
@@ -196,10 +215,19 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	header := strings.TrimSpace(r.Header.Get("X-FastUI-Realm"))
-	selector := r.URL.Query().Get("realm_id")
+	query := r.URL.Query()
+	for _, vs := range query {
+		if len(vs) > 1 {
+			writeError(w, domain.ErrInvalid)
+			return
+		}
+	}
+	selector := query.Get("realm_id")
 	target := h.cfg.RealmID
 	if h.cfg.Mode == ModeMultiRealm {
-		if header != "" {
+		if path := r.PathValue("realmId"); path != "" {
+			target = path
+		} else if header != "" {
 			target = header
 		} else if selector != "" {
 			target = selector
@@ -213,7 +241,7 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 	readPerms := make([]string, 0, len(h.operations))
 	seen := make(map[string]struct{}, len(h.operations))
 	for _, op := range h.operations {
-		if op.Mutating {
+		if op.Mutating || strings.HasSuffix(op.Permission, ".write") || strings.HasSuffix(op.Permission, ".delete") {
 			continue
 		}
 		if _, ok := seen[op.Permission]; ok {
@@ -224,7 +252,7 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 	}
 	slices.Sort(readPerms)
 
-	ctx := r.Context()
+	ctx := domain.WithRequestMeta(r.Context(), middleware.RequestMetaForRequest(r))
 	err = h.rt.Store.WithSnapshot(ctx, func(tx store.Store) error {
 		realm, err := tx.GetRealm(ctx, target)
 		if err != nil {
