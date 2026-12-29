@@ -246,6 +246,14 @@ are unavailable).
 - **SQL:** supply your own GORM dialector and use `gormstore.New`.
   Set `store.TableOptions` for table prefix or PostgreSQL schema isolation.
   Use SQL persistence and optional Redis coordination for multi-instance hosts.
+  If migrations are managed separately, start with `Options.AutoMigrate: false`
+  and require `st.VerifySchema(ctx)` before serving. FastIAM v0.3.7 uses a new,
+  consolidated SQL Schema v1 (`gormstore.CurrentSchemaVersion == 1`).
+  Verification is read-only: require `meta:schema_version=1` in the namespace's
+  `sys_kv` table, all 18 core tables, and no legacy migration table. It does
+  not inspect every column or index. Use a fresh database or unused namespace;
+  databases initialized by earlier FastIAM releases are not automatically
+  migrated or reset. Existing data must be preserved and handled separately.
 
 Real PostgreSQL, MySQL, SQLite and Redis conformance tests are available;
 the SQL adapter also supports MariaDB and TiDB dialects, which require
@@ -267,7 +275,7 @@ includes credential kind and optional human-session MFA status.
 ## Development
 
 ```sh
-make test-all test-source check GO=/path/to/go1.27.5
+make test-native check GO=/path/to/go1.27.5
 # Offline read-only release gate via fastrelease v0.1.5 (requires fastrelease; no tags or publication)
 make release-check GO=/path/to/go1.25.0
 make release-check GO=/path/to/go1.26.0

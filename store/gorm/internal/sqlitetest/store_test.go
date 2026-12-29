@@ -58,7 +58,7 @@ func TestGORMStoreConformanceDefaultPrefix(t *testing.T) {
 func TestGORMStorePrefixNormalizationAndSchemaReject(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Auto trailing '_' normalization ("app" -> "app_") and non-redundant "_app_migrations".
+	// 1. Auto trailing '_' normalization ("app" -> "app_") and no legacy migration ledger.
 	opts := store.TableOptions{Prefix: "app"}
 	st := openTestSQLite(t, opts, 1)
 	if st.Prefix() != "app_" {
@@ -80,8 +80,8 @@ func TestGORMStorePrefixNormalizationAndSchemaReject(t *testing.T) {
 		t.Fatalf("app_* tables mismatch:\n got (%d): %v\nwant (%d): %v", len(got), got, len(want), want)
 	}
 	var migTableCount int
-	if err := st.DB().Raw(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_app_migrations'`).Scan(&migTableCount).Error; err != nil || migTableCount != 1 {
-		t.Fatalf("expected _app_migrations table: count=%d err=%v", migTableCount, err)
+	if err := st.DB().Raw(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_app_migrations'`).Scan(&migTableCount).Error; err != nil || migTableCount != 0 {
+		t.Fatalf("unexpected legacy _app_migrations table: count=%d err=%v", migTableCount, err)
 	}
 
 	// 2. Non-empty SQL Schema must fail closed on SQLite with domain.ErrInvalid.
@@ -395,4 +395,163 @@ waitForWorkers:
 		t.Fatalf("single connection not released or contention not exercised: %+v", stats)
 	}
 	t.Logf("R6 completed %d reads and %d writes; queued SQL waits=%d", reads.Load(), writes.Load(), stats.WaitCount-initialWaits)
+}
+
+func TestGORMStoreVerifySchema(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts store.TableOptions
+	}{
+		{"DefaultPrefix", store.TableOptions{}},
+		{"CustomPrefix", store.TableOptions{Prefix: "auth"}},
+		{"NoPrefix", store.TableOptions{NoPrefix: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dsn := filepath.Join(t.TempDir(), "verify.sqlite") + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+			st, err := gormstore.Open(sqlite.Open(dsn), gormstore.Options{
+				Dialect: gormstore.SQLite, Table: tc.opts, Owned: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			sqlDB, err := st.DB().DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(wantOK bool) {
+				t.Helper()
+				for _, verify := range []func() error{
+					func() error { return st.VerifySchema(ctx) },
+					func() error { return gormstore.VerifySchema(ctx, sqlDB, gormstore.SQLite, tc.opts) },
+				} {
+					if err := verify(); (err == nil) != wantOK {
+						t.Fatalf("VerifySchema = %v, want success=%t", err, wantOK)
+					}
+				}
+			}
+			reject := func() {
+				t.Helper()
+				check(false)
+				if err := st.AutoMigrate(ctx); err == nil {
+					t.Fatal("AutoMigrate accepted an incompatible namespace")
+				}
+			}
+			check(false)
+			var tables int
+			if err := sqlDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").Scan(&tables); err != nil || tables != 0 {
+				t.Fatalf("VerifySchema modified empty database: tables=%d err=%v", tables, err)
+			}
+
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := sqlDB.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{"_" + st.Prefix() + "migrations", "_" + st.Prefix() + "iam_migrations"} {
+				legacy := gormstore.QuoteIdent(gormstore.SQLite, name)
+				exec("CREATE TABLE " + legacy + " (version INTEGER PRIMARY KEY)")
+				exec("INSERT INTO " + legacy + " VALUES (1)")
+				reject()
+				if err := sqlDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").Scan(&tables); err != nil || tables != 1 {
+					t.Fatalf("initializer modified a legacy namespace: tables=%d err=%v", tables, err)
+				}
+				exec("DROP TABLE " + legacy)
+			}
+
+			realms := gormstore.QuoteIdent(gormstore.SQLite, st.Prefix()+"realms")
+			exec("CREATE TABLE " + realms + " (value TEXT NOT NULL)")
+			exec("INSERT INTO " + realms + " VALUES ('keep')")
+			reject()
+			var value string
+			if err := sqlDB.QueryRowContext(ctx, "SELECT value FROM "+realms).Scan(&value); err != nil || value != "keep" {
+				t.Fatalf("initializer modified incompatible data: value=%q err=%v", value, err)
+			}
+			exec("DROP TABLE " + realms)
+
+			if tc.opts.NoPrefix {
+				// The host-managed fresh SQL and guarded initializer share the baseline.
+				statements, err := gormstore.SchemaStatements(gormstore.SQLite, tc.opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, statement := range statements {
+					exec(statement)
+				}
+			} else if err := st.AutoMigrate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			check(true)
+			if rev, err := st.PolicyVersion(ctx); err != nil || rev != 1 {
+				t.Fatalf("initial policy version: %d, %v", rev, err)
+			}
+			if root, err := st.GetScopeNode(ctx, authz.RootScopeID); err != nil || root.Path != "/"+authz.RootScopeID {
+				t.Fatalf("missing initial root scope: %+v, %v", root, err)
+			}
+			rev, err := st.BumpPolicyVersion(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.AutoMigrate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := st.PolicyVersion(ctx); err != nil || got != rev {
+				t.Fatalf("reinitialization changed policy revision: got=%d want=%d err=%v", got, rev, err)
+			}
+
+			sys := gormstore.QuoteIdent(gormstore.SQLite, st.Prefix()+"sys_kv")
+			current := gormstore.CurrentSchemaVersion
+			const marker = "meta:schema_version"
+			exec("UPDATE "+sys+" SET int_val = ? WHERE key = ?", current+1, marker)
+			reject()
+			exec("UPDATE "+sys+" SET int_val = ? WHERE key = ?", current, marker)
+			check(true)
+			exec("DELETE FROM "+sys+" WHERE key = ?", marker)
+			reject()
+			exec("INSERT INTO "+sys+" (key, int_val, value_json, updated_at) VALUES (?, ?, '{}', CURRENT_TIMESTAMP)", marker, current)
+			check(true)
+
+			// Even a valid marker cannot make a missing core table acceptable.
+			exec("DROP TABLE " + gormstore.QuoteIdent(gormstore.SQLite, st.Prefix()+"audit_events"))
+			reject()
+		})
+	}
+}
+
+func TestGORMConcurrentSchemaInitialization(t *testing.T) {
+	ctx := t.Context()
+	dsn := filepath.Join(t.TempDir(), "concurrent-init.sqlite") + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	var stores []*gormstore.Store
+	for range 2 {
+		st, err := gormstore.Open(sqlite.Open(dsn), gormstore.Options{Dialect: gormstore.SQLite, Owned: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		stores = append(stores, st)
+	}
+	start := make(chan struct{})
+	results := make(chan error, len(stores))
+	for _, st := range stores {
+		go func() {
+			<-start
+			results <- st.AutoMigrate(ctx)
+		}()
+	}
+	close(start)
+	for range stores {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, st := range stores {
+		if err := st.VerifySchema(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if rev, err := st.PolicyVersion(ctx); err != nil || rev != 1 {
+			t.Fatalf("policy seed after concurrent initialization: %d, %v", rev, err)
+		}
+	}
 }

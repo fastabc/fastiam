@@ -238,11 +238,13 @@ func (b backend) checkMigrations(t *testing.T) {
 	must(t, base.AutoMigrate(ctx))
 	assertState()
 
-	for _, name := range []string{"_iam_migrations", "_app_migrations"} {
-		var versions []int
-		must(t, base.DB().WithContext(ctx).Raw("SELECT version FROM "+table(name)+" ORDER BY version").Scan(&versions).Error)
-		if !slices.Equal(versions, []int{1, 2, 3, 4}) {
-			t.Fatalf("migration checkpoint set %s = %v, expected [1 2 3 4]", name, versions)
+	for _, st := range []*gormstore.Store{base, alt} {
+		must(t, st.VerifySchema(ctx))
+		must(t, gormstore.VerifySchema(ctx, basePool, b.dialect, store.TableOptions{Prefix: st.Prefix(), Schema: st.Schema()}))
+		var version int
+		must(t, base.DB().WithContext(ctx).Raw("SELECT int_val FROM "+table(st.Prefix()+"sys_kv")+" WHERE "+gormstore.QuoteIdent(b.dialect, "key")+" = ?", "meta:schema_version").Scan(&version).Error)
+		if version != gormstore.CurrentSchemaVersion {
+			t.Fatalf("schema marker %s = %d, expected %d", st.Prefix(), version, gormstore.CurrentSchemaVersion)
 		}
 	}
 	var want []string
@@ -253,7 +255,6 @@ func (b backend) checkMigrations(t *testing.T) {
 			want = append(want, strings.TrimPrefix(name, ns+"."))
 		}
 	}
-	want = append(want, "_iam_migrations", "_app_migrations")
 	slices.Sort(want)
 	var got []string
 	must(t, base.DB().WithContext(ctx).Raw("SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE' ORDER BY table_name", ns).Scan(&got).Error)
@@ -261,6 +262,12 @@ func (b backend) checkMigrations(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("isolated physical tables mismatch: got=%v want=%v", got, want)
 	}
+
+	// A separate namespace exercises bare SQL identifiers on both engines.
+	bare, _ := b.open(t, store.TableOptions{NoPrefix: true})
+	must(t, bare.VerifySchema(ctx))
+	must(t, bare.AutoMigrate(ctx))
+	must(t, bare.VerifySchema(ctx))
 }
 
 func (b backend) checkConcurrentPolicy(t *testing.T) {

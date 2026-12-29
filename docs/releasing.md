@@ -90,11 +90,29 @@ and duplicate removals, zero `Deprecated` shims; `policy.ResourceConstraint.Disc
 and `(*kv.Store).WatchRevisions` preserved). The gate checks every module and
 its exact commits, preserves the native JSON report, and rejects missing/extra
 changes, skipped modules and execution errors. Do not use `--base none`,
-partial targets or `API_SKIP_PIN_ONLY=1` for this transition. Later versions
+partial targets or `API_SKIP_PIN_ONLY=1` for this transition. The reviewed
+GORM additions also include `CurrentSchemaVersion`, the package-level
+`VerifySchema`, and `(*Store).VerifySchema` for host-managed migrations. Later versions
 use the standard FastRelease decision without an exception.
 
 Maintain one `## [vX.Y.Z]` CHANGELOG section. Include the Go field rename
-and the [KV writer cutover](object-store.md) in the release notes. Verify
+and the [KV writer cutover](object-store.md) in the release notes. Also record
+the fresh SQL Schema v1: prior GORM migration history is not compatible with
+this baseline. Use a fresh database or an unused namespace; startup checks
+must reject legacy or inconsistent metadata without automatically upgrading,
+dropping, or resetting existing data. Verify both clean initialization and
+read-only rejection of invalid markers, incomplete table sets and old
+migration tables in disposable databases. The baseline records
+`meta:schema_version=1` in `sys_kv`, not a migration ledger. Both historical
+ledger names (`_<prefix>migrations` and `_<prefix>iam_migrations`) are rejected. The retained
+`ApplyMigrations` and `AutoMigrate` initialize this fresh schema idempotently;
+`SchemaStatements` is only for hosts that guarantee a fresh namespace and
+serialized initialization. MySQL-family DDL can leave partial, unmarked
+tables after failure; such namespaces require explicit host handling, never
+an automatic reset. FastWorkQ's SQL host follows this boundary; its migrate
+and serve entrypoints already use `AutoMigrate` and `VerifySchema`.
+FastMesh and FastGate use KV storage, so this SQL cutover does not apply to them.
+Verify
 the native Linux, macOS and Windows matrix, live backends, PDP over mTLS,
 and the FastUI plugin against this checkout. Synthetic consumer archives
 do not establish public availability.

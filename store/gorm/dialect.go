@@ -242,6 +242,10 @@ func QualifyTable(d Dialect, resolved store.NormalizedTableOptions, suffix strin
 	if resolved.Schema != "" {
 		return QuoteIdent(d, resolved.Schema) + "." + QuoteIdent(d, base)
 	}
+	if resolved.Prefix == "" {
+		// Bare model names (for example groups) can be reserved SQL keywords.
+		return QuoteIdent(d, base)
+	}
 	return base
 }
 

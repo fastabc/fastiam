@@ -18,7 +18,7 @@ func TestSchemaDriftModelsMatchMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaStatements: %v", err)
 	}
-	createTableRE := regexp.MustCompile(`(?is)^CREATE TABLE IF NOT EXISTS (\S+)\s*\((.*)\)\s*$`)
+	createTableRE := regexp.MustCompile(`(?is)^CREATE TABLE (\S+)\s*\((.*)\)\s*$`)
 	tables := make(map[string]string)
 	for _, s := range stmts {
 		m := createTableRE.FindStringSubmatch(strings.TrimSpace(s))
@@ -140,7 +140,7 @@ func TestTableOptionsDialectsSchemaAndPrefix(t *testing.T) {
 		t.Fatalf("Postgres Schema+NoPrefix SchemaStatements: %v", err)
 	}
 	joined := strings.Join(pgStmts, "\n")
-	if !strings.Contains(joined, `CREATE TABLE IF NOT EXISTS "iam"."realms"`) {
+	if !strings.Contains(joined, `CREATE TABLE "iam"."realms"`) {
 		t.Fatalf("expected qualified Postgres table \"iam\".\"realms\" in DDL")
 	}
 	if !strings.Contains(joined, `REFERENCES "iam"."realms"(id)`) {

@@ -118,6 +118,11 @@ POLICY = {
             ],
         },
         "store/gorm": {
+            "Compatible changes": [
+                "(*Store).VerifySchema: added",
+                "CurrentSchemaVersion: added",
+                "VerifySchema: added",
+            ],
             "Incompatible changes": [
                 "(*Store).PageAccounts: changed from func(context.Context, github.com/fastabc/fastiam/store.AccountFilter) (github.com/fastabc/fastiam/domain.Page[github.com/fastabc/fastiam/domain/identity.Account], error) to func(context.Context, github.com/fastabc/fastiam/store.AccountFilter) (github.com/fastabc/fastkit/pagex.Page[github.com/fastabc/fastiam/domain/identity.Account], error)",
                 "(*Store).PageAudits: changed from func(context.Context, github.com/fastabc/fastiam/store.AuditEventFilter) (github.com/fastabc/fastiam/domain.Page[github.com/fastabc/fastiam/domain/audit.Event], error) to func(context.Context, github.com/fastabc/fastiam/store.AuditEventFilter) (github.com/fastabc/fastkit/pagex.Page[github.com/fastabc/fastiam/domain/audit.Event], error)",

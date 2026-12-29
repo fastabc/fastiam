@@ -220,6 +220,13 @@ enforce 在不能取得远端授权决策时默认拒绝。
 - **FastKit 对象存储**：显式指定物理命名空间[接入内存、文件、bbolt 或 etcd](docs/object-store.md)。共享持久化并不代表不同副本共享一次性证明。
 - **SQL**：由宿主注入 GORM 数据库驱动，通过 `gormstore.New` 初始化。
   可用 `store.TableOptions` 配置表前缀或 PostgreSQL Schema。
+  宿主独立管理迁移时，设置 `Options.AutoMigrate: false`，并在启动服务前
+  调用 `st.VerifySchema(ctx)`。FastIAM v0.3.7 使用归并后的全新 SQL
+  Schema v1（`gormstore.CurrentSchemaVersion == 1`）。校验只读取对应
+  命名空间 `sys_kv` 表的 `meta:schema_version=1` 标记，确认全部 18 张核心表存在、
+  不存在旧迁移表；不执行 DDL，也不逐项检查物理列和索引。
+  必须使用新数据库或明确未使用的表命名空间；旧版本已初始化的数据库不自动迁移、
+  不自动重置，原有数据须单独妥善保留和处理。
   多实例部署可选 SQL 持久化及 Redis 协调。
 
 项目包含 PostgreSQL、MySQL、SQLite 和 Redis 真实一致性测试；
@@ -241,7 +248,7 @@ SQL 适配器也支持 MariaDB、TiDB 方言，实际部署仍需对应环境验
 ## 开发与发版
 
 ```sh
-make test-all test-source check GO=/path/to/go1.27.5
+make test-native check GO=/path/to/go1.27.5
 # 通过 fastrelease v0.1.5 执行离线只读发版门禁（需安装 fastrelease，不创建标签或发布）
 make release-check GO=/path/to/go1.25.0
 make release-check GO=/path/to/go1.26.0

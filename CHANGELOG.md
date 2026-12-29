@@ -40,9 +40,19 @@ All notable changes to `fastiam` are documented in this file.
   `objstore.Range{KeysOnly: true}` for zero-copy/zero-decryption cache validation
   on `ObjectStoreBackend`. Add internal test module `store/kv/internal/bbolttest`
   covering `fastkit/objstore/bbolt v0.3.7`.
-- Add `store/gorm` v4 migration (`audit_events_ip_index`), `checkWrite()` guards
-  across write paths, TiDB/MySQL migration locking fixes, and `store/kv` O(1)
-  `TouchCredentialUsage`.
+- **Fresh SQL Schema v1.** Consolidate the previous four GORM migration
+  revisions into a single complete baseline, including `audit_events_ip_index`.
+  Existing databases initialized by older FastIAM releases are not eligible for
+  automatic migration, downgrade, or reset. Use a new database or unused
+  namespace and preserve old data separately. The retained migration entrypoints
+  are fresh-schema initializers, not historical upgrade routines.
+- Export `gormstore.CurrentSchemaVersion` (1), `gormstore.VerifySchema` and
+  `(*gormstore.Store).VerifySchema` for read-only startup checks when the host
+  manages migrations. Require the `sys_kv` marker `meta:schema_version=1`,
+  all 18 core tables and no legacy migration table; do not inspect every
+  column or index. No compatibility ledger remains.
+- Add `checkWrite()` guards across GORM write paths, TiDB/MySQL migration
+  locking fixes, and `store/kv` O(1) `TouchCredentialUsage`.
 
 ### Security, reliability, and performance
 

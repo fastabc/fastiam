@@ -4,463 +4,302 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/fastabc/fastiam/domain"
+	"github.com/fastabc/fastiam/domain/authz"
 	"github.com/fastabc/fastiam/store"
 )
 
-const migrationLockSuffix = "migrations"
+// CurrentSchemaVersion identifies the fresh IAM schema baseline.
+const CurrentSchemaVersion = 1
 
-type ddlStatement struct {
-	sql       string
-	indexName string // non-empty for CREATE [UNIQUE] INDEX on MySQL-family idempotency
-	tableName string // unquoted table name without schema (for information_schema.statistics)
+const schemaVersionKey = "meta:schema_version"
+
+type schemaDB interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-type migration struct {
-	version        int
-	name           string
-	statements     func(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement
-	alreadyApplied func(ctx context.Context, q rowQuerier, d Dialect, resolved store.NormalizedTableOptions) (bool, error)
-}
-
-type rowQuerier interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-var processMigMu sync.Mutex
-
-func migrationBaseTableName(prefix string) string {
-	return "_" + prefix + migrationLockSuffix
-}
-
-func qualifyMigrationTable(d Dialect, resolved store.NormalizedTableOptions, base string) string {
-	if resolved.Schema != "" {
-		return QuoteIdent(d, resolved.Schema) + "." + QuoteIdent(d, base)
+func schemaOptions(d Dialect, opts store.TableOptions) (Dialect, store.NormalizedTableOptions, error) {
+	d = NormalizeDialect(string(d))
+	switch d {
+	case "":
+		d = SQLite
+	case SQLite, Postgres, MySQL, MariaDB, TiDB:
+	default:
+		return "", store.NormalizedTableOptions{}, fmt.Errorf("%w: unsupported SQL dialect %q", domain.ErrInvalid, d)
 	}
-	return base
-}
-
-func iamMigrations() []migration {
-	return []migration{
-		{
-			version:    1,
-			name:       "iam_core_v1",
-			statements: coreV1DDL,
-		},
-		{
-			version: 2,
-			name:    "client_credentials_binding",
-			statements: func(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement {
-				tbl := QualifyTable(d, resolved, "clients")
-				return []ddlStatement{{sql: fmt.Sprintf("ALTER TABLE %s ADD COLUMN client_credentials_json TEXT NULL", tbl)}}
-			},
-			alreadyApplied: func(ctx context.Context, q rowQuerier, d Dialect, resolved store.NormalizedTableOptions) (bool, error) {
-				return columnExists(ctx, q, d, resolved.Schema, resolved.Prefix+"clients", "client_credentials_json")
-			},
-		},
-		{
-			version: 3,
-			name:    "resource_grant_constraints",
-			statements: func(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement {
-				tbl := QualifyTable(d, resolved, "resource_grants")
-				return []ddlStatement{{sql: fmt.Sprintf("ALTER TABLE %s ADD COLUMN constraint_json TEXT NULL", tbl)}}
-			},
-			alreadyApplied: func(ctx context.Context, q rowQuerier, d Dialect, resolved store.NormalizedTableOptions) (bool, error) {
-				return columnExists(ctx, q, d, resolved.Schema, resolved.Prefix+"resource_grants", "constraint_json")
-			},
-		},
-		{
-			version: 4,
-			name:    "audit_events_ip_index",
-			statements: func(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement {
-				tbl := QualifyTable(d, resolved, "audit_events")
-				name := "idx_" + resolved.Prefix + "aud_ri"
-				ifNotExists := "IF NOT EXISTS "
-				if IsMySQLFamily(d) {
-					ifNotExists = ""
-				}
-				return []ddlStatement{{
-					sql:       fmt.Sprintf("CREATE INDEX %s%s ON %s (realm_id, ip, occurred_at DESC)", ifNotExists, name, tbl),
-					indexName: name,
-					tableName: resolved.Prefix + "audit_events",
-				}}
-			},
-			alreadyApplied: func(ctx context.Context, q rowQuerier, d Dialect, resolved store.NormalizedTableOptions) (bool, error) {
-				return indexExists(ctx, q, d, resolved.Schema, resolved.Prefix+"audit_events", "idx_"+resolved.Prefix+"aud_ri")
-			},
-		},
-	}
-}
-
-// SchemaStatements returns the ordered, dialect-adapted DDL statements for all 18 IAM tables
-// and secondary indexes using opts' validated SQL schema and table prefix.
-func SchemaStatements(dialect Dialect, opts store.TableOptions) ([]string, error) {
-	d := normalizeMigrationDialect(dialect)
 	resolved, err := ValidateTableOptionsForDialect(d, opts)
+	return d, resolved, err
+}
+
+// SchemaStatements returns the complete fresh IAM baseline for a host-managed
+// initializer, including seed rows and the final schema version marker.
+// Execute it only in a fresh namespace with exclusive initialization ownership.
+// Use ApplyMigrations for idempotent, guarded initialization.
+func SchemaStatements(dialect Dialect, opts store.TableOptions) ([]string, error) {
+	d, resolved, err := schemaOptions(dialect, opts)
 	if err != nil {
 		return nil, err
 	}
-	ddls := coreV1DDL(d, resolved)
-	out := make([]string, len(ddls))
-	for i, s := range ddls {
-		out[i] = s.sql
-	}
-	return out, nil
+	return schemaV1Statements(d, resolved), nil
 }
 
-// ApplyMigrations applies all pending versioned IAM migrations idempotently to db.
+func schemaV1Statements(d Dialect, resolved store.NormalizedTableOptions) []string {
+	out := schemaV1DDL(d, resolved)
+	sys := QualifyTable(d, resolved, "sys_kv")
+	now := "CURRENT_TIMESTAMP"
+	if IsMySQLFamily(d) {
+		now = "UTC_TIMESTAMP(6)"
+	}
+	seedMeta := func(key string, version int) string {
+		return fmt.Sprintf("INSERT INTO %s (%s, int_val, value_json, updated_at) VALUES ('%s', %d, '{}', %s)", sys, QuoteIdent(d, "key"), key, version, now)
+	}
+	root := authz.RootScopeID
+	return append(out,
+		seedMeta(sysKeyPolicyVersion, 1),
+		fmt.Sprintf("INSERT INTO %s (id, parent_id, path, depth, kind, slug, name, boundary_json, owner_id, attributes_json, deleted_at_epoch, created_at, updated_at) VALUES ('%s', '', '/%s', 0, 'platform', '%s', 'Root', '[]', '', '{}', 0, %s, %s)", QualifyTable(d, resolved, "scope_nodes"), root, root, root, now, now),
+		seedMeta(schemaVersionKey, CurrentSchemaVersion),
+	)
+}
+
+// ApplyMigrations initializes the current baseline exactly once. A legacy,
+// incomplete or incompatible IAM namespace is rejected, never adopted or
+// upgraded. MySQL-family DDL is not transactional; failed initialization may
+// leave unmarked tables that must be handled explicitly by the host.
 func ApplyMigrations(ctx context.Context, db *sql.DB, dialect Dialect, opts store.TableOptions) error {
 	if db == nil {
 		return errors.New("gormstore: nil *sql.DB")
 	}
-	d := normalizeMigrationDialect(dialect)
-	resolved, err := ValidateTableOptionsForDialect(d, opts)
+	d, resolved, err := schemaOptions(dialect, opts)
 	if err != nil {
 		return err
 	}
-	migBase := migrationBaseTableName(resolved.Prefix)
-	migTable := qualifyMigrationTable(d, resolved, migBase)
+	switch d {
+	case SQLite:
+		return initializeSQLite(ctx, db, resolved)
+	case Postgres:
+		return initializePostgres(ctx, db, resolved)
+	default:
+		return initializeMySQLFamily(ctx, db, d, resolved)
+	}
+}
 
-	processMigMu.Lock()
-	defer processMigMu.Unlock()
+// VerifySchema checks the version marker and presence of the canonical IAM
+// tables without writing to the database. It is not a complete physical DDL
+// audit; legacy and unmarked namespaces are rejected.
+func VerifySchema(ctx context.Context, db *sql.DB, dialect Dialect, opts store.TableOptions) error {
+	if db == nil {
+		return errors.New("gormstore: nil *sql.DB")
+	}
+	d, resolved, err := schemaOptions(dialect, opts)
+	if err != nil {
+		return err
+	}
+	ready, err := schemaReady(ctx, db, d, resolved)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return errors.New("gormstore: schema is not initialized")
+	}
+	return nil
+}
 
+// schemaReady distinguishes an empty IAM namespace from a complete, explicitly
+// initialized schema. Unrelated host tables do not prevent initialization.
+func schemaReady(ctx context.Context, q schemaDB, d Dialect, resolved store.NormalizedTableOptions) (bool, error) {
+	legacy := []string{"_" + resolved.Prefix + "migrations", "_" + resolved.Prefix + "iam_migrations"}
+	names := make([]string, 0, len(modelTableSuffixes)+len(legacy))
+	for _, suffix := range modelTableSuffixes {
+		names = append(names, resolved.Prefix+suffix)
+	}
+	sort.Strings(names)
+	coreCount := len(names)
+	names = append(names, legacy...)
+	args := make([]any, 0, len(names)+1)
+	var query string
+	switch d {
+	case SQLite:
+		query = "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name IN ("
+	case Postgres:
+		query = "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = "
+		if resolved.Schema == "" {
+			query += "current_schema()"
+		} else {
+			query += "?"
+			args = append(args, resolved.Schema)
+		}
+		query += " AND table_name IN ("
+	default:
+		query = "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ("
+	}
+	query += strings.TrimSuffix(strings.Repeat("?,", len(names)), ",") + ")"
+	for _, name := range names {
+		args = append(args, name)
+	}
+	rows, err := q.QueryContext(ctx, Rebind(d, query), args...)
+	if err != nil {
+		return false, fmt.Errorf("gormstore: inspect schema namespace (%s): %w", d, err)
+	}
+	present := make(map[string]bool, len(names))
+	for rows.Next() {
+		var name, kind string
+		if err := rows.Scan(&name, &kind); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		present[name] = kind == "table" || kind == "BASE TABLE"
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	for _, name := range legacy {
+		if _, found := present[name]; found {
+			return false, errors.New("gormstore: legacy migration namespace is incompatible with the current schema")
+		}
+	}
+	if len(present) == 0 {
+		return false, nil
+	}
+	for _, name := range names[:coreCount] {
+		if !present[name] {
+			return false, fmt.Errorf("gormstore: incomplete or incompatible schema: missing table %s", name)
+		}
+	}
+	var version int64
+	markerQuery := fmt.Sprintf("SELECT int_val FROM %s WHERE %s = ?", QualifyTable(d, resolved, "sys_kv"), QuoteIdent(d, "key"))
+	if err := q.QueryRowContext(ctx, Rebind(d, markerQuery), schemaVersionKey).Scan(&version); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, errors.New("gormstore: existing schema has no initialization marker")
+		}
+		return false, fmt.Errorf("gormstore: read schema marker: %w", err)
+	}
+	if version != CurrentSchemaVersion {
+		return false, fmt.Errorf("gormstore: schema version %d does not match expected %d", version, CurrentSchemaVersion)
+	}
+	return true, nil
+}
+
+func initializeSchema(ctx context.Context, q schemaDB, d Dialect, resolved store.NormalizedTableOptions) error {
+	ready, err := schemaReady(ctx, q, d, resolved)
+	if err != nil || ready {
+		return err
+	}
 	if d == Postgres && resolved.Schema != "" {
-		if _, err := db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+QuoteIdent(d, resolved.Schema)); err != nil {
-			return fmt.Errorf("gormstore: ensure schema %s: %w", resolved.Schema, err)
+		if _, err := q.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+QuoteIdent(d, resolved.Schema)); err != nil {
+			return fmt.Errorf("gormstore: ensure schema: %w", err)
 		}
 	}
-
-	if _, err := db.ExecContext(ctx, migrationTableDDL(d, migTable)); err != nil {
-		return fmt.Errorf("gormstore: ensure %s: %w", migTable, err)
-	}
-
-	migs := iamMigrations()
-	if IsMySQLFamily(d) {
-		return applyMySQLFamily(ctx, db, d, resolved, migTable, migs)
-	}
-	return applyTransactional(ctx, db, d, resolved, migTable, migs)
-}
-
-func applyTransactional(ctx context.Context, db *sql.DB, d Dialect, resolved store.NormalizedTableOptions, migTable string, migs []migration) error {
-	lockName := resolved.Schema + "." + resolved.Prefix + migrationLockSuffix
-	for _, m := range migs {
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("gormstore: begin migration v%d (%s): %w", m.version, m.name, err)
-		}
-		if err := applyStepInTx(ctx, tx, d, resolved, migTable, lockName, m); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("gormstore: commit migration v%d (%s): %w", m.version, m.name, err)
+	for i, stmt := range schemaV1Statements(d, resolved) {
+		if _, err := q.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("gormstore: initialize schema v%d statement %d: %w", CurrentSchemaVersion, i+1, err)
 		}
 	}
 	return nil
 }
 
-func applyStepInTx(ctx context.Context, tx *sql.Tx, d Dialect, resolved store.NormalizedTableOptions, migTable, lockName string, m migration) error {
-	if d == Postgres {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockName); err != nil {
-			return fmt.Errorf("gormstore: pg advisory lock: %w", err)
-		}
-	}
-	cur, err := readMigrationVersion(ctx, tx, migTable)
-	if err != nil {
-		return err
-	}
-	if m.version <= cur {
-		return nil
-	}
-	stmts := m.statements(d, resolved)
-	if m.alreadyApplied != nil {
-		exists, err := m.alreadyApplied(ctx, tx, d, resolved)
-		if err != nil {
-			return fmt.Errorf("gormstore: inspect v%d (%s): %w", m.version, m.name, err)
-		}
-		if exists {
-			stmts = nil
-		}
-	}
-	for i, stmt := range stmts {
-		if _, err := tx.ExecContext(ctx, stmt.sql); err != nil {
-			return fmt.Errorf("gormstore: apply v%d (%s) stmt %d: %w", m.version, m.name, i+1, err)
-		}
-	}
-	q := Rebind(d, `INSERT INTO `+migTable+` (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING`)
-	if _, err := tx.ExecContext(ctx, q, m.version, m.name, time.Now().UTC()); err != nil {
-		return fmt.Errorf("gormstore: record v%d (%s): %w", m.version, m.name, err)
-	}
-	return nil
+func discardSchemaConn(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 }
 
-func mysqlMigrationLockName(ctx context.Context, conn *sql.Conn, prefix string) (string, error) {
-	var dbName sql.NullString
-	if err := conn.QueryRowContext(ctx, `SELECT DATABASE()`).Scan(&dbName); err != nil {
-		return "", fmt.Errorf("gormstore: read mysql database name: %w", err)
-	}
-	raw := dbName.String + ":" + prefix + migrationLockSuffix
-	if len(raw) <= 64 {
-		return raw, nil
-	}
-	sum := sha256.Sum256([]byte(raw))
-	return "fastiam_mig_" + hex.EncodeToString(sum[:24]), nil
-}
-
-func applyMySQLFamily(ctx context.Context, db *sql.DB, d Dialect, resolved store.NormalizedTableOptions, migTable string, migs []migration) error {
-	if d == TiDB {
-		// Seed sentinel lock row and run each step inside a single transaction connection
-		// so MaxOpenConns == 1 pools cannot deadlock acquiring a second connection.
-		if _, err := db.ExecContext(ctx, `INSERT IGNORE INTO `+migTable+` (version, name, applied_at) VALUES (0, '__lock__', ?)`, time.Now().UTC()); err != nil {
-			return fmt.Errorf("gormstore: tidb seed migration lock: %w", err)
-		}
-		for _, m := range migs {
-			lockTx, err := db.BeginTx(ctx, nil)
-			if err != nil {
-				return fmt.Errorf("gormstore: tidb begin migration v%d (%s): %w", m.version, m.name, err)
-			}
-			var sentinel int
-			if err := lockTx.QueryRowContext(ctx, `SELECT version FROM `+migTable+` WHERE version = 0 FOR UPDATE`).Scan(&sentinel); err != nil {
-				_ = lockTx.Rollback()
-				return fmt.Errorf("gormstore: tidb acquire migration lock: %w", err)
-			}
-			cur, err := readMigrationVersion(ctx, lockTx, migTable)
-			if err != nil {
-				_ = lockTx.Rollback()
-				return err
-			}
-			if m.version <= cur {
-				_ = lockTx.Rollback()
-				continue
-			}
-			stmts := m.statements(d, resolved)
-			if m.alreadyApplied != nil {
-				exists, err := m.alreadyApplied(ctx, lockTx, d, resolved)
-				if err != nil {
-					_ = lockTx.Rollback()
-					return fmt.Errorf("gormstore: inspect v%d (%s): %w", m.version, m.name, err)
-				}
-				if exists {
-					stmts = nil
-				}
-			}
-			for i, stmt := range stmts {
-				if stmt.indexName != "" {
-					exists, idxErr := indexExistsMySQL(ctx, lockTx, stmt.tableName, stmt.indexName)
-					if idxErr != nil {
-						_ = lockTx.Rollback()
-						return fmt.Errorf("gormstore: inspect index %s: %w", stmt.indexName, idxErr)
-					}
-					if exists {
-						continue
-					}
-				}
-				if _, err := lockTx.ExecContext(ctx, stmt.sql); err != nil {
-					_ = lockTx.Rollback()
-					return fmt.Errorf("gormstore: apply v%d (%s) stmt %d: %w", m.version, m.name, i+1, err)
-				}
-			}
-			q := `INSERT IGNORE INTO ` + migTable + ` (version, name, applied_at) VALUES (?, ?, ?)`
-			if _, err := lockTx.ExecContext(ctx, q, m.version, m.name, time.Now().UTC()); err != nil {
-				_ = lockTx.Rollback()
-				return fmt.Errorf("gormstore: record v%d (%s): %w", m.version, m.name, err)
-			}
-			if err := lockTx.Commit(); err != nil {
-				return fmt.Errorf("gormstore: commit v%d (%s): %w", m.version, m.name, err)
-			}
-		}
-		return nil
-	}
+func initializeSQLite(ctx context.Context, db *sql.DB, resolved store.NormalizedTableOptions) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("gormstore: pin mysql conn: %w", err)
+		return err
 	}
 	defer conn.Close()
-	lockName, err := mysqlMigrationLockName(ctx, conn, resolved.Prefix)
-	if err != nil {
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
-	if d == MySQL || d == MariaDB {
-		var got sql.NullInt64
-		if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 30)`, lockName).Scan(&got); err != nil {
-			return fmt.Errorf("gormstore: mysql get_lock: %w", err)
+	committed := false
+	defer func() {
+		if !committed {
+			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if _, err := conn.ExecContext(clean, "ROLLBACK"); err != nil {
+				discardSchemaConn(conn)
+			}
 		}
-		if !got.Valid || got.Int64 != 1 {
-			return errors.New("gormstore: failed to acquire mysql migration lock")
-		}
-		defer func() {
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `SELECT RELEASE_LOCK(?)`, lockName)
-		}()
-	}
-	cur, err := readMigrationVersion(ctx, conn, migTable)
-	if err != nil {
+	}()
+	if err := initializeSchema(ctx, conn, SQLite, resolved); err != nil {
 		return err
 	}
-	for _, m := range migs {
-		if m.version <= cur {
-			continue
-		}
-		stmts := m.statements(d, resolved)
-		if m.alreadyApplied != nil {
-			exists, err := m.alreadyApplied(ctx, conn, d, resolved)
-			if err != nil {
-				return fmt.Errorf("gormstore: inspect v%d (%s): %w", m.version, m.name, err)
-			}
-			if exists {
-				stmts = nil
-			}
-		}
-		for i, stmt := range stmts {
-			if stmt.indexName != "" {
-				exists, idxErr := indexExistsMySQL(ctx, conn, stmt.tableName, stmt.indexName)
-				if idxErr != nil {
-					return fmt.Errorf("gormstore: inspect index %s: %w", stmt.indexName, idxErr)
-				}
-				if exists {
-					continue
-				}
-			}
-			if _, err := conn.ExecContext(ctx, stmt.sql); err != nil {
-				return fmt.Errorf("gormstore: apply v%d (%s) stmt %d: %w", m.version, m.name, i+1, err)
-			}
-		}
-		q := `INSERT IGNORE INTO ` + migTable + ` (version, name, applied_at) VALUES (?, ?, ?)`
-		if _, err := conn.ExecContext(ctx, q, m.version, m.name, time.Now().UTC()); err != nil {
-			return fmt.Errorf("gormstore: record v%d (%s): %w", m.version, m.name, err)
-		}
-		cur = m.version
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
 	}
+	committed = true
 	return nil
 }
 
-func readMigrationVersion(ctx context.Context, q rowQuerier, migTable string) (int, error) {
-	var ver sql.NullInt64
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM `+migTable+` WHERE version > 0`).Scan(&ver); err != nil {
-		return 0, fmt.Errorf("gormstore: read migration version: %w", err)
+func initializePostgres(ctx context.Context, db *sql.DB, resolved store.NormalizedTableOptions) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	if !ver.Valid {
-		return 0, nil
+	defer tx.Rollback()
+	schema := resolved.Schema
+	if schema == "" {
+		if err := tx.QueryRowContext(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
+			return fmt.Errorf("gormstore: resolve default schema: %w", err)
+		}
 	}
-	return int(ver.Int64), nil
+	// Serialize initialization even when multiple prefixes create one schema.
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "fastiam:init:"+schema); err != nil {
+		return fmt.Errorf("gormstore: acquire schema lock: %w", err)
+	}
+	if err := initializeSchema(ctx, tx, Postgres, resolved); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-func indexExists(ctx context.Context, q rowQuerier, d Dialect, sqlSchema, table, indexName string) (bool, error) {
-	switch d {
-	case SQLite:
-		rows, err := q.QueryContext(ctx, `PRAGMA index_list(`+QuoteIdent(SQLite, table)+`)`)
-		if err != nil {
-			return false, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var seq int
-			var name string
-			var unique int
-			var origin string
-			var partial int
-			if err := rows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
-				return false, err
-			}
-			if strings.EqualFold(name, indexName) {
-				return true, nil
-			}
-		}
-		return false, rows.Err()
-	case Postgres:
-		var count int
-		var err error
-		if sqlSchema != "" {
-			err = q.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 AND indexname = $3`,
-				sqlSchema, table, indexName,
-			).Scan(&count)
-		} else {
-			err = q.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1 AND indexname = $2`,
-				table, indexName,
-			).Scan(&count)
-		}
-		return count > 0, err
-	default:
-		return indexExistsMySQL(ctx, q, table, indexName)
+func initializeMySQLFamily(ctx context.Context, db *sql.DB, d Dialect, resolved store.NormalizedTableOptions) (err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
 	}
-}
-
-func indexExistsMySQL(ctx context.Context, q rowQuerier, table, indexName string) (bool, error) {
-	var count int
-	err := q.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`,
-		table, indexName,
-	).Scan(&count)
-	return count > 0, err
-}
-
-func columnExists(ctx context.Context, q rowQuerier, d Dialect, sqlSchema, table, column string) (bool, error) {
-	switch d {
-	case SQLite:
-		rows, err := q.QueryContext(ctx, `PRAGMA table_info(`+QuoteIdent(SQLite, table)+`)`)
-		if err != nil {
-			return false, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var cid, notNull, pk int
-			var name, colType string
-			var dflt sql.NullString
-			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
-				return false, err
-			}
-			if strings.EqualFold(name, column) {
-				return true, nil
-			}
-		}
-		return false, rows.Err()
-	case Postgres:
-		var count int
-		var err error
-		if sqlSchema != "" {
-			err = q.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3`,
-				sqlSchema, table, column,
-			).Scan(&count)
-		} else {
-			err = q.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`,
-				table, column,
-			).Scan(&count)
-		}
-		return count > 0, err
-	default:
-		var count int
-		err := q.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
-			table, column,
-		).Scan(&count)
-		return count > 0, err
+	defer conn.Close()
+	var name string
+	if err := conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&name); err != nil {
+		return fmt.Errorf("gormstore: resolve database: %w", err)
 	}
-}
-
-func migrationTableDDL(d Dialect, migTable string) string {
-	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-  version INTEGER PRIMARY KEY NOT NULL,
-  name VARCHAR(128) NOT NULL,
-  applied_at %s NOT NULL
-)%s`, migTable, tsType(d), mysqlTableOptions(d))
-}
-
-func normalizeMigrationDialect(dialect Dialect) Dialect {
-	d := NormalizeDialect(string(dialect))
-	switch d {
-	case Postgres, MySQL, MariaDB, TiDB, SQLite:
-		return d
-	default:
-		return SQLite
+	sum := sha256.Sum256([]byte(name + ":" + resolved.Prefix))
+	lock := "fastiam_init_" + hex.EncodeToString(sum[:24])
+	var acquired sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 30)", lock).Scan(&acquired); err != nil {
+		discardSchemaConn(conn)
+		return fmt.Errorf("gormstore: acquire schema lock: %w", err)
 	}
+	if !acquired.Valid || acquired.Int64 != 1 {
+		return errors.New("gormstore: failed to acquire schema lock")
+	}
+	// MySQL, MariaDB and TiDB (6.1+) advisory locks survive DDL's implicit
+	// commits. Release using the same connection, even after cancellation.
+	defer func() {
+		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var released sql.NullInt64
+		releaseErr := conn.QueryRowContext(clean, "SELECT RELEASE_LOCK(?)", lock).Scan(&released)
+		if releaseErr == nil && (!released.Valid || released.Int64 != 1) {
+			releaseErr = errors.New("schema lock not released")
+		}
+		if releaseErr != nil {
+			discardSchemaConn(conn)
+			err = errors.Join(err, fmt.Errorf("gormstore: release schema lock: %w", releaseErr))
+		}
+	}()
+	return initializeSchema(ctx, conn, d, resolved)
 }

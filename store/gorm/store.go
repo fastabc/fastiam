@@ -11,11 +11,9 @@ import (
 	"time"
 
 	"github.com/fastabc/fastiam/domain"
-	"github.com/fastabc/fastiam/domain/authz"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/pagex"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -186,47 +184,34 @@ func (s *Store) Prefix() string { return s.prefix }
 // Schema returns the optional SQL schema name (empty when using connection default schema).
 func (s *Store) Schema() string { return s.schema }
 
-// AutoMigrate applies the 4 versioned cross-dialect IAM migrations, runs DialectAdapter.AfterAutoMigrate,
-// and idempotently seeds meta:policy_version=1 and the root ScopeNode.
+// VerifySchema checks the current schema marker and required tables without writing.
+func (s *Store) VerifySchema(ctx context.Context) error {
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		return fmt.Errorf("gormstore: verify schema sql db: %w", err)
+	}
+	return VerifySchema(ctx, sqlDB, s.dialect, store.TableOptions{
+		Schema:   s.schema,
+		Prefix:   s.prefix,
+		NoPrefix: s.prefix == "",
+	})
+}
+
+// AutoMigrate initializes the fresh baseline once and runs the configured
+// dialect adapter. Old or incomplete schemas are not upgraded or adopted.
 func (s *Store) AutoMigrate(ctx context.Context) error {
 	sqlDB, err := s.db.DB()
 	if err != nil {
-		return fmt.Errorf("gormstore: automigrate sql db: %w", err)
+		return fmt.Errorf("gormstore: initialize schema sql db: %w", err)
 	}
 	tableOpts := store.TableOptions{Schema: s.schema, Prefix: s.prefix, NoPrefix: s.prefix == ""}
 	if err := ApplyMigrations(ctx, sqlDB, s.dialect, tableOpts); err != nil {
-		return fmt.Errorf("gormstore: apply migrations (%s): %w", s.dialect, err)
+		return fmt.Errorf("gormstore: initialize schema (%s): %w", s.dialect, err)
 	}
 	if s.adapter != nil {
 		if err := s.adapter.AfterAutoMigrate(ctx, s.db); err != nil {
 			return fmt.Errorf("gormstore: after automigrate (%s): %w", s.dialect, err)
 		}
-	}
-	now := time.Now().UTC()
-	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).
-		Create(&sysKVModel{
-			Key:       sysKeyPolicyVersion,
-			IntVal:    1,
-			ValueJSON: "{}",
-			UpdatedAt: now,
-		}).Error; err != nil {
-		return fmt.Errorf("gormstore: seed %s: %w", sysKeyPolicyVersion, err)
-	}
-	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).
-		Create(&scopeNodeModel{
-			ID:             authz.RootScopeID,
-			ParentID:       "",
-			Path:           "/" + authz.RootScopeID,
-			Depth:          0,
-			Kind:           "platform",
-			Slug:           authz.RootScopeID,
-			Name:           "Root",
-			BoundaryJSON:   "[]",
-			AttributesJSON: "{}",
-			CreatedAt:      now,
-			UpdatedAt:      now,
-		}).Error; err != nil {
-		return fmt.Errorf("gormstore: seed root scope: %w", err)
 	}
 	return nil
 }

@@ -47,9 +47,9 @@ func mysqlTableOptions(d Dialect) string {
 	return ""
 }
 
-// coreV1DDL produces cross-5-dialect idempotent DDL for the 18 core IAM tables,
+// schemaV1DDL produces fresh cross-dialect DDL for the 18 core IAM tables,
 // staying 100% aligned with models.go as the single schema source of truth.
-func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement {
+func schemaV1DDL(d Dialect, resolved store.NormalizedTableOptions) []string {
 	p := resolved.Prefix
 	ts := tsType(d)
 	sha := sha256ColType(d)
@@ -64,25 +64,20 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
 	tbl := func(suffix string) string {
 		return QualifyTable(d, resolved, suffix)
 	}
-	raw := func(sql string) ddlStatement { return ddlStatement{sql: sql} }
-	createIdx := func(unique bool, suffix, tableSuffix, cols, partialWhere string) ddlStatement {
+	createIdx := func(unique bool, suffix, tableSuffix, cols, partialWhere string) string {
 		kind := "INDEX"
 		if unique {
 			kind = "UNIQUE INDEX"
-		}
-		ifNotExists := "IF NOT EXISTS "
-		if IsMySQLFamily(d) {
-			ifNotExists = ""
 		}
 		name := "idx_" + p + suffix
 		if unique {
 			name = "ux_" + p + suffix
 		}
-		stmt := fmt.Sprintf("CREATE %s %s%s ON %s (%s)", kind, ifNotExists, name, tbl(tableSuffix), cols)
+		stmt := fmt.Sprintf("CREATE %s %s ON %s (%s)", kind, name, tbl(tableSuffix), cols)
 		if partialWhere != "" && (d == Postgres || d == SQLite) {
 			stmt += " WHERE " + partialWhere
 		}
-		return ddlStatement{sql: stmt, indexName: name, tableName: p + tableSuffix}
+		return stmt
 	}
 
 	scopePathIdxCols := "deleted_at_epoch, path"
@@ -95,9 +90,9 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
 	realmsTbl := tbl("realms")
 	groupsTbl := tbl("groups")
 
-	return []ddlStatement{
+	return []string{
 		// 1. realms
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(64) PRIMARY KEY NOT NULL,
   name VARCHAR(255) NOT NULL,
   description TEXT NOT NULL,
@@ -111,10 +106,10 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   retired_at %s NULL,
   created_at %s NOT NULL,
   updated_at %s NOT NULL
-)%s`, realmsTbl, qSystem, ts, ts, ts, tblOpt)),
+)%s`, realmsTbl, qSystem, ts, ts, ts, tblOpt),
 
 		// 2. scope_nodes
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   parent_id VARCHAR(128) NOT NULL DEFAULT '',
   path %s NOT NULL,
@@ -129,13 +124,13 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   deleted_at %s NULL,
   created_at %s NOT NULL,
   updated_at %s NOT NULL
-)%s`, tbl("scope_nodes"), pathCol, ts, ts, ts, tblOpt)),
+)%s`, tbl("scope_nodes"), pathCol, ts, ts, ts, tblOpt),
 		createIdx(true, "scope_slug", "scope_nodes", "deleted_at_epoch, parent_id, slug", ""),
 		createIdx(false, "scope_path", "scope_nodes", scopePathIdxCols, ""),
 		createIdx(false, "scope_kind", "scope_nodes", "deleted_at_epoch, kind, depth", ""),
 
 		// 3. clients (composite PK (realm_id, id) matching memory & kv)
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   realm_id VARCHAR(64) NOT NULL,
   id VARCHAR(128) NOT NULL,
   name VARCHAR(255) NOT NULL,
@@ -156,11 +151,11 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   updated_at %s NOT NULL,
   PRIMARY KEY (realm_id, id),
   CONSTRAINT fk_%scli_r FOREIGN KEY (realm_id) REFERENCES %s(id) ON DELETE RESTRICT
-)%s`, tbl("clients"), ts, ts, p, realmsTbl, tblOpt)),
+)%s`, tbl("clients"), ts, ts, p, realmsTbl, tblOpt),
 		createIdx(true, "cli_spiffe", "clients", "workload_spiffe_uri", ""),
 
 		// 4. auth_tokens
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   token_hash %s NOT NULL,
   kind VARCHAR(32) NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
@@ -172,12 +167,12 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   created_at %s NOT NULL,
   PRIMARY KEY (token_hash, kind),
   CONSTRAINT fk_%stok_r FOREIGN KEY (realm_id) REFERENCES %s(id) ON DELETE RESTRICT
-)%s`, tbl("auth_tokens"), tokHashCol, ts, ts, ts, p, realmsTbl, tblOpt)),
+)%s`, tbl("auth_tokens"), tokHashCol, ts, ts, ts, p, realmsTbl, tblOpt),
 		createIdx(false, "tok_owner", "auth_tokens", "realm_id, account_id, kind", ""),
 		createIdx(false, "tok_exp", "auth_tokens", "expires_at", ""),
 
 		// 5. identity_providers
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   realm_id VARCHAR(64) NOT NULL,
   id VARCHAR(128) NOT NULL,
   name VARCHAR(255) NOT NULL,
@@ -191,10 +186,10 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   updated_at %s NOT NULL,
   PRIMARY KEY (realm_id, id),
   CONSTRAINT fk_%sidp_r FOREIGN KEY (realm_id) REFERENCES %s(id) ON DELETE RESTRICT
-)%s`, tbl("identity_providers"), ts, ts, p, realmsTbl, tblOpt)),
+)%s`, tbl("identity_providers"), ts, ts, p, realmsTbl, tblOpt),
 
 		// 6. accounts
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
   kind VARCHAR(32) NOT NULL,
@@ -214,13 +209,13 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   created_at %s NOT NULL,
   updated_at %s NOT NULL,
   CONSTRAINT fk_%sacc_r FOREIGN KEY (realm_id) REFERENCES %s(id) ON DELETE RESTRICT
-)%s`, tbl("accounts"), ts, ts, ts, ts, ts, ts, p, realmsTbl, tblOpt)),
+)%s`, tbl("accounts"), ts, ts, ts, ts, ts, ts, p, realmsTbl, tblOpt),
 		createIdx(true, "acc_r_email", "accounts", "realm_id, email", ""),
 		createIdx(true, "acc_r_user", "accounts", "realm_id, username", ""),
 		createIdx(false, "acc_r_sk", "accounts", "realm_id, admin_state, kind, id", ""),
 
 		// 7. credentials
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
   account_id VARCHAR(128) NOT NULL,
@@ -236,13 +231,13 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   last_used_at %s NULL,
   created_at %s NOT NULL,
   CONSTRAINT fk_%scred_r FOREIGN KEY (realm_id) REFERENCES %s(id) ON DELETE RESTRICT
-)%s`, tbl("credentials"), qType, ts, ts, ts, ts, p, realmsTbl, tblOpt)),
+)%s`, tbl("credentials"), qType, ts, ts, ts, ts, p, realmsTbl, tblOpt),
 		createIdx(false, "cred_lkp", "credentials", "realm_id, account_id, "+qType, ""),
 		createIdx(true, "cred_tok", "credentials", "token_lookup_hash", ""),
 		createIdx(false, "cred_sc", "credentials", "scope_id", ""),
 
 		// 8. external_identities
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id %s PRIMARY KEY NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
   provider_id VARCHAR(128) NOT NULL,
@@ -253,11 +248,11 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   email_verified BOOLEAN NOT NULL DEFAULT FALSE,
   created_at %s NOT NULL,
   CONSTRAINT fk_%sext_r FOREIGN KEY (realm_id) REFERENCES %s(id) ON DELETE RESTRICT
-)%s`, tbl("external_identities"), sha, ts, p, realmsTbl, tblOpt)),
+)%s`, tbl("external_identities"), sha, ts, p, realmsTbl, tblOpt),
 		createIdx(false, "ext_r_acc", "external_identities", "realm_id, account_id", ""),
 
 		// 9. sessions
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
   account_id VARCHAR(128) NOT NULL,
@@ -271,14 +266,14 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   revoked_at %s NULL,
   created_at %s NOT NULL,
   CONSTRAINT fk_%ssess_r FOREIGN KEY (realm_id) REFERENCES %s(id) ON DELETE RESTRICT
-)%s`, tbl("sessions"), tokHashCol, ts, ts, ts, ts, p, realmsTbl, tblOpt)),
+)%s`, tbl("sessions"), tokHashCol, ts, ts, ts, ts, p, realmsTbl, tblOpt),
 		createIdx(true, "sess_tok", "sessions", "token_hash", ""),
 		createIdx(false, "sess_acc", "sessions", "realm_id, account_id, created_at DESC, id", ""),
 		createIdx(false, "sess_bnd", "sessions", "realm_id, binding_key, account_id", ""),
 		createIdx(false, "sess_exp", "sessions", "expires_at", ""),
 
 		// 10. invitations
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
   scope_id VARCHAR(128) NOT NULL,
@@ -295,7 +290,7 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   expires_at %s NOT NULL,
   revoked_at %s NULL,
   CONSTRAINT fk_%sinv_r FOREIGN KEY (realm_id) REFERENCES %s(id) ON DELETE RESTRICT
-)%s`, tbl("invitations"), tokHashCol, ts, ts, ts, p, realmsTbl, tblOpt)),
+)%s`, tbl("invitations"), tokHashCol, ts, ts, ts, p, realmsTbl, tblOpt),
 		createIdx(true, "inv_tok", "invitations", "token_hash", ""),
 		createIdx(false, "inv_rs", "invitations", "realm_id, scope_id, status", ""),
 		createIdx(false, "inv_sc", "invitations", "scope_id", ""),
@@ -305,7 +300,7 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
 		createIdx(false, "inv_exp", "invitations", "expires_at", ""),
 
 		// 11. groups
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
   scope_id VARCHAR(128) NOT NULL,
@@ -315,23 +310,23 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   created_at %s NOT NULL,
   updated_at %s NOT NULL,
   CONSTRAINT fk_%sgrp_r FOREIGN KEY (realm_id) REFERENCES %s(id) ON DELETE RESTRICT
-)%s`, groupsTbl, ts, ts, p, realmsTbl, tblOpt)),
+)%s`, groupsTbl, ts, ts, p, realmsTbl, tblOpt),
 		createIdx(false, "grp_rs", "groups", "realm_id, scope_id", ""),
 		createIdx(false, "grp_sc", "groups", "scope_id", ""),
 		createIdx(false, "grp_rp", "groups", "realm_id, parent_id", ""),
 
 		// 12. group_members
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   group_id VARCHAR(128) NOT NULL,
   account_id VARCHAR(128) NOT NULL,
   created_at %s NOT NULL,
   PRIMARY KEY (group_id, account_id),
   CONSTRAINT fk_%sgmem_g FOREIGN KEY (group_id) REFERENCES %s(id) ON DELETE CASCADE
-)%s`, tbl("group_members"), ts, p, groupsTbl, tblOpt)),
+)%s`, tbl("group_members"), ts, p, groupsTbl, tblOpt),
 		createIdx(false, "gmem_acc", "group_members", "account_id", ""),
 
 		// 13. policy_roles
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   realm_id VARCHAR(64) NOT NULL DEFAULT '',
   scope_id VARCHAR(128) NOT NULL,
@@ -345,13 +340,13 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   condition_json TEXT NOT NULL,
   created_at %s NOT NULL,
   updated_at %s NOT NULL
-)%s`, tbl("policy_roles"), qBuiltIn, ts, ts, tblOpt)),
+)%s`, tbl("policy_roles"), qBuiltIn, ts, ts, tblOpt),
 		createIdx(false, "prole_rs", "policy_roles", "realm_id, scope_id, system_realm_only", ""),
 		createIdx(false, "prole_sc", "policy_roles", "scope_id", ""),
 		createIdx(false, "prole_inh", "policy_roles", "inherits_from", ""),
 
 		// 14. policy_bindings
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   scope_id VARCHAR(128) NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
@@ -363,7 +358,7 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   expires_at %s NULL,
   reason TEXT NOT NULL,
   created_at %s NOT NULL
-)%s`, tbl("policy_bindings"), ts, ts, ts, tblOpt)),
+)%s`, tbl("policy_bindings"), ts, ts, ts, tblOpt),
 		createIdx(true, "pbind", "policy_bindings", "realm_id, scope_id, subject_type, subject_id, role_id", ""),
 		createIdx(false, "pbind_sc", "policy_bindings", "scope_id", ""),
 		createIdx(false, "pbind_rs", "policy_bindings", "realm_id, subject_type, subject_id", ""),
@@ -372,7 +367,7 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
 		createIdx(false, "pbind_ex", "policy_bindings", "expires_at", "expires_at IS NOT NULL"),
 
 		// 15. resource_grants
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   scope_id VARCHAR(128) NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
@@ -387,7 +382,7 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   expires_at %s NULL,
   reason TEXT NOT NULL,
   created_at %s NOT NULL
-)%s`, tbl("resource_grants"), ts, ts, ts, tblOpt)),
+)%s`, tbl("resource_grants"), ts, ts, ts, tblOpt),
 		createIdx(true, "rgrant", "resource_grants", "realm_id, scope_id, resource_type, resource_id, subject_type, subject_id, action", ""),
 		createIdx(false, "rgr_res", "resource_grants", "realm_id, scope_id, resource_type, resource_id", ""),
 		createIdx(false, "rgr_sc", "resource_grants", "scope_id", ""),
@@ -395,7 +390,7 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
 		createIdx(false, "rgr_ex", "resource_grants", "expires_at", "expires_at IS NOT NULL"),
 
 		// 16. audit_events (immutable history, no FK on realm/scope)
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   occurred_at %s NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
@@ -411,7 +406,7 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   result VARCHAR(32) NOT NULL,
   before_json TEXT NOT NULL,
   after_json TEXT NOT NULL
-)%s`, tbl("audit_events"), ts, tblOpt)),
+)%s`, tbl("audit_events"), ts, tblOpt),
 		createIdx(false, "aud_rt", "audit_events", "realm_id, occurred_at DESC, id DESC", ""),
 		createIdx(false, "aud_rst", "audit_events", "realm_id, scope_id, occurred_at DESC, id DESC", ""),
 		createIdx(false, "aud_rat", "audit_events", "realm_id, actor_id, occurred_at DESC", ""),
@@ -420,7 +415,7 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
 		createIdx(false, "aud_t", "audit_events", "occurred_at", ""),
 
 		// 17. login_events (immutable authentication trail)
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   id VARCHAR(128) PRIMARY KEY NOT NULL,
   realm_id VARCHAR(64) NOT NULL,
   account_id VARCHAR(128) NOT NULL DEFAULT '',
@@ -432,18 +427,18 @@ func coreV1DDL(d Dialect, resolved store.NormalizedTableOptions) []ddlStatement 
   result VARCHAR(32) NOT NULL,
   failure_reason VARCHAR(128) NOT NULL DEFAULT '',
   user_agent VARCHAR(512) NOT NULL DEFAULT ''
-)%s`, tbl("login_events"), ts, tblOpt)),
+)%s`, tbl("login_events"), ts, tblOpt),
 		createIdx(false, "lgn_rt", "login_events", "realm_id, occurred_at DESC, id DESC", ""),
 		createIdx(false, "lgn_ra", "login_events", "realm_id, account_id, occurred_at DESC", ""),
 		createIdx(false, "lgn_ri", "login_events", "realm_id, ip, occurred_at DESC", ""),
 		createIdx(false, "lgn_t", "login_events", "occurred_at", ""),
 
 		// 18. sys_kv
-		raw(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		fmt.Sprintf(`CREATE TABLE %s (
   %s VARCHAR(128) PRIMARY KEY NOT NULL,
   int_val BIGINT NOT NULL DEFAULT 0,
   value_json TEXT NOT NULL,
   updated_at %s NOT NULL
-)%s`, tbl("sys_kv"), qKey, ts, tblOpt)),
+)%s`, tbl("sys_kv"), qKey, ts, tblOpt),
 	}
 }
