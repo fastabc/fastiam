@@ -21,6 +21,16 @@
       "Query": { "name": "q", "in": "query", "schema": { "type": "string" } }
     },
     "schemas": {
+      "CapabilitiesResponse": {
+        "type": "object",
+        "required": ["tier", "mode", "realm_routing", "features"],
+        "properties": {
+          "tier": { "type": "string", "enum": ["simple", "standard", "scoped", "enterprise"] },
+          "mode": { "type": "string", "enum": ["single_realm", "multi_realm"] },
+          "realm_routing": { "type": "string", "enum": ["header", "path"] },
+          "features": { "type": "object", "additionalProperties": { "type": "boolean" } }
+        }
+      },
       "Page": {
         "type": "object",
         "required": ["items"],
@@ -672,6 +682,18 @@
     },
     "/api/v1/policy/explain": {
       "post": { "operationId": "explainPolicyDecision", "x-fastiam-required-permission": "iam:bindings.read", "summary": "Run 6-step RBAC+ABAC policy simulation with step trace", "responses": { "200": { "description": "Explain result" } } }
+    },
+    "/api/v1/capabilities": {
+      "get": {
+        "operationId": "getCapabilities",
+        "summary": "Describe installed administrative tier and feature flags for UI pruning (requires any read permission)",
+        "responses": {
+          "200": {
+            "description": "Installed capabilities",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CapabilitiesResponse" } } }
+          }
+        }
+      }
     }
   }
 }

@@ -112,6 +112,12 @@ func TestAdminOpenAPIRegistry(t *testing.T) {
 				continue
 			}
 			key := strings.ToUpper(method) + " " + strings.TrimPrefix(path, "/api/v1")
+			if key == "GET /capabilities" {
+				if schema.OperationID != "getCapabilities" || schema.Permission != "" || schema.Responses["200"] == nil {
+					t.Errorf("invalid /capabilities schema: %+v", schema)
+				}
+				continue
+			}
 			r, ok := ops[key]
 			stepUp := map[string]string{"revokeAccountAccess": RevokeAccessAction, "rotateClientSecret": RotateSecretAction}[r.action]
 			if !ok || r.action != schema.OperationID || schema.Permission != r.permission || schema.StepUp != stepUp || schema.Responses[strconv.Itoa(r.status)] == nil {

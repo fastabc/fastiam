@@ -40,13 +40,25 @@ type MutationEvent struct {
 	Kind, Action, RealmID, ScopeID, ResourceID, ActorID string
 }
 
-// FeatureFlags defaults to all features available in the configured mode.
+// FeatureFlags defaults to all features available in the configured tier/mode.
 type FeatureFlags struct {
-	AllowGroups, AllowScopesWrite, AllowClients, AllowIdPs, AllowInvitations *bool
+	AllowGroups          *bool
+	AllowRolesWrite      *bool
+	AllowGrants          *bool
+	AllowConditions      *bool
+	AllowScopes          *bool
+	AllowScopesWrite     *bool
+	AllowClients         *bool
+	AllowIdPs            *bool
+	AllowInvitations     *bool
+	AllowAuthPolicy      *bool
+	AllowAuthPolicyWrite *bool
+	AllowSimulator       *bool
 }
 
 type Config struct {
 	Runtime      *fastiam.Runtime
+	Tier         Tier
 	Mode         Mode
 	RealmID      string
 	RealmRouting RealmRouting
@@ -64,6 +76,7 @@ type Config struct {
 
 type Handler struct {
 	cfg         Config
+	tier        Tier
 	rt          *fastiam.Runtime
 	handler     http.Handler
 	operations  []Operation
@@ -87,7 +100,20 @@ func (f FeatureFlags) freeze() FeatureFlags {
 		v := *p
 		return &v
 	}
-	return FeatureFlags{freeze(f.AllowGroups), freeze(f.AllowScopesWrite), freeze(f.AllowClients), freeze(f.AllowIdPs), freeze(f.AllowInvitations)}
+	return FeatureFlags{
+		AllowGroups:          freeze(f.AllowGroups),
+		AllowRolesWrite:      freeze(f.AllowRolesWrite),
+		AllowGrants:          freeze(f.AllowGrants),
+		AllowConditions:      freeze(f.AllowConditions),
+		AllowScopes:          freeze(f.AllowScopes),
+		AllowScopesWrite:     freeze(f.AllowScopesWrite),
+		AllowClients:         freeze(f.AllowClients),
+		AllowIdPs:            freeze(f.AllowIdPs),
+		AllowInvitations:     freeze(f.AllowInvitations),
+		AllowAuthPolicy:      freeze(f.AllowAuthPolicy),
+		AllowAuthPolicyWrite: freeze(f.AllowAuthPolicyWrite),
+		AllowSimulator:       freeze(f.AllowSimulator),
+	}
 }
 
 func NewHandler(cfg Config) (*Handler, error) {
@@ -95,9 +121,13 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if rt == nil || rt.Identity == nil || rt.Store == nil || rt.Realms == nil || rt.Scopes == nil || rt.Policy == nil || rt.Audit == nil || rt.Invitations == nil {
 		return nil, errors.New("httpapi/admin: complete runtime required")
 	}
-	if cfg.Mode == "" {
-		cfg.Mode = ModeSingleRealm
+	tier, mode, frozenFeatures, err := resolveFeatures(cfg)
+	if err != nil {
+		return nil, err
 	}
+	cfg.Tier = tier
+	cfg.Mode = mode
+	cfg.Features = frozenFeatures
 	if cfg.RealmRouting == "" {
 		cfg.RealmRouting = RealmRoutingHeader
 	}
@@ -109,16 +139,26 @@ func NewHandler(cfg Config) (*Handler, error) {
 		(cfg.Mode == ModeSingleRealm && cfg.RealmRouting == RealmRoutingPath) || (cfg.Mode == ModeMultiRealm && cfg.RealmID != id.SystemRealmID) {
 		return nil, errors.New("httpapi/admin: invalid realm configuration")
 	}
-	cfg.Features = cfg.Features.freeze()
-	h := &Handler{cfg: cfg, rt: rt}
+	h := &Handler{cfg: cfg, tier: tier, rt: rt}
 	h.invitations = rt.Invitations.WithAuthorizer(h.authorizeInvitation)
 	mux := http.NewServeMux()
 	for _, op := range routes {
 		method, path, _ := strings.Cut(op.pattern, " ")
 		group, _, _ := strings.Cut(path[1:], "/")
 		f := cfg.Features
-		if group == "realms" && cfg.Mode == ModeSingleRealm || group == "groups" && !enabled(f.AllowGroups) || group == "clients" && !enabled(f.AllowClients) ||
-			group == "invitations" && !enabled(f.AllowInvitations) || group == "idps" && !enabled(f.AllowIdPs) || group == "scopes" && method != "GET" && !enabled(f.AllowScopesWrite) {
+		if group == "realms" && cfg.Mode == ModeSingleRealm ||
+			group == "groups" && !enabled(f.AllowGroups) ||
+			group == "roles" && method != "GET" && !enabled(f.AllowRolesWrite) ||
+			group == "permissions" && !enabled(f.AllowRolesWrite) ||
+			group == "grants" && !enabled(f.AllowGrants) ||
+			group == "clients" && !enabled(f.AllowClients) ||
+			group == "invitations" && !enabled(f.AllowInvitations) ||
+			group == "idps" && !enabled(f.AllowIdPs) ||
+			group == "scopes" && !enabled(f.AllowScopes) ||
+			group == "scopes" && method != "GET" && !enabled(f.AllowScopesWrite) ||
+			group == "auth-policy" && !enabled(f.AllowAuthPolicy) ||
+			group == "auth-policy" && method != "GET" && !enabled(f.AllowAuthPolicyWrite) ||
+			op.action == "explainPolicyDecision" && !enabled(f.AllowSimulator) {
 			continue
 		}
 		if cfg.RealmRouting == RealmRoutingPath && !slices.Contains([]string{"realms", "scopes", "policy", "permissions"}, group) {
@@ -128,6 +168,8 @@ func NewHandler(cfg Config) (*Handler, error) {
 		mux.HandleFunc(method+" "+path, func(w http.ResponseWriter, r *http.Request) { h.serve(w, r, op, group, operation.Mutating) })
 		h.operations = append(h.operations, operation)
 	}
+	// Mounted outside routes/h.operations so Operations() keeps permission-bearing domain routes only.
+	mux.HandleFunc("GET /capabilities", h.serveCapabilities)
 	h.handler = mux
 	if cfg.HostSecurity != nil {
 		if cfg.CSRF.CookieName != "" || cfg.CSRF.HeaderName != "" || len(cfg.CSRF.AllowedOrigins) != 0 {

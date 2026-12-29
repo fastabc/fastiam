@@ -93,6 +93,9 @@ func (c *request) roleDraft(key string, in roleInput) (authz.PolicyRole, error) 
 	if in.Condition != nil {
 		r.ConditionJSON = *in.Condition
 	}
+	if !enabled(c.cfg.Features.AllowConditions) && strings.TrimSpace(r.ConditionJSON) != "" {
+		return r, iam.ErrForbidden
+	}
 	if r.Name == "" || r.Rules == nil || r.ScopeID == "" {
 		return r, domain.ErrInvalid
 	}
