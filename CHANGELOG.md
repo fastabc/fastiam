@@ -33,7 +33,7 @@ All notable changes to `fastiam` are documented in this file.
   root and `store/gorm` remain on **Go 1.25.0** with zero SQL drivers in `store/gorm`.
 - Add 8th publishable SDK module **`authkit/geo`** (Go 1.26.0, wrapping
   `fastkit/geo v0.3.7` with strict `netx.ParseRemoteAddr` + `IsNonPublicAddr`):
-  `SessionLookup`, `LoadIPFilter`, and `EnrichEnv`. Publish DAG is now `2 + 3 + 3`.
+  `SessionLookup`, `LoadIPFilter`, and `EnrichEnv`. The two dependency layers (2 + 6 SDKs) publish in three tag pushes (`2 + 3 + 3`).
 - Add `authkit/ipfilter.NewFromPrefixes` and optional `SessionGeo.{ASN,ASNOrg}`
   (synced with OpenAPI v1 `0.3.7` and FastUI).
 - Remove `store/kv` `*MemoryBackend` watch-mirror dual-track and use
@@ -64,6 +64,25 @@ All notable changes to `fastiam` are documented in this file.
 - Coordinate cross-repo FastUI cleanup (`packages/auth-ui` and `plugins/iam`):
   removed `createFastIAMAuthAdapter`, unified step-up `{ proof }`, gated all
   4 workbenches & drawers by capabilities/permissions, and synced Geo ASN fields.
+
+### Release-review follow-ups
+
+- Keep MFA and OAuth binding state consistent across coordination failures,
+  concurrent policy updates and transactional completion; preserve accurate
+  error semantics. Preserve policy revisions across nested GORM rollback,
+  and strengthen the bbolt reconnect regression. Enforce credential identity and
+  unique-key consistency across supported SQL engines.
+- Make PDP cancellation and dynamic TLS configuration lifecycle consistent.
+  Test the real cross-SDK mTLS authorization contract in the source cohort
+  and again against actual released pins.
+- Align FastUI native capability discovery, step-up handling and OAuth client
+  types with the backend; no separate FastIAM web client is introduced.
+- Enforce direct SDK consumer dependencies, the staged root/wire-first
+  release matrix, historical API policy identity and the new v0.3.7 baseline.
+  Update the MySQL integration-test driver to v1.6.1.
+- Host upgrade notes: FastMesh and FastWorkQ migrate remaining network helpers
+  to FastKit netx; FastGate uses FastUI's createHttpAuthAdapter when upgrading
+  the auth-ui package. No historical compatibility wrappers are restored.
 
 ## [v0.3.5]
 

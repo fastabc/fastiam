@@ -122,10 +122,10 @@ jobs:
           }
       - name: Vet and race-test at each declared minimum
         if: matrix.go != '1.27.5'
-        run: make test-minimum test-source MATCH_GO=1
+        run: make test-native MATCH_GO=1
       - name: Vet and race-test all SDK and test modules
         if: matrix.go == '1.27.5'
-        run: make test-all test-source
+        run: make test-native
 
   integration-backends:
     name: Integration (Redis + Postgres + MySQL)
@@ -167,7 +167,7 @@ jobs:
           set -euo pipefail
           : "${FASTIAM_REDIS_ADDR:?required}"
           log="$RUNNER_TEMP/fastiam-redis.json"
-          python3 -B tools/source_go.py coord/redis test -race -count=1 -json -run '^TestRedisCoordinatorLiveConformance$' ./... > "$log"
+          python3 -B tools/source_go.py coord/redis test -race -count=1 -json -run '^TestRedisCoordinatorLiveConformance$' ./... > "$log" || { cat "$log" >&2; exit 1; }
           python3 -B tools/assert_tests.py "$log" TestRedisCoordinatorLiveConformance \
             TestRedisCoordinatorLiveConformance/EphemeralSingleUseAndValidation \
             TestRedisCoordinatorLiveConformance/LimiterAtomicAndConfigReset \
@@ -186,7 +186,7 @@ jobs:
           : "${FASTIAM_POSTGRES_DSN:?required}"
           : "${FASTIAM_MYSQL_DSN:?required}"
           log="$RUNNER_TEMP/fastiam-sql.json"
-          python3 -B tools/source_go.py store/gorm/internal/integrationtest test -race -count=1 -json -run '^Test(Postgres|MySQL)Store$' ./... > "$log"
+          python3 -B tools/source_go.py store/gorm/internal/integrationtest test -race -count=1 -json -run '^Test(Postgres|MySQL)Store$' ./... > "$log" || { cat "$log" >&2; exit 1; }
           required=()
           for backend in TestPostgresStore TestMySQLStore; do
             required+=("$backend" "$backend/EngineIdentity" "$backend/MigrationsAndPrefixIsolation" "$backend/ConcurrentPolicyUpdates" "$backend/ConsistentSnapshot")
@@ -227,6 +227,7 @@ jobs:
           trap 'rm -rf -- "$evidence_dir"' EXIT
           export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
           go_bin="$(command -v go)"
+          make fastrelease-stage-check GO="$go_bin"
           report="$(make -s fastrelease-prefetch GO="$go_bin")"
           printf '%s\n' "$report"
           digest="$(jq -er '.evidence_sha256' <<<"$report")"

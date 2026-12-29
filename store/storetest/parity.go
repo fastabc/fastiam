@@ -135,6 +135,25 @@ func checkParityMatrix(t *testing.T, newStore func(t *testing.T) store.Store) {
 		}
 	})
 
+	t.Run("PolicyFenceAfterRolledBackBump", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		base, err := st.PolicyVersion(ctx)
+		must(t, err)
+		discard := errors.New("discard savepoint")
+		rev, err := st.WithPolicyFence(ctx, func(tx store.Store) error {
+			if _, err := tx.WithPolicyTx(ctx, func(store.Store) error { return discard }); !errors.Is(err, discard) {
+				t.Fatalf("nested rollback returned %v, want %v", err, discard)
+			}
+			return tx.UpsertRole(ctx, authz.PolicyRole{ID: "kept-role", ScopeID: authz.RootScopeID, Name: "Kept"})
+		})
+		must(t, err)
+		committed, err := st.PolicyVersion(ctx)
+		must(t, err)
+		if rev != base+1 || committed != rev {
+			t.Fatalf("policy fence after savepoint rollback: base=%d receipt=%d stored=%d", base, rev, committed)
+		}
+	})
+
 	t.Run("NestedPolicyRevisionReceipt", func(t *testing.T) {
 		ctx, st := t.Context(), newStore(t)
 		for _, tc := range []struct {
@@ -383,6 +402,25 @@ func checkParityMatrix(t *testing.T, newStore func(t *testing.T) store.Store) {
 		}
 		if err := st.UpdateCredential(ctx, domainid.Credential{ID: "c_b", RealmID: "app", AccountID: "alice", Type: domainid.CredentialTypePAT, SecretHash: "dup_hash_1"}); !errors.Is(err, domain.ErrConflict) {
 			t.Errorf("UpdateCredential duplicate token hash = %v, want ErrConflict", err)
+		}
+		// A normal upsert updates by primary key without replacing creation
+		// time or another row. It must also clear optional fields on request.
+		must(t, st.UpsertCredential(ctx, domainid.Credential{ID: "c_b", RealmID: "app", AccountID: "alice", Type: domainid.CredentialTypePAT, SecretHash: "uniq_hash_2", Name: "Renamed", CreatedAt: now.Add(time.Hour)}))
+		got, err := st.GetCredential(ctx, "app", "c_b")
+		must(t, err)
+		if got.Name != "Renamed" || !got.CreatedAt.Equal(now) {
+			t.Fatalf("credential upsert changed creation time or missed update: %+v", got)
+		}
+		must(t, st.UpsertCredential(ctx, domainid.Credential{ID: "c_b", RealmID: "app", AccountID: "alice", Type: domainid.CredentialTypePAT, SecretHash: "uniq_hash_2"}))
+		got, err = st.GetCredential(ctx, "app", "c_b")
+		must(t, err)
+		if got.Name != "" || !got.CreatedAt.Equal(now) {
+			t.Fatalf("credential upsert failed to clear optional field: %+v", got)
+		}
+		original, err := st.GetCredentialBySecretHash(ctx, domainid.CredentialTypePAT, "dup_hash_1")
+		must(t, err)
+		if original.ID != "c_a" {
+			t.Fatalf("credential uniqueness check changed original row: %q", original.ID)
 		}
 
 		// MoveScopeSubtree must update soft-deleted descendants' path and depth.

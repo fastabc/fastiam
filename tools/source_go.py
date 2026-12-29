@@ -10,6 +10,11 @@ import subprocess
 import sys
 import tempfile
 
+if __package__:
+    from . import grpc_cohort
+else:
+    import grpc_cohort
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,8 +32,8 @@ def run(module, command, args, go, root=ROOT):
     policy = json.loads((root / "tools/release-policy.json").read_text(encoding="utf-8"))
     if module not in policy["roles"]:
         raise ValueError(f"unknown FastIAM module: {module}")
-    if command not in {"check", "test"} or (command == "check" and args):
-        raise ValueError("use 'check' with no flags, or 'test' with go test flags")
+    if command not in {"check", "test", "vet"} or (command != "test" and args):
+        raise ValueError("use 'check' or 'vet' with no flags, or 'test' with go test flags")
     source = (root / module).resolve()
     env = {**os.environ, "GOTOOLCHAIN": "local", "GOWORK": "off"}
     with tempfile.TemporaryDirectory(prefix="fastiam-candidate-") as tmp:
@@ -47,17 +52,22 @@ def run(module, command, args, go, root=ROOT):
                    for path, local in sdk_paths(root, policy).items() if local != source]
         invoke("mod", "edit", modflag, *replace, prepare=True)
         invoke("mod", "tidy", modflag, prepare=True)
-        if command == "check":
+        if command in {"check", "vet"}:
             invoke("vet", modflag, "-mod=readonly", "./...")
+            if command == "vet":
+                return
             args = ["-race", "-count=1", "./..."]
         invoke("test", modflag, "-mod=readonly", *args)
+        if command == "check" and module == grpc_cohort.DIR:
+            grpc_cohort.execute(go, source, env, [modflag])
+            grpc_cohort.check_pins(go, source, env)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--go", default="go")
     ap.add_argument("module")
-    ap.add_argument("command", choices=["test", "check"])
+    ap.add_argument("command", choices=["test", "check", "vet"])
     ap.add_argument("args", nargs=argparse.REMAINDER)
     opts = ap.parse_args()
     go = shutil.which(opts.go)

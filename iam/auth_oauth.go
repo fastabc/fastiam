@@ -495,14 +495,10 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 	if matchedPWHash == "" {
 		return ErrUnauthorized
 	}
-	var (
-		totpHash   string
-		verifyTOTP bool
-	)
+	var totpHash string
 	if activeTOTP, hasTOTP, err := s.activeTOTPCredential(ctx, s.store, rm.ID, acc.ID); err != nil {
 		return err
 	} else if hasTOTP && rm.AuthPolicy.MFAMode != domainid.MFAModeOff {
-		verifyTOTP = true
 		totpHash = activeTOTP.SecretHash
 		ok, err := s.verifyTOTPCredentialWithReplay(ctx, rm.ID, acc.ID, totpHash, totpCode, now)
 		if err != nil {
@@ -513,6 +509,14 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 		}
 	}
 	err = s.withAuditTx(ctx, func(tx storage.Store) error {
+		rm, err := tx.GetRealm(ctx, principal.RealmID)
+		if err != nil {
+			return err
+		}
+		if !rm.AuthPolicy.PasswordLoginEnabled {
+			return ErrUnauthorized
+		}
+		now := s.now().UTC()
 		txAcc, _, err := s.verifyActiveHumanSession(ctx, tx, rm, principal, now)
 		if err != nil {
 			return ErrUnauthorized
@@ -523,7 +527,8 @@ func (s *AuthService) ConfirmOAuthLink(ctx context.Context, principal domainid.P
 		if !s.passwordHashUnchanged(ctx, tx, rm.ID, txAcc.ID, matchedPWHash) {
 			return ErrUnauthorized
 		}
-		if verifyTOTP && !s.totpHashUnchanged(ctx, tx, rm.ID, txAcc.ID, totpHash) {
+		// An empty proof must still match an unenrolled account when MFA is enabled.
+		if rm.AuthPolicy.MFAMode != domainid.MFAModeOff && !s.totpHashUnchanged(ctx, tx, rm.ID, txAcc.ID, totpHash) {
 			return ErrUnauthorized
 		}
 		if err := ensureExternalIdentityBindable(ctx, tx, rm.ID, txAcc.ID, pending.ProviderID, pending.Profile.Issuer, pending.Profile.Subject); err != nil {

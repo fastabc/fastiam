@@ -52,6 +52,8 @@ func WithGetCertificate(fn func(*tls.ClientHelloInfo) (*tls.Certificate, error))
 }
 
 // WithGetConfigForClient supplies a dynamic per-handshake TLS config loader for SVID/CA rotation.
+// A config without ClientCAs inherits the explicit client CA pool supplied to New.
+// With no static CA pool, the loader must supply a non-nil ClientCAs on every handshake.
 func WithGetConfigForClient(fn func(*tls.ClientHelloInfo) (*tls.Config, error)) Option {
 	return func(o *options) {
 		if fn == nil {
@@ -130,17 +132,7 @@ func New(svc decision.Decider, cert tls.Certificate, clients *x509.CertPool, opt
 		cfg.GetCertificate = o.getCertificate
 	}
 	if o.getConfigForClient != nil {
-		base := o.getConfigForClient
-		cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			next, err := base(hello)
-			if err != nil || next == nil {
-				return next, err
-			}
-			cp := next.Clone()
-			cp.ClientAuth = tls.RequireAndVerifyClientCert
-			cp.MinVersion = tls.VersionTLS13
-			return cp, nil
-		}
+		cfg.GetConfigForClient = rotatingTLSConfig(o.getConfigForClient, cfg.ClientCAs)
 	}
 	maxAge := o.maxConnectionAge
 	if maxAge == 0 {
@@ -168,6 +160,33 @@ func New(svc decision.Decider, cert tls.Certificate, clients *x509.CertPool, opt
 	ad := &adapter{service: svc, trustedDomains: o.trustedDomains}
 	pb.RegisterAuthorizationServiceServer(server, ad)
 	return &Server{server: server}, nil
+}
+
+// Keep trust local to the workload PKI even during partial certificate rotations.
+// A nil TLS ClientCAs pool has a different meaning: verification uses system roots.
+func rotatingTLSConfig(load func(*tls.ClientHelloInfo) (*tls.Config, error), roots *x509.CertPool) func(*tls.ClientHelloInfo) (*tls.Config, error) {
+	return func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		next, err := load(hello)
+		if err != nil {
+			return nil, err
+		}
+		if next == nil {
+			if roots == nil {
+				return nil, decision.ErrInvalid
+			}
+			return nil, nil // tls uses the explicitly configured base config.
+		}
+		cp := next.Clone()
+		if cp.ClientCAs == nil {
+			if roots == nil {
+				return nil, decision.ErrInvalid
+			}
+			cp.ClientCAs = roots
+		}
+		cp.ClientAuth = tls.RequireAndVerifyClientCert
+		cp.MinVersion = tls.VersionTLS13
+		return cp, nil
+	}
 }
 
 // Serve accepts connections from a pre-bound loopback, RFC1918/ULA private, or RFC 6598 CGNAT TCP listener.

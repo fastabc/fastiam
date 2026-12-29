@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/fastabc/fastiam/authkit/totp"
+	"github.com/fastabc/fastiam/coord"
 
 	domainaudit "github.com/fastabc/fastiam/domain/audit"
 	domainid "github.com/fastabc/fastiam/domain/identity"
@@ -298,5 +299,122 @@ func TestDisableTOTPGuardsAndRecoveryCode(t *testing.T) {
 	}
 	if !rateLimited {
 		t.Fatal("expected DisableTOTP rate limit error after repeated attempts")
+	}
+}
+
+func TestTOTPEnrollmentRequiresReplayReservation(t *testing.T) {
+	limiter := coord.NewMemory(64)
+	f := newAuthFixture(t, func(cfg *identity.AuthConfig) { cfg.Limiter = limiter })
+	owner := f.bootstrapOwner("mfa@example.test", "StrongPass-2026!", "Owner")
+	setup, err := f.svc.SetupTOTP(f.ctx, domainid.SystemRealmID, owner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := totp.GenerateCode(setup.Secret, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := limiter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.EnableTOTP(f.ctx, domainid.SystemRealmID, owner.ID, setup.Secret, code); !errors.Is(err, coord.ErrClosed) {
+		t.Fatalf("enrollment with unavailable coordinator: %v", err)
+	}
+	if active, err := f.svc.HasActiveTOTP(f.ctx, domainid.SystemRealmID, owner.ID); err != nil || active {
+		t.Fatalf("active after failed enrollment = %t, err = %v", active, err)
+	}
+	if count, err := f.svc.CountActiveRecoveryCodes(f.ctx, domainid.SystemRealmID, owner.ID); err != nil || count != 0 {
+		t.Fatalf("recovery codes after failed enrollment = %d, err = %v", count, err)
+	}
+}
+
+type policyChangeLimiter struct {
+	coord.Limiter
+	beforeReplay func()
+}
+
+func (l *policyChangeLimiter) Take(ctx context.Context, key string, limit int, window time.Duration) (bool, time.Duration, error) {
+	if l.beforeReplay != nil && strings.HasPrefix(key, "totp_step:") {
+		f := l.beforeReplay
+		l.beforeReplay = nil
+		f()
+	}
+	return l.Limiter.Take(ctx, key, limit, window)
+}
+
+// A realm policy update completed during verification must govern the credential write.
+func TestTOTPEnrollmentAndRemovalUseCurrentRealmPolicy(t *testing.T) {
+	mem := coord.NewMemory(64)
+	defer mem.Close()
+	l := &policyChangeLimiter{Limiter: mem}
+	f := newAuthFixture(t, func(cfg *identity.AuthConfig) { cfg.Limiter = l })
+	acc := f.bootstrapOwner("owner@example.com", "AdminPass-2026!", "owner")
+	realm := domainid.SystemRealmID
+	setMode := func(mode domainid.MFAMode) {
+		t.Helper()
+		rm, err := f.svc.Realms().Get(f.ctx, realm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rm.AuthPolicy.MFAMode = mode
+		if _, err := f.svc.Realms().UpdateRealm(f.ctx, rm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setup, err := f.svc.SetupTOTP(f.ctx, realm, acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextCode := func() string {
+		t.Helper()
+		f.now = f.now.Add(30 * time.Second)
+		code, err := totp.GenerateCode(setup.Secret, f.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return code
+	}
+	l.beforeReplay = func() { setMode(domainid.MFAModeOff) }
+	if _, err := f.svc.EnableTOTP(f.ctx, realm, acc.ID, setup.Secret, nextCode()); !errors.Is(err, identity.ErrMFADisabled) {
+		t.Fatalf("enroll under updated off policy: %v", err)
+	}
+	setMode(domainid.MFAModeOptional)
+	if _, err := f.svc.EnableTOTP(f.ctx, realm, acc.ID, setup.Secret, nextCode()); err != nil {
+		t.Fatal(err)
+	}
+	l.beforeReplay = func() { setMode(domainid.MFAModeRequired) }
+	if err := f.svc.DisableTOTP(f.ctx, realm, acc.ID, nextCode()); !errors.Is(err, identity.ErrMFARequired) {
+		t.Fatalf("remove under updated required policy: %v", err)
+	}
+	if has, err := f.svc.HasActiveTOTP(f.ctx, realm, acc.ID); err != nil || !has {
+		t.Fatalf("active = %v after rejected removal, err = %v", has, err)
+	}
+}
+
+func TestDisableTOTPPropagatesAccountLock(t *testing.T) {
+	f := newAuthFixture(t)
+	rmID := domainid.SystemRealmID
+	acc := f.bootstrapOwner("owner@example.com", "AdminPass-2026!", "owner")
+	rm, err := f.svc.Realms().Get(f.ctx, rmID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rm.AuthPolicy.PasswordPolicy.MaxFailedAttempts = 1
+	if _, err := f.svc.Realms().UpdateRealm(f.ctx, rm); err != nil {
+		t.Fatal(err)
+	}
+	setup, err := f.svc.SetupTOTP(f.ctx, rmID, acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := totp.GenerateCode(setup.Secret, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.EnableTOTP(f.ctx, rmID, acc.ID, setup.Secret, code); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.DisableTOTP(f.ctx, rmID, acc.ID, "not-a-code"); !errors.Is(err, identity.ErrAccountLocked) {
+		t.Fatalf("disable = %v, want committed lockout", err)
 	}
 }

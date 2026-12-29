@@ -324,8 +324,12 @@ func (s *Store) WithPolicyFence(ctx context.Context, fn func(store.Store) error)
 		}
 		var err error
 		if tx.fence.bumped.Load() {
+			// A savepoint may have rolled back its revision increment. Only a
+			// bump still visible in this transaction covers the outer writes.
 			rev, err = tx.PolicyVersion(ctx)
-			return err
+			if err != nil || rev != tx.fence.base {
+				return err
+			}
 		}
 		rev, err = tx.advancePolicyVersion(ctx)
 		return err

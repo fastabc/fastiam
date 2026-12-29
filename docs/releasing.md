@@ -12,19 +12,32 @@ to Make.
 
 ## 1. Qualify the candidate
 
-Run the full matrix on Go 1.27.5 and repeat the minimum-version lane
-with each exact toolchain. `test-minimum` checks the recorded module pins.
-`test-source` also resolves sibling SDKs from the checkout. The SQL and
+Run the combined native matrix on Go 1.27.5 and repeat at each exact Go floor.
+All compatible recorded module pins and all source cohorts are tested. For
+the v0.3.7 cutover only, the first commit deliberately retains v0.3.5 pins.
+`authkit/geo` (new Geo fields/prefix helper) and `store/gorm` (new pagination
+contract) cannot compile against that older root; their full vet/race suites
+use the source cohort until the real v0.3.7 root/wire are pinned. All other
+modules keep both lanes. The gate rejects a mixed or replaced SDK cohort;
+once the satellite manifests use v0.3.7, every module requires its independent
+pin and source lanes, without exception. Tracked manifests must remain tidy
+in both stages, and FastRelease independently qualifies all eight candidates
+with an isolated module proxy. The SQL and
 Redis suites need disposable backends. Without their environment variables
 the package tests can pass with those suites skipped. Follow the
 `integration-backends` job in [CI](../.github/workflows/ci.yml) and verify
-its named tests.
+its named tests. The gRPC owner/orphan authorization regression crosses the wire
+and root SDKs. `test-source` always requires that named test on the candidate
+cohort; once gRPC pins the published v0.3.7 root and wire, it requires it
+again using those manifests without local replacements. Tag verification
+repeats the test from the authenticated public gRPC archive. An absent or
+skipped test does not pass.
 
 ```sh
-make GOPROXY=direct test-all test-source vet-all check tools-check GO=/path/to/go1.27.5
-make GOPROXY=direct test-minimum test-source MATCH_GO=1 GO=/path/to/go1.25.0
-make GOPROXY=direct test-minimum test-source MATCH_GO=1 GO=/path/to/go1.26.0
-make fastrelease-check fastrelease-plan fastrelease-status
+make GOPROXY=direct test-native check tools-check GO=/path/to/go1.27.5
+make GOPROXY=direct test-native MATCH_GO=1 GO=/path/to/go1.25.0
+make GOPROXY=direct test-native MATCH_GO=1 GO=/path/to/go1.26.0
+make fastrelease-check fastrelease-plan fastrelease-status fastrelease-stage-check
 ```
 
 FastRelease checks committed source. After the final edits, repeat the
@@ -68,8 +81,9 @@ make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_BASE_VERSION=v0.3.5 FASTRE
 ```
 
 **API baseline transition:** v0.3.7 establishes the clean baseline for subsequent
-releases, once all eight tags are published. Its candidate is compared against
-the complete v0.3.5 cohort, and `authkit/geo` is added as a new SDK module.
+releases, once all eight tags are published. Verify the previous cohort using
+the policy from its own immutable root tag. Compare the v0.3.7 candidate
+against the complete v0.3.5 cohort; `authkit/geo` is new and has no prior tag.
 The only accepted native FastRelease rejection is the
 [reviewed v0.3.5 -> v0.3.7 API diff](../tools/reviewed_api.py) (approved dead-code
 and duplicate removals, zero `Deprecated` shims; `policy.ResourceConstraint.Discoverable`
@@ -110,16 +124,20 @@ tag archives via Go proxy/SumDB and direct origin; never copy synthetic
 candidate checksums into a committed manifest. Preserve the root's archive
 while preparing the satellites: do not rewrite the root tag.
 
-For v0.3.7 the actual dependency graph yields three tag-push batches (`2 + 3 + 3`):
-root + wire; Redis + Argon2 + gRPC server; PDP client + GORM + Geo.
-The last two batches share the same dependency layer. Publish only after
-the corresponding freeze and CI pass; each batch has at most three tags.
+For v0.3.7 the native plan splits two dependency layers into three tag pushes:
+
+1. Root and wire (`api/gen/authzv1`).
+2. `authkit/geo`, `coord/redis`, `hasher/argon2`.
+3. `pdp/grpcpdp`, `sdk/pdpclient`, `store/gorm`.
+
+Batches 2 and 3 share a commit and dependency layer. Publish only after
+the corresponding freeze and CI pass; each push has at most three tags.
 
 The tags therefore land on two signed commits. The first carries all source,
 documentation and root/wire manifests; its satellites still pin v0.3.5 and
 receive only `v0.3.7` and `api/gen/authzv1/v0.3.7`. Once both are public,
 a second commit changes only the six satellite manifests to the published
-v0.3.7 upstreams (bringing their FastKit requirement to v0.3.7) with real
+v0.3.7 FastIAM upstreams (FastKit is already pinned to v0.3.7) with real
 checksums. Batches two and three are tagged on that second commit.
 
 For each target (example: root), before any authorized Git operation:
@@ -174,13 +192,13 @@ refs or releases.
 
 ## 3. GitHub release
 
-Use title `vX.Y.Z (SDK)` for the root release and notes from the unique
-`## [vX.Y.Z]` section in [CHANGELOG.md](../CHANGELOG.md). Preview the release
+Use the bare version `vX.Y.Z` (no SDK suffix) for the root release, with notes
+from the unique `## [vX.Y.Z]` section in [CHANGELOG.md](../CHANGELOG.md). Preview the release
 metadata read-only via:
 
 ```sh
 fastrelease publish --repo . --policy-path tools/release-policy.json \
-  --version v0.3.7 --remote-readback
+  --version v0.3.7 --release-title v0.3.7 --remote-readback
 ```
 
 Create the release only after all intended tags, real consumers and exact-tag

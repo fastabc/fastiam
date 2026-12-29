@@ -53,7 +53,7 @@ func totpStepReplayKey(realmID, accountID string, step int64) string {
 	return "totp_step:" + realmID + ":" + accountID + ":" + strconv.FormatInt(step, 10)
 }
 
-// SetupTOTP generates a fresh 160-bit Base32 TOTP secret, otpauth URI, and inline QR SVG
+// SetupTOTP generates a fresh 160-bit Base32 TOTP secret and otpauth URI
 // without persisting an active credential (preventing unconfirmed MFA activation).
 func (s *AuthService) SetupTOTP(ctx context.Context, realmID, accountID string) (TOTPSetupResult, error) {
 	rm, err := s.realms.Get(ctx, realmID)
@@ -150,7 +150,23 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 		})
 	}
 
+	// Reserve outside the retryable transaction but before replacing credentials.
+	// A storage failure may consume one time step; a coordinator failure must
+	// never leave MFA active without returning the one-time recovery codes.
+	if err := s.recordTOTPStepReplay(ctx, rm.ID, accountID, step); err != nil {
+		return TOTPEnableResult{}, err
+	}
 	err = s.withAuditTx(ctx, func(tx storage.Store) error {
+		rm, err := tx.GetRealm(ctx, rm.ID)
+		if err != nil {
+			return err
+		}
+		if !rm.Enabled {
+			return ErrRealmDisabled
+		}
+		if rm.AuthPolicy.MFAMode == domainid.MFAModeOff {
+			return ErrMFADisabled
+		}
 		acc, err := tx.GetAccount(ctx, rm.ID, accountID)
 		if errors.Is(err, dompkg.ErrNotFound) {
 			return ErrAccountInactive
@@ -207,9 +223,6 @@ func (s *AuthService) EnableTOTP(ctx context.Context, realmID, accountID, secret
 		})
 	})
 	if err != nil {
-		return TOTPEnableResult{}, err
-	}
-	if err := s.recordTOTPStepReplay(ctx, rm.ID, accountID, step); err != nil && !errors.Is(err, ErrTOTPReplayed) {
 		return TOTPEnableResult{}, err
 	}
 	return TOTPEnableResult{
@@ -271,12 +284,22 @@ func (s *AuthService) DisableTOTP(ctx context.Context, realmID, accountID, code 
 			return err
 		}
 		if recoveryCredID == "" {
-			_ = s.recordPasswordFailureAndLockout(ctx, rm, acc, "", acc.Email, dompkg.RequestMetaFrom(ctx).IP, dompkg.RequestMetaFrom(ctx).UserAgent, "totp_disable", "invalid_totp", ErrInvalidTOTP, now)
-			return ErrInvalidTOTP
+			meta := dompkg.RequestMetaFrom(ctx)
+			return s.recordPasswordFailureAndLockout(ctx, rm, acc, "", acc.Email, meta.IP, meta.UserAgent, "totp_disable", "invalid_totp", ErrInvalidTOTP, now)
 		}
 	}
 
 	return s.withAuditTx(ctx, func(tx storage.Store) error {
+		rm, err := tx.GetRealm(ctx, rm.ID)
+		if err != nil {
+			return err
+		}
+		if !rm.Enabled {
+			return ErrRealmDisabled
+		}
+		if rm.AuthPolicy.MFAMode == domainid.MFAModeRequired {
+			return ErrMFARequired
+		}
 		txAcc, err := tx.GetAccount(ctx, rm.ID, accountID)
 		if errors.Is(err, dompkg.ErrNotFound) {
 			return ErrAccountInactive

@@ -65,6 +65,7 @@ func main() {
 	handlers["scoped"] = newH(admin.Config{Tier: admin.TierScoped})
 	handlers["scoped-host"] = newH(admin.Config{Tier: admin.TierScoped, Features: admin.FeatureFlags{AllowScopesWrite: &off, AllowAuthPolicyWrite: &off}})
 	handlers["enterprise"] = newH(admin.Config{Tier: admin.TierEnterprise})
+	handlers["enterprise-path"] = newH(admin.Config{Tier: admin.TierEnterprise, RealmRouting: admin.RealmRoutingPath})
 
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)

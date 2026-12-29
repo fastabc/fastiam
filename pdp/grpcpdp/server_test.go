@@ -113,6 +113,15 @@ type malformedDecisionFixture struct {
 func (f malformedDecisionFixture) BatchCheck(ctx context.Context, uri, token string, checks []decision.CheckInput) ([]decision.CheckOutput, error) {
 	f.calls.Add(1)
 	switch token {
+	case "resource-projection":
+		if len(checks) != 1 {
+			return nil, decision.ErrInvalid
+		}
+		q := checks[0]
+		if uri != callerURI || q.ScopeID != "org_1" || q.Permission != "orders:item.read" || q.ResourceType != "doc" || q.ResourceID != "d1" || q.ResourceAttributes["owner_id"] != "owner" || q.AtLeastRevision != 11 {
+			return nil, decision.ErrInvalid
+		}
+		return []decision.CheckOutput{{Decision: decision.Deny, DecisionID: "resource-projection", EvaluatedRevision: 11}}, nil
 	case "missing-result":
 		return nil, nil
 	case "unknown-verdict":
@@ -269,7 +278,10 @@ func TestMTLSParityAndSecurity(t *testing.T) {
 	defer httpSrv.Close()
 
 	var deciderCalls atomic.Int64
-	rpcSrv, err := grpcpdp.New(malformedDecisionFixture{Decider: service, calls: &deciderCalls}, serverCert, roots, grpcpdp.WithTrustedDomains("test.local"))
+	// Rotating only the server identity must retain the explicitly pinned client CA.
+	rpcSrv, err := grpcpdp.New(malformedDecisionFixture{Decider: service, calls: &deciderCalls}, tls.Certificate{}, roots, grpcpdp.WithTrustedDomains("test.local"), grpcpdp.WithGetConfigForClient(func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		return &tls.Config{Certificates: []tls.Certificate{serverCert}}, nil
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,6 +317,20 @@ func TestMTLSParityAndSecurity(t *testing.T) {
 	write := &pb.CheckRequest{ScopeId: "org_1", Permission: "orders:item.write"}
 
 	client := dialGRPC(t, clientCert)
+	// The transport contract is valid even against the preceding published root SDK.
+	// The real store-authority policy is independently verified as a release cohort.
+	resource := &pb.CheckRequest{
+		ScopeId: "org_1", Permission: "orders:item.read", ResourceType: "doc", ResourceId: "d1",
+		ResourceAttributes: map[string]string{"owner_id": "owner"}, AtLeastRevision: 11,
+	}
+	projected, err := client.Check(authCtx("resource-projection"), resource)
+	if err != nil || projected.GetDecision() != pb.Decision_DECISION_DENY || projected.GetDecisionId() != "resource-projection" || projected.GetEvaluatedRevision() != 11 {
+		t.Fatalf("resource projection: got %v err=%v", projected, err)
+	}
+	resource.ResourceId, resource.ResourceType = "", ""
+	if _, err := client.Check(authCtx("resource-projection"), resource); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("invalid resource input: got %v, want InvalidArgument", err)
+	}
 	d, err := client.Check(authCtx(tokMain), read)
 	if err != nil || d.Decision != pb.Decision_DECISION_ALLOW || d.EvaluatedRevision != revision || d.DecisionId == "" {
 		t.Fatalf("allow check: %+v err=%v", d, err)
@@ -412,80 +438,5 @@ func TestServerConfigurationAndZeroValue(t *testing.T) {
 		}
 		s.GracefulStop()
 		s.Stop()
-	}
-}
-
-type staticTokenAuth struct {
-	tokens map[string]domainid.Principal
-}
-
-func (a staticTokenAuth) AuthenticateAnyToken(_ context.Context, raw string) (domainid.Principal, error) {
-	p, ok := a.tokens[raw]
-	if !ok {
-		return domainid.Principal{}, decision.ErrUnauthorized
-	}
-	return p, nil
-}
-
-func (a staticTokenAuth) AuthenticateAnyTokenOnStore(ctx context.Context, _ store.Store, raw string) (domainid.Principal, error) {
-	return a.AuthenticateAnyToken(ctx, raw)
-}
-
-func TestGRPCStoreAuthorityOwnerIDAndOrphanAttributes(t *testing.T) {
-	ctx := context.Background()
-	st := memory.New()
-	now := time.Now().UTC()
-	_ = st.CreateRealm(ctx, domainid.Realm{ID: "r1", Name: "R1", Enabled: true, RootScopeID: authz.RootScopeID, Boundary: []string{"app:*"}, CreatedAt: now, UpdatedAt: now})
-	_ = st.CreateAccount(ctx, domainid.Account{ID: "owner", RealmID: "r1", Kind: domainid.AccountKindHuman, Email: "owner@example.test", AdminState: domainid.AccountAdminEnabled, CreatedAt: now, UpdatedAt: now})
-	_ = st.CreateClient(ctx, domainid.Client{ID: "gw", RealmID: "r1", Name: "GW", Kind: domainid.ClientKindService, Enabled: true, WorkloadSPIFFEURI: callerURI, AllowedPermissions: []string{"app:*"}, Revision: 1, CreatedAt: now, UpdatedAt: now})
-	_, _ = st.WithPolicyTx(ctx, func(tx store.Store) error {
-		_ = tx.UpsertRole(ctx, authz.PolicyRole{
-			ID: "r_no_self", RealmID: "r1", ScopeID: authz.RootScopeID, Name: "FourEyes",
-			ConditionJSON: `{"field":"resource.owner_id","op":"neq","value_ref":"subject.id"}`,
-			Rules:         map[string]authz.Effect{"app:doc.approve": authz.EffectAllow},
-			CreatedAt:     now, UpdatedAt: now,
-		})
-		return tx.CreateBinding(ctx, authz.PolicyBinding{
-			ID: "b1", RealmID: "r1", ScopeID: authz.RootScopeID,
-			SubjectType: authz.SubjectTypeAccount, SubjectID: "owner", RoleID: "r_no_self", CreatedAt: now,
-		})
-	})
-	eng := policy.NewEngine(st, nil)
-	svc, err := pdp.NewStoreService(st, eng, staticTokenAuth{tokens: map[string]domainid.Principal{"tok-owner": {RealmID: "r1", AccountID: "owner"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverCert, clientCert, _, _, _, roots := makeCertBundle(t)
-	srv, err := grpcpdp.New(svc, serverCert, roots, grpcpdp.WithTrustedDomains("test.local"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = srv.Serve(lis.(*net.TCPListener)) }()
-	defer srv.Stop()
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
-		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{clientCert}, RootCAs: roots,
-	})))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	cl := pb.NewAuthorizationServiceClient(conn)
-	mdCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer tok-owner"))
-	resp, err := cl.Check(mdCtx, &pb.CheckRequest{
-		ScopeId: authz.RootScopeID, Permission: "app:doc.approve",
-		ResourceType: "doc", ResourceId: "d1", ResourceAttributes: map[string]string{"owner_id": "owner"},
-	})
-	if err != nil || resp.Decision != pb.Decision_DECISION_DENY {
-		t.Fatalf("gRPC owner self-approve want DENY, got resp=%+v err=%v", resp, err)
-	}
-	if _, err := cl.Check(mdCtx, &pb.CheckRequest{
-		ScopeId: authz.RootScopeID, Permission: "app:doc.approve",
-		ResourceAttributes: map[string]string{"owner_id": "owner"},
-	}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("gRPC orphan resource_attributes want InvalidArgument, got %v", err)
 	}
 }

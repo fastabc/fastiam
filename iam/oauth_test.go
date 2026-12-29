@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fastabc/fastiam/authkit/oauth2"
+	"github.com/fastabc/fastiam/authkit/password"
 	"github.com/fastabc/fastiam/authkit/totp"
 
 	"github.com/fastabc/fastiam/domain"
@@ -81,8 +82,28 @@ func (m *mockOAuthServer) cfg(allowedDomains ...string) identity.OAuthIdPConfig 
 	}
 }
 
+type afterVerifyHasher struct {
+	password.Hasher
+	after func()
+}
+
+func (h *afterVerifyHasher) Verify(raw, encoded string) bool {
+	ok := h.Hasher.Verify(raw, encoded)
+	if h.after != nil {
+		f := h.after
+		h.after = nil
+		f()
+	}
+	return ok
+}
+
 func TestOAuth2PKCEFlowPoliciesAndEmailLinkConfirmation(t *testing.T) {
-	f := newAuthFixture(t, func(cfg *identity.AuthConfig) { cfg.AllowLoopbackOAuth = true })
+	hasher := &afterVerifyHasher{}
+	f := newAuthFixture(t, func(cfg *identity.AuthConfig) {
+		cfg.AllowLoopbackOAuth = true
+		hasher.Hasher = cfg.Hasher
+		cfg.Hasher = hasher
+	})
 	ctx := f.ctx
 	f.ensureSystemRealm()
 	f.createRealm("app", "scope_app", []string{"app:items.read"}, true)
@@ -142,6 +163,32 @@ func TestOAuth2PKCEFlowPoliciesAndEmailLinkConfirmation(t *testing.T) {
 		t.Fatalf("link code as exchange: %v", err)
 	}
 	principal, _, _ := f.svc.AuthenticateSession(ctx, "app", localRes.Token)
+	// Verification may take time: a completed password policy change must govern the link write.
+	setPasswordPolicy := func(enabled bool) {
+		t.Helper()
+		rm, err := f.svc.Realms().Get(ctx, "app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rm.AuthPolicy.PasswordLoginEnabled = enabled
+		if _, err := f.svc.Realms().UpdateRealm(ctx, rm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hasher.after = func() { setPasswordPolicy(false) }
+	if err := f.svc.ConfirmOAuthLink(ctx, principal, linkCode, "LocalPassword-2026!", ""); !errors.Is(err, identity.ErrUnauthorized) {
+		t.Fatalf("link following changed realm policy: %v", err)
+	}
+	setPasswordPolicy(true)
+	linkURL, stateAgain, err := f.svc.StartOAuth(ctx, "app", "corp-oidc", "http://127.0.0.1:8080/callback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idp.recordChallenge(linkURL)
+	linkCode, err = f.svc.HandleOAuthCallback(ctx, "app", "corp-oidc", "auth_code_again", stateAgain, "")
+	if !errors.Is(err, identity.ErrEmailLinkConfirmationRequired) {
+		t.Fatalf("new confirmation: %v", err)
+	}
 	if err := f.svc.ConfirmOAuthLink(ctx, principal, linkCode, "LocalPassword-2026!", ""); err != nil {
 		t.Fatal(err)
 	}

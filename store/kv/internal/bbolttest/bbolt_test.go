@@ -1,6 +1,8 @@
 package bbolttest
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -8,6 +10,8 @@ import (
 	"github.com/fastabc/fastiam/coord"
 	"github.com/fastabc/fastiam/coord/coordtest"
 	"github.com/fastabc/fastiam/coord/objstorecoord"
+	"github.com/fastabc/fastiam/domain"
+	"github.com/fastabc/fastiam/domain/authz"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastiam/store/kv"
 	"github.com/fastabc/fastiam/store/storetest"
@@ -86,20 +90,77 @@ func TestBBoltKeysOnlyAndWatchFromReconnect(t *testing.T) {
 		t.Fatalf("KeysOnly View unexpected items: %+v (rev=%d)", items, rev)
 	}
 
-	// Verify WatchRevisions receives subsequent bumps after an initial WatchFrom cursor.
-	ch, err := st.WatchRevisions(ctx, 0)
+	// Two independent clients share one backing store. A policy watch emits
+	// policy versions (not bbolt envelope revisions), and a reconnect must
+	// catch up even when a mutation happened during the disconnected interval.
+	writer, err := kv.Open(backend)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.WithPolicyTx(ctx, func(store.Store) error { return nil }); err != nil {
+	defer writer.Close()
+	initial, err := st.PolicyVersion(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch, err := st.WatchRevisions(watchCtx, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, err := writer.WithPolicyTx(ctx, func(tx store.Store) error {
+		return tx.UpsertRole(ctx, authz.PolicyRole{ID: "review-role", Name: "Review", ScopeID: authz.RootScopeID})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectRev := func(ch <-chan int64, want int64) {
+		t.Helper()
+		select {
+		case got, ok := <-ch:
+			if !ok || got != want {
+				t.Fatalf("watch receipt (%d, %v), want %d", got, ok, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for policy revision %d", want)
+		}
+	}
+	expectRev(ch, added)
+	if _, err := st.GetRole(ctx, "review-role"); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
 	select {
-	case gotRev := <-ch:
-		if gotRev <= 0 {
-			t.Fatalf("WatchRevisions emitted invalid rev %d", gotRev)
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("unexpected policy update before delete")
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for WatchRevisions bump")
+		t.Fatal("watch did not close after cancel")
+	}
+	deleted, err := writer.WithPolicyTx(ctx, func(tx store.Store) error {
+		return tx.DeleteRole(ctx, "review-role")
+	})
+	if err != nil || deleted <= added {
+		t.Fatalf("delete returned (%d, %v), previous %d", deleted, err, added)
+	}
+	resumed, err := st.WatchRevisions(ctx, added)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectRev(resumed, deleted)
+	err = st.WithSnapshot(ctx, func(tx store.Store) error {
+		current, err := tx.PolicyVersion(ctx)
+		if err != nil || current != deleted {
+			t.Fatalf("snapshot version (%d, %v), want %d", current, err, deleted)
+		}
+		_, err = tx.GetRole(ctx, "review-role")
+		if !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("deleted role is not absent: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

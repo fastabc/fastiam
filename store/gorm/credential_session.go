@@ -2,6 +2,7 @@ package gormstore
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -48,7 +49,29 @@ func (s *Store) UpsertCredential(ctx context.Context, c domainid.Credential) err
 		return err
 	}
 	m := newCredentialModel(c)
-	return s.mapErr(s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&m).Error)
+	if !IsMySQLFamily(s.dialect) {
+		return s.mapErr(s.db.WithContext(ctx).Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "id"}}, UpdateAll: true,
+		}).Create(&m).Error)
+	}
+	// MySQL-family upsert cannot target the primary key independently of
+	// secondary unique indexes. Insert with ordinary uniqueness enforcement;
+	// on conflict, lock and update only the requested primary key.
+	return s.runDBTx(ctx, func(db *gorm.DB) error {
+		if err := s.mapErr(db.Create(&m).Error); !errors.Is(err, domain.ErrConflict) {
+			return err
+		}
+		var existing credentialModel
+		err := s.withRowUpdateLock(db).Select("id").Take(&existing, "id = ?", m.ID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return domain.ErrConflict
+		}
+		if err != nil {
+			return s.mapErr(err)
+		}
+		return s.mapErr(db.Model(&credentialModel{}).Where("id = ?", m.ID).
+			Select("*").Omit("ID", "CreatedAt").Updates(&m).Error)
+	})
 }
 
 func (s *Store) GetCredential(ctx context.Context, realmID, id string) (domainid.Credential, error) {

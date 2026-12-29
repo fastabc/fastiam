@@ -148,7 +148,15 @@ func NewHTTPHandler(decider decision.Decider, opts ...HTTPOption) (http.Handler,
 			}
 			// Each decider invocation owns its input; keep the route template immutable.
 			q.ResourceAttributes = maps.Clone(q.ResourceAttributes)
+			if r.Context().Err() != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			out, err := decider.Check(r.Context(), uri, token, q)
+			if r.Context().Err() != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			if err != nil {
 				w.WriteHeader(statusFor(err))
 				return
@@ -207,7 +215,15 @@ func NewHTTPHandler(decider decision.Decider, opts ...HTTPOption) (http.Handler,
 			}
 			floor = max(floor, q.AtLeastRevision)
 		}
+		if r.Context().Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		results, err := decider.BatchCheck(r.Context(), uri, token, batch.Checks)
+		if r.Context().Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			w.WriteHeader(statusFor(err))
 			return

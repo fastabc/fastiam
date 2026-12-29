@@ -1,7 +1,9 @@
 import copy
+import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -82,6 +84,45 @@ class ReviewedAPITest(unittest.TestCase):
                 gate.run(args)
         with self.assertRaises(ValueError):
             gate.run(['fastrelease', '--base', 'none', '--version', 'v0.3.7'])
+
+    def test_staged_workflow_uses_historical_cohort_for_new_modules(self):
+        root = Path(__file__).resolve().parents[2]
+        prior = sorted(self.policy['baseline_commits'])
+        expected = sorted(prior + self.policy['new_modules'])
+        with tempfile.TemporaryDirectory() as temp:
+            baseline = Path(temp) / 'baseline.json'
+            baseline.write_text(json.dumps({'targets': prior}))
+
+            def accepts(report):
+                result = subprocess.run(
+                    ['jq', '-e', '--arg', 'sha', self.sha, '--arg', 'base', 'v0.3.5',
+                     '--arg', 'version', 'v0.3.7', '--argjson', 'expected', json.dumps(expected),
+                     '--slurpfile', 'baseline', str(baseline), '-f', str(root / 'tools/staged-api-report.jq')],
+                    input=json.dumps(report), text=True, capture_output=True)
+                self.assertIn(result.returncode, (0, 1), result.stderr)
+                return result.returncode == 0
+
+            self.assertTrue(accepts(self.report))
+            for directory, changes in (
+                ('.', {'status': 'new', 'compatible': True}),
+                ('authkit/geo', {'status': 'checked'}),
+                ('authkit/geo', {'baseline_commit': self.sha}),
+                ('authkit/geo', {'changes': 'unexpected'}),
+                ('authkit/geo', {'candidate_version': 'v0.3.8'}),
+            ):
+                with self.subTest(directory=directory, changes=changes):
+                    report = copy.deepcopy(self.report)
+                    next(row for row in report['results'] if row['directory'] == directory).update(changes)
+                    self.assertFalse(accepts(report))
+
+    def test_candidate_and_subsequent_version_choose_distinct_baselines(self):
+        root = Path(__file__).resolve().parents[2]
+        for version, base in [('v0.3.7', 'v0.3.5'), ('v0.3.8', 'v0.3.7')]:
+            with self.subTest(version=version):
+                preview = subprocess.check_output(
+                    ['make', '-sn', 'fastrelease-api-check', 'API_PREFETCH=1', 'VERSION=' + version],
+                    cwd=root, text=True)
+                self.assertEqual(preview.count('--base "' + base + '"'), 2)
 
     def test_future_candidate_keeps_native_failure(self):
         args = ['fastrelease', 'api-check', '--base', 'v0.3.7', '--version', 'v0.3.8']

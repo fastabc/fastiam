@@ -170,6 +170,12 @@ jobs:
             "$FASTRELEASE" verify --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
               --version "$SDK_VERSION" "${target_args[@]}" --published --network --trust-fixtures --go "$(command -v go)"
           fi
+          # Check the actual released gRPC SDK zip, not the checked-out worktree.
+          for dir in "${dirs[@]}"; do
+            if [[ "$dir" == pdp/grpcpdp ]]; then
+              python3 -B tools/grpc_cohort.py "${SDK_VERSION:-${GITHUB_REF_NAME##*/}}"
+            fi
+          done
 
 
 
@@ -222,7 +228,7 @@ jobs:
           # API baseline. Explicitly verify the entire previous cohort and
           # compare every SDK from the exact signed master candidate.
           "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json \
-            --policy-ref "$CANDIDATE" --published --version "$API_BASE"
+            --policy-ref "refs/tags/$API_BASE" --published --version "$API_BASE" > baseline-report.json
           "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json \
             --ref "$CANDIDATE" --strict --version "$SDK_VERSION"
           "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json \
@@ -232,10 +238,6 @@ jobs:
             --tool-network --trust-source --go "$(command -v go)" | tee api-report.json
           expected="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json --ref "$CANDIDATE" \
             | jq -c '[.modules[] | select(.role == "sdk") | .dir] | sort')"
-          jq -e --arg sha "$CANDIDATE" --arg base "$API_BASE" --arg version "$SDK_VERSION" --argjson expected "$expected" '
-            .scope == "frozen-public-go-api-native"
-            and .base_version == $base and .candidate_version == $version
-            and ([.results[].directory] | sort) == $expected
-            and all(.results[]; .candidate_commit == $sha
-              and (.status == "checked" or .status == "unchanged"))
-            ' api-report.json
+          jq -e --arg sha "$CANDIDATE" --arg base "$API_BASE" --arg version "$SDK_VERSION" \
+            --argjson expected "$expected" --slurpfile baseline baseline-report.json \
+            -f tools/staged-api-report.jq api-report.json
