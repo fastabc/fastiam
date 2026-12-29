@@ -46,8 +46,8 @@ func main() {
 
 	// Seed two immutable BuiltIn roles for Tier 1 assignment tests.
 	for _, r := range []authz.PolicyRole{
-		{ID: "builtin-viewer", RealmID: id.SystemRealmID, ScopeID: authz.RootScopeID, Name: "Viewer", BuiltIn: true, Rules: map[string]authz.Effect{"iam:accounts.read": authz.EffectAllow}},
-		{ID: "builtin-operator", RealmID: id.SystemRealmID, ScopeID: authz.RootScopeID, Name: "Operator", BuiltIn: true, Rules: map[string]authz.Effect{"iam:accounts.read": authz.EffectAllow, "iam:accounts.write": authz.EffectAllow}},
+		{ID: "builtin-viewer", RealmID: id.SystemRealmID, ScopeID: authz.RootScopeID, SystemRealmOnly: true, Name: "Viewer", BuiltIn: true, Rules: map[string]authz.Effect{"iam:accounts.read": authz.EffectAllow}},
+		{ID: "builtin-operator", RealmID: id.SystemRealmID, ScopeID: authz.RootScopeID, SystemRealmOnly: true, Name: "Operator", BuiltIn: true, Rules: map[string]authz.Effect{"iam:accounts.read": authz.EffectAllow, "iam:accounts.write": authz.EffectAllow}},
 	} {
 		must(rt.Store.UpsertRole(ctx, r))
 	}
