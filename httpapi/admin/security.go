@@ -32,6 +32,10 @@ func (c *request) activeSessions(account string) ([]id.Session, error) {
 }
 
 func (c *request) listAdminSessions() (any, error) {
+	sf, err := parseSecurityQuery(c.query)
+	if err != nil {
+		return nil, err
+	}
 	list, err := c.activeSessions(c.query.Get("account_id"))
 	if err != nil {
 		return nil, err
@@ -52,15 +56,15 @@ func (c *request) listAdminSessions() (any, error) {
 		ExpiresAt   time.Time      `json:"expires_at"`
 		Current     bool           `json:"current"`
 	}
-	out := domain.Page[sessionView]{Total: len(list), Items: []sessionView{}, Limit: c.page.Limit, Offset: c.page.Offset}
-	start := min(len(list), out.Offset)
 	accCache := make(map[string]*id.Account)
-	for _, s := range list[start : start+min(out.Limit, len(list)-start)] {
+	geoCache := make(map[string]*id.SessionGeo)
+	buildView := func(s id.Session, geo *id.SessionGeo) sessionView {
 		acc := c.lookupAccount(accCache, s.AccountID)
 		v := sessionView{
 			ID:         s.ID,
 			AccountID:  s.AccountID,
 			IP:         s.IP,
+			Geo:        geo,
 			UserAgent:  s.UserAgent,
 			LastSeenAt: s.LastSeenAt,
 			CreatedAt:  s.CreatedAt,
@@ -74,10 +78,47 @@ func (c *request) listAdminSessions() (any, error) {
 			v.AccountKind = acc.Kind
 			v.AccountName = accountDisplayName(acc)
 		}
-		if c.cfg.GeoLookup != nil && s.IP != "" {
-			v.Geo = c.cfg.GeoLookup(s.IP)
+		return v
+	}
+	qLower := strings.ToLower(sf.q)
+	out := domain.Page[sessionView]{Items: []sessionView{}, Limit: c.page.Limit, Offset: c.page.Offset}
+	for _, s := range list {
+		if sf.ip != "" && s.IP != sf.ip {
+			continue
 		}
-		out.Items = append(out.Items, v)
+		if !matchesTimeRange(sessionActivityTime(s), sf.since, sf.until) {
+			continue
+		}
+		var geo *id.SessionGeo
+		if sf.country != "" || sf.city != "" || qLower != "" {
+			geo = lookupGeoCached(geoCache, c.cfg.GeoLookup, s.IP)
+		}
+		if !matchesGeo(geo, sf.country, sf.city) {
+			continue
+		}
+		if qLower != "" {
+			v := buildView(s, geo)
+			geoText := ""
+			if geo != nil {
+				geoText = strings.Join([]string{geo.City, geo.Region, geo.Country, geo.CountryCode}, " ")
+			}
+			text := strings.Join([]string{v.ID, v.AccountID, v.AccountName, v.Username, v.DisplayName, v.Email, v.IP, v.UserAgent, geoText}, " ")
+			if !strings.Contains(strings.ToLower(text), qLower) {
+				continue
+			}
+			if out.Total >= out.Offset && len(out.Items) < out.Limit {
+				out.Items = append(out.Items, v)
+			}
+			out.Total++
+			continue
+		}
+		if out.Total >= out.Offset && len(out.Items) < out.Limit {
+			if sf.country == "" && sf.city == "" {
+				geo = lookupGeoCached(geoCache, c.cfg.GeoLookup, s.IP)
+			}
+			out.Items = append(out.Items, buildView(s, geo))
+		}
+		out.Total++
 	}
 	return out, nil
 }
@@ -123,25 +164,50 @@ type auditView struct {
 }
 
 func (c *request) listAudits() (any, error) {
-	page, err := c.tx.PageAudits(c.ctx, store.AuditEventFilter{RealmID: c.realm.ID, Limit: c.page.Limit, Offset: c.page.Offset, Search: c.query.Get("q")})
+	sf, err := parseSecurityQuery(c.query)
 	if err != nil {
 		return nil, err
 	}
 	accCache := make(map[string]*id.Account)
-	out := domain.Page[auditView]{Total: page.Total, Items: make([]auditView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
-	for _, ev := range page.Items {
+	geoCache := make(map[string]*id.SessionGeo)
+	project := func(ev da.Event) auditView {
 		if ev.ActorID != "" && (ev.ActorName == "" || ev.ActorName == ev.ActorID) {
 			if name := accountDisplayName(c.lookupAccount(accCache, ev.ActorID)); name != "" {
 				ev.ActorName = name
 			}
 		}
-		v := auditView{Event: ev, Target: ev.Target}
-		if c.cfg.GeoLookup != nil && ev.IP != "" {
-			v.Geo = c.cfg.GeoLookup(ev.IP)
-		}
-		out.Items = append(out.Items, v)
+		return auditView{Event: ev, Target: ev.Target, Geo: lookupGeoCached(geoCache, c.cfg.GeoLookup, ev.IP)}
 	}
-	return out, nil
+	f := store.AuditEventFilter{
+		RealmID: c.realm.ID,
+		IP:      sf.ip,
+		Search:  sf.q,
+		Since:   sf.since,
+		Until:   sf.until,
+		Limit:   c.page.Limit,
+		Offset:  c.page.Offset,
+	}
+	if sf.country == "" && sf.city == "" {
+		page, err := c.tx.PageAudits(c.ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		out := domain.Page[auditView]{Total: page.Total, Items: make([]auditView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
+		for _, ev := range page.Items {
+			out.Items = append(out.Items, project(ev))
+		}
+		return out, nil
+	}
+	return filterPage(c, func(offset int) (domain.Page[da.Event], error) {
+		f.Limit, f.Offset = 200, offset
+		return c.tx.PageAudits(c.ctx, f)
+	}, func(ev da.Event) (auditView, bool) {
+		geo := lookupGeoCached(geoCache, c.cfg.GeoLookup, ev.IP)
+		if !matchesGeo(geo, sf.country, sf.city) {
+			return auditView{}, false
+		}
+		return project(ev), true
+	})
 }
 
 type loginView struct {
@@ -155,13 +221,15 @@ type loginView struct {
 }
 
 func (c *request) listLoginEvents() (any, error) {
-	q := strings.ToLower(c.query.Get("q"))
+	sf, err := parseSecurityQuery(c.query)
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(sf.q)
 	accCache := make(map[string]*id.Account)
+	geoCache := make(map[string]*id.SessionGeo)
 	project := func(ev da.LoginEvent) loginView {
-		var geo *id.SessionGeo
-		if c.cfg.GeoLookup != nil && ev.IP != "" {
-			geo = c.cfg.GeoLookup(ev.IP)
-		}
+		geo := lookupGeoCached(geoCache, c.cfg.GeoLookup, ev.IP)
 		var accName, username string
 		if acc := c.lookupAccount(accCache, ev.AccountID); acc != nil {
 			username = acc.Username
@@ -172,10 +240,17 @@ func (c *request) listLoginEvents() (any, error) {
 			Geo: geo, AccountName: accName, Username: username,
 		}
 	}
-	// Only free-text search needs derived account and location fields before
+	// Only free-text or geo filtering needs derived account/location fields before
 	// pagination. A normal page must not enrich the realm's entire history.
-	f := store.LoginEventFilter{RealmID: c.realm.ID, Limit: c.page.Limit, Offset: c.page.Offset}
-	if q == "" {
+	f := store.LoginEventFilter{
+		RealmID: c.realm.ID,
+		IP:      sf.ip,
+		Since:   sf.since,
+		Until:   sf.until,
+		Limit:   c.page.Limit,
+		Offset:  c.page.Offset,
+	}
+	if q == "" && sf.country == "" && sf.city == "" {
 		page, err := c.tx.PageLoginEvents(c.ctx, f)
 		if err != nil {
 			return nil, err
@@ -190,9 +265,16 @@ func (c *request) listLoginEvents() (any, error) {
 		f.Limit, f.Offset = 200, offset
 		return c.tx.PageLoginEvents(c.ctx, f)
 	}, func(ev da.LoginEvent) (loginView, bool) {
+		geo := lookupGeoCached(geoCache, c.cfg.GeoLookup, ev.IP)
+		if !matchesGeo(geo, sf.country, sf.city) {
+			return loginView{}, false
+		}
 		v := project(ev)
+		if q == "" {
+			return v, true
+		}
 		geoText := ""
-		if geo := v.Geo; geo != nil {
+		if geo != nil {
 			geoText = strings.Join([]string{geo.City, geo.Region, geo.Country, geo.CountryCode}, " ")
 		}
 		text := strings.Join([]string{ev.AccountID, ev.Identifier, v.AccountName, v.Username, ev.IP, geoText, ev.Method, ev.FailureReason}, " ")

@@ -2,7 +2,7 @@
 // bundles the three real, dependency-light source entrypoints in a scratch dir.
 import { FastUIClient } from '@FASTUI@/packages/sdk-core/src/http.ts'
 import { createFastIAMAuthAdapter } from '@FASTUI@/packages/auth-ui/src/adapter.ts'
-import { createIAMAPI } from '@FASTUI@/plugins/plugin-iam/src/api.ts'
+import { createIAMAPI } from '@FASTUI@/plugins/iam/src/api.ts'
 
 const client = new FastUIClient({ apiBase: '/api/v1' })
 const auth = createFastIAMAuthAdapter(client, '/auth', {

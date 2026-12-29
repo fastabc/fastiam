@@ -49,6 +49,7 @@ var routes = []route{
 	{"POST /realms", "createRealm", "realm:config.write", 201, (*request).createRealm},
 	{"PATCH /realms/{id}", "updateRealm", "realm:config.write", 200, (*request).updateRealm},
 	{"GET /sessions", "listAdminSessions", "iam:sessions.read", 200, (*request).listAdminSessions},
+	{"GET /sessions/filters", "listSessionFilters", "iam:sessions.read", 200, (*request).listSessionFilters},
 	{"DELETE /sessions/{id}", "revokeAdminSession", "iam:sessions.write", 204, (*request).revokeAdminSession},
 	{"GET /invitations", "listInvitations", "iam:invitations.read", 200, (*request).listInvitations},
 	{"POST /invitations", "createInvitation", "iam:invitations.write", 201, (*request).invitation},
@@ -66,7 +67,9 @@ var routes = []route{
 	{"GET /auth-policy", "getAuthPolicy", "realm:config.read", 200, (*request).getAuthPolicy},
 	{"PUT /auth-policy", "updateAuthPolicy", "realm:config.write", 200, (*request).updateAuthPolicy},
 	{"GET /login-events", "listLoginEvents", "audit:logs.read", 200, (*request).listLoginEvents},
+	{"GET /login-events/filters", "listLoginEventFilters", "audit:logs.read", 200, (*request).listLoginEventFilters},
 	{"GET /audit", "listAudits", "audit:logs.read", 200, (*request).listAudits},
+	{"GET /audit/filters", "listAuditFilters", "audit:logs.read", 200, (*request).listAuditFilters},
 	{"GET /policy/effective", "getEffectivePermissions", "iam:bindings.read", 200, (*request).getEffectivePermissions},
 	{"POST /policy/explain", "explainPolicyDecision", "iam:bindings.read", 200, (*request).explainPolicyDecision},
 }

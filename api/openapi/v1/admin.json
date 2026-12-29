@@ -18,9 +18,23 @@
       "StepUpHeader": { "name": "X-FastIAM-Step-Up", "in": "header", "required": true, "schema": { "type": "string" } },
       "Limit": { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } },
       "Offset": { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
-      "Query": { "name": "q", "in": "query", "schema": { "type": "string" } }
+      "Query": { "name": "q", "in": "query", "schema": { "type": "string" } },
+      "Since": { "name": "since", "in": "query", "schema": { "type": "string", "format": "date-time" } },
+      "Until": { "name": "until", "in": "query", "schema": { "type": "string", "format": "date-time" } },
+      "IP": { "name": "ip", "in": "query", "schema": { "type": "string" } },
+      "City": { "name": "city", "in": "query", "schema": { "type": "string" } },
+      "Country": { "name": "country", "in": "query", "schema": { "type": "string" } }
     },
     "schemas": {
+      "SecurityFilterOptions": {
+        "type": "object",
+        "required": ["ips", "countries", "cities"],
+        "properties": {
+          "ips": { "type": "array", "items": { "type": "string" } },
+          "countries": { "type": "array", "items": { "type": "string" } },
+          "cities": { "type": "array", "items": { "type": "string" } }
+        }
+      },
       "CapabilitiesResponse": {
         "type": "object",
         "required": ["tier", "mode", "realm_routing", "features"],
@@ -567,7 +581,13 @@
         "parameters": [
           {"$ref": "#/components/parameters/Limit"},
           {"$ref": "#/components/parameters/Offset"},
-          {"in": "query", "name": "account_id", "schema": {"type": "string"}}
+          {"in": "query", "name": "account_id", "schema": {"type": "string"}},
+          {"$ref": "#/components/parameters/Query"},
+          {"$ref": "#/components/parameters/Since"},
+          {"$ref": "#/components/parameters/Until"},
+          {"$ref": "#/components/parameters/IP"},
+          {"$ref": "#/components/parameters/City"},
+          {"$ref": "#/components/parameters/Country"}
         ],
         "responses": {
           "200": {
@@ -582,6 +602,25 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/filters": {
+      "get": {
+        "operationId": "listSessionFilters",
+        "x-fastiam-required-permission": "iam:sessions.read",
+        "summary": "List distinct IP, country, and city filter options for active sessions",
+        "parameters": [
+          {"$ref": "#/components/parameters/Since"},
+          {"$ref": "#/components/parameters/Until"},
+          {"$ref": "#/components/parameters/Country"},
+          {"$ref": "#/components/parameters/City"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Filter option facets",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SecurityFilterOptions" } } }
           }
         }
       }
@@ -630,7 +669,12 @@
         "parameters": [
           {"$ref": "#/components/parameters/Limit"},
           {"$ref": "#/components/parameters/Offset"},
-          {"$ref": "#/components/parameters/Query"}
+          {"$ref": "#/components/parameters/Query"},
+          {"$ref": "#/components/parameters/Since"},
+          {"$ref": "#/components/parameters/Until"},
+          {"$ref": "#/components/parameters/IP"},
+          {"$ref": "#/components/parameters/City"},
+          {"$ref": "#/components/parameters/Country"}
         ],
         "description": "Text search includes account metadata and optional GeoLookup fields. Matches are counted before applying limit and offset.",
         "responses": {
@@ -650,6 +694,25 @@
         }
       }
     },
+    "/api/v1/login-events/filters": {
+      "get": {
+        "operationId": "listLoginEventFilters",
+        "x-fastiam-required-permission": "audit:logs.read",
+        "summary": "List distinct IP, country, and city filter options for login events",
+        "parameters": [
+          {"$ref": "#/components/parameters/Since"},
+          {"$ref": "#/components/parameters/Until"},
+          {"$ref": "#/components/parameters/Country"},
+          {"$ref": "#/components/parameters/City"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Filter option facets",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SecurityFilterOptions" } } }
+          }
+        }
+      }
+    },
     "/api/v1/audit": {
       "get": {
         "operationId": "listAudits",
@@ -658,7 +721,12 @@
         "parameters": [
           {"$ref": "#/components/parameters/Limit"},
           {"$ref": "#/components/parameters/Offset"},
-          {"$ref": "#/components/parameters/Query"}
+          {"$ref": "#/components/parameters/Query"},
+          {"$ref": "#/components/parameters/Since"},
+          {"$ref": "#/components/parameters/Until"},
+          {"$ref": "#/components/parameters/IP"},
+          {"$ref": "#/components/parameters/City"},
+          {"$ref": "#/components/parameters/Country"}
         ],
         "responses": {
           "200": {
@@ -673,6 +741,25 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/audit/filters": {
+      "get": {
+        "operationId": "listAuditFilters",
+        "x-fastiam-required-permission": "audit:logs.read",
+        "summary": "List distinct IP, country, and city filter options for audit events",
+        "parameters": [
+          {"$ref": "#/components/parameters/Since"},
+          {"$ref": "#/components/parameters/Until"},
+          {"$ref": "#/components/parameters/Country"},
+          {"$ref": "#/components/parameters/City"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Filter option facets",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SecurityFilterOptions" } } }
           }
         }
       }

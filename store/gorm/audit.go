@@ -44,6 +44,9 @@ func (s *Store) PageAudits(ctx context.Context, filter store.AuditEventFilter) (
 	if filter.Action != "" {
 		q = q.Where("action = ?", filter.Action)
 	}
+	if filter.IP != "" {
+		q = q.Where("ip = ?", filter.IP)
+	}
 	if filter.Result != "" {
 		q = q.Where("result = ?", filter.Result)
 	}

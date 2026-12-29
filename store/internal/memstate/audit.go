@@ -49,6 +49,9 @@ func (st *State) PageAudits(f store.AuditEventFilter) domain.Page[domainaudit.Ev
 		if f.Action != "" && ev.Action != f.Action {
 			continue
 		}
+		if f.IP != "" && ev.IP != f.IP {
+			continue
+		}
 		if f.Result != "" && ev.Result != f.Result {
 			continue
 		}

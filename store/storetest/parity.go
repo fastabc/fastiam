@@ -49,6 +49,18 @@ func checkParityMatrix(t *testing.T, newStore func(t *testing.T) store.Store) {
 		}
 	})
 
+	t.Run("AuditEventIPFilter", func(t *testing.T) {
+		ctx, st := t.Context(), newStore(t)
+		now := time.Now().UTC()
+		must(t, st.AppendAudit(ctx, domainaudit.Event{ID: "ip-a", RealmID: "app", IP: "198.51.100.1", OccurredAt: now}))
+		must(t, st.AppendAudit(ctx, domainaudit.Event{ID: "ip-b", RealmID: "app", IP: "198.51.100.10", OccurredAt: now.Add(time.Second)}))
+		page, err := st.PageAudits(ctx, store.AuditEventFilter{RealmID: "app", IP: "198.51.100.1"})
+		must(t, err)
+		if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != "ip-a" {
+			t.Fatalf("AuditEventFilter.IP must match exact IP: total=%d items=%+v", page.Total, page.Items)
+		}
+	})
+
 	t.Run("SnapshotCancellation", func(t *testing.T) {
 		ctx, st := t.Context(), newStore(t)
 		check := func(tx store.Store) {

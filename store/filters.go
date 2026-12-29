@@ -91,6 +91,7 @@ type AuditEventFilter struct {
 	ResourceID   string
 	ActorID      string
 	Action       string
+	IP           string
 	Result       domainaudit.Outcome
 	Search       string
 	Since        *time.Time
