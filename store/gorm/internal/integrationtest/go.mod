@@ -3,7 +3,7 @@ module github.com/fastabc/fastiam/store/gorm/internal/integrationtest
 go 1.25.0
 
 require (
-	github.com/fastabc/fastiam v0.3.5
+	github.com/fastabc/fastiam v0.3.7
 	github.com/fastabc/fastiam/store/gorm v0.0.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.14.1
