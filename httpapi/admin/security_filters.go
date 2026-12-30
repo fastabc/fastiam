@@ -27,11 +27,24 @@ type securityQuery struct {
 	until   *time.Time
 }
 
+type securityGeoCityFacet struct {
+	City  string `json:"city"`
+	Count int    `json:"count"`
+}
+
+type securityGeoFacet struct {
+	Country     string                 `json:"country"`
+	CountryCode string                 `json:"country_code,omitempty"`
+	Count       int                    `json:"count"`
+	Cities      []securityGeoCityFacet `json:"cities,omitempty"`
+}
+
 type securityFilterOptions struct {
-	IPs       []string `json:"ips"`
-	Countries []string `json:"countries"`
-	Cities    []string `json:"cities"`
-	Truncated bool     `json:"truncated,omitempty"`
+	IPs       []string           `json:"ips"`
+	Countries []string           `json:"countries"`
+	Cities    []string           `json:"cities"`
+	GeoTree   []securityGeoFacet `json:"geo_tree,omitempty"`
+	Truncated bool               `json:"truncated,omitempty"`
 }
 
 func parseSecurityQuery(q url.Values) (securityQuery, error) {
@@ -125,10 +138,18 @@ func sessionActivityTime(s id.Session) time.Time {
 	return s.CreatedAt
 }
 
+type geoCountryAcc struct {
+	country     string
+	countryCode string
+	count       int
+	cities      map[string]int
+}
+
 type facetCollector struct {
 	ips       map[string]struct{}
 	countries map[string]struct{}
 	cities    map[string]struct{}
+	geoTree   map[string]*geoCountryAcc
 }
 
 func newFacetCollector() facetCollector {
@@ -136,12 +157,31 @@ func newFacetCollector() facetCollector {
 		ips:       make(map[string]struct{}),
 		countries: make(map[string]struct{}),
 		cities:    make(map[string]struct{}),
+		geoTree:   make(map[string]*geoCountryAcc),
 	}
 }
 
 func (fc *facetCollector) add(ip string, geo *id.SessionGeo, filterCountry, filterCity string) {
 	if c := geoCountryLabel(geo); c != "" {
 		fc.countries[c] = struct{}{}
+		acc := fc.geoTree[c]
+		if acc == nil {
+			acc = &geoCountryAcc{
+				country:     c,
+				countryCode: strings.TrimSpace(geo.CountryCode),
+				cities:      make(map[string]int),
+			}
+			fc.geoTree[c] = acc
+		}
+		if acc.countryCode == "" && geo != nil {
+			acc.countryCode = strings.TrimSpace(geo.CountryCode)
+		}
+		acc.count++
+		if geo != nil {
+			if city := strings.TrimSpace(geo.City); city != "" {
+				acc.cities[city]++
+			}
+		}
 	}
 	if geo != nil && (filterCountry == "" || matchesGeo(geo, filterCountry, "")) {
 		if city := strings.TrimSpace(geo.City); city != "" {
@@ -166,15 +206,68 @@ func sortedFacetSlice(set map[string]struct{}) ([]string, bool) {
 	return out, truncated
 }
 
+func compareFacetName(a, b string) int {
+	if c := strings.Compare(strings.ToLower(a), strings.ToLower(b)); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}
+
+func (fc *facetCollector) finalizeGeoTree() ([]securityGeoFacet, bool) {
+	if len(fc.geoTree) == 0 {
+		return nil, false
+	}
+	accList := make([]*geoCountryAcc, 0, len(fc.geoTree))
+	for _, acc := range fc.geoTree {
+		accList = append(accList, acc)
+	}
+	slices.SortFunc(accList, func(a, b *geoCountryAcc) int {
+		if a.count != b.count {
+			return b.count - a.count
+		}
+		return compareFacetName(a.country, b.country)
+	})
+	truncated := len(accList) > maxFacetValues
+	if truncated {
+		accList = accList[:maxFacetValues]
+	}
+	out := make([]securityGeoFacet, 0, len(accList))
+	for _, acc := range accList {
+		cities := make([]securityGeoCityFacet, 0, len(acc.cities))
+		for city, cnt := range acc.cities {
+			cities = append(cities, securityGeoCityFacet{City: city, Count: cnt})
+		}
+		slices.SortFunc(cities, func(a, b securityGeoCityFacet) int {
+			if a.Count != b.Count {
+				return b.Count - a.Count
+			}
+			return compareFacetName(a.City, b.City)
+		})
+		if len(cities) > maxFacetValues {
+			cities = cities[:maxFacetValues]
+			truncated = true
+		}
+		out = append(out, securityGeoFacet{
+			Country:     acc.country,
+			CountryCode: acc.countryCode,
+			Count:       acc.count,
+			Cities:      cities,
+		})
+	}
+	return out, truncated
+}
+
 func (fc *facetCollector) finalize(scanTruncated bool) securityFilterOptions {
 	ips, t1 := sortedFacetSlice(fc.ips)
 	countries, t2 := sortedFacetSlice(fc.countries)
 	cities, t3 := sortedFacetSlice(fc.cities)
+	geoTree, t4 := fc.finalizeGeoTree()
 	return securityFilterOptions{
 		IPs:       ips,
 		Countries: countries,
 		Cities:    cities,
-		Truncated: scanTruncated || t1 || t2 || t3,
+		GeoTree:   geoTree,
+		Truncated: scanTruncated || t1 || t2 || t3 || t4,
 	}
 }
 

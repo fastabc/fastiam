@@ -123,6 +123,17 @@ func TestSecurityFiltersAndFacets(t *testing.T) {
 	if ips := strSlice(facets["ips"]); !slices.Equal(ips, []string{"198.51.100.20"}) {
 		t.Fatalf("audit facets ips = %v", ips)
 	}
+	// geo_tree remains unfiltered by country/city so tree pickers can switch across siblings.
+	geoTree, _ := facets["geo_tree"].([]any)
+	if len(geoTree) != 2 {
+		t.Fatalf("audit facets geo_tree len = %d, want 2 (%v)", len(geoTree), facets["geo_tree"])
+	}
+	if first := geoTree[0].(map[string]any); first["country"] != "China" || first["country_code"] != "CN" || int(first["count"].(float64)) != 1 {
+		t.Fatalf("audit facets geo_tree[0] = %v", first)
+	}
+	if second := geoTree[1].(map[string]any); second["country"] != "Germany" || int(second["count"].(float64)) != 1 {
+		t.Fatalf("audit facets geo_tree[1] = %v", second)
+	}
 
 	// Login events filters & facets
 	if got := ids("/login-events?country=Germany&city=Frankfurt"); !slices.Equal(got, []string{"l-new"}) {
@@ -134,6 +145,15 @@ func TestSecurityFiltersAndFacets(t *testing.T) {
 	loginFacets := operation(t, f, "GET", "/login-events/filters", nil, 200)
 	if ips := strSlice(loginFacets["ips"]); !slices.Equal(ips, []string{"198.51.100.10", "198.51.100.20", "203.0.113.30"}) {
 		t.Fatalf("login facets ips = %v", ips)
+	}
+	loginGeoTree, _ := loginFacets["geo_tree"].([]any)
+	if len(loginGeoTree) != 2 {
+		t.Fatalf("login facets geo_tree len = %d, want 2 (%v)", len(loginGeoTree), loginFacets["geo_tree"])
+	}
+	if first := loginGeoTree[0].(map[string]any); first["country"] != "China" || int(first["count"].(float64)) != 2 {
+		t.Fatalf("login facets geo_tree[0] = %v", first)
+	} else if cities, _ := first["cities"].([]any); len(cities) != 2 {
+		t.Fatalf("login facets geo_tree[0].cities = %v", cities)
 	}
 
 	// Sessions filters & facets
@@ -155,6 +175,15 @@ func TestSecurityFiltersAndFacets(t *testing.T) {
 	}
 	if ips := strSlice(sessFacets["ips"]); !slices.Equal(ips, []string{"203.0.113.30"}) {
 		t.Fatalf("session facets ips = %v", ips)
+	}
+	sessGeoTree, _ := sessFacets["geo_tree"].([]any)
+	if len(sessGeoTree) != 2 {
+		t.Fatalf("session facets geo_tree len = %d, want 2 (%v)", len(sessGeoTree), sessFacets["geo_tree"])
+	}
+	if first := sessGeoTree[0].(map[string]any); first["country"] != "China" || int(first["count"].(float64)) != 1 {
+		t.Fatalf("session facets geo_tree[0] = %v", first)
+	} else if cities, _ := first["cities"].([]any); len(cities) != 1 {
+		t.Fatalf("session facets geo_tree[0].cities = %v", cities)
 	}
 
 	// Permission & realm isolation on /filters endpoints

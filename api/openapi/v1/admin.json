@@ -26,6 +26,24 @@
       "Country": { "name": "country", "in": "query", "schema": { "type": "string" } }
     },
     "schemas": {
+      "SecurityGeoCityFacet": {
+        "type": "object",
+        "required": ["city", "count"],
+        "properties": {
+          "city": { "type": "string" },
+          "count": { "type": "integer" }
+        }
+      },
+      "SecurityGeoFacet": {
+        "type": "object",
+        "required": ["country", "count"],
+        "properties": {
+          "country": { "type": "string" },
+          "country_code": { "type": "string" },
+          "count": { "type": "integer" },
+          "cities": { "type": "array", "items": { "$ref": "#/components/schemas/SecurityGeoCityFacet" } }
+        }
+      },
       "SecurityFilterOptions": {
         "type": "object",
         "required": ["ips", "countries", "cities"],
@@ -33,6 +51,7 @@
           "ips": { "type": "array", "items": { "type": "string" } },
           "countries": { "type": "array", "items": { "type": "string" } },
           "cities": { "type": "array", "items": { "type": "string" } },
+          "geo_tree": { "type": "array", "items": { "$ref": "#/components/schemas/SecurityGeoFacet" } },
           "truncated": { "type": "boolean" }
         }
       },
