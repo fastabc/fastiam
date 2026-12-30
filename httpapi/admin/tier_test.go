@@ -130,3 +130,73 @@ func TestAdminTiersAndCapabilities(t *testing.T) {
 		}
 	})
 }
+
+func TestAdminExposeSelfPermissions(t *testing.T) {
+	t.Run("disabled by default returns 404", func(t *testing.T) {
+		f := newFixture(t, &Config{Tier: TierSimple})
+		if w := f.do("GET", "/self-permissions", "", nil); w.Code != http.StatusNotFound {
+			t.Fatalf("GET /self-permissions = %d, want 404", w.Code)
+		}
+	})
+
+	t.Run("enabled on simple and scoped tiers", func(t *testing.T) {
+		for _, tier := range []Tier{TierSimple, TierScoped} {
+			t.Run(string(tier), func(t *testing.T) {
+				f := newFixture(t, &Config{Tier: tier, ExposeSelfPermissions: true})
+				for _, op := range f.h.Operations() {
+					if op.Path == "/self-permissions" {
+						t.Fatalf("Operations() must exclude /self-permissions: %+v", op)
+					}
+				}
+				if w := f.do("GET", "/self-permissions", "", map[string]string{"Authorization": ""}); w.Code != http.StatusUnauthorized {
+					t.Fatalf("unauthenticated /self-permissions = %d, want 401", w.Code)
+				}
+				w := f.do("GET", "/self-permissions", "", nil)
+				if w.Code != http.StatusOK {
+					t.Fatalf("owner /self-permissions = %d: %s", w.Code, w.Body.String())
+				}
+				var ownerResp struct {
+					Permissions []string `json:"permissions"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &ownerResp); err != nil {
+					t.Fatal(err)
+				}
+				if len(ownerResp.Permissions) == 0 {
+					t.Fatal("expected non-empty owner permissions")
+				}
+
+				ctx := t.Context()
+				acct := operation(t, f, "POST", "/accounts", map[string]any{"email": "noperm@selfperm.test", "display_name": "NoPerm"}, 201)
+				if err := f.rt.Identity.SetPassword(ctx, id.SystemRealmID, acct["id"].(string), fixturePassword); err != nil {
+					t.Fatal(err)
+				}
+				sess, err := f.rt.Identity.Login(ctx, id.LoginInput{RealmID: id.SystemRealmID, Identifier: "noperm@selfperm.test", Password: fixturePassword, HTTPS: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				limited := *f
+				limited.token = sess.Token
+				lw := limited.do("GET", "/self-permissions", "", nil)
+				if lw.Code != http.StatusOK {
+					t.Fatalf("limited /self-permissions = %d: %s", lw.Code, lw.Body.String())
+				}
+				var limitedResp struct {
+					Permissions []string `json:"permissions"`
+				}
+				if err := json.Unmarshal(lw.Body.Bytes(), &limitedResp); err != nil {
+					t.Fatal(err)
+				}
+				if limitedResp.Permissions == nil || len(limitedResp.Permissions) != 0 {
+					t.Fatalf("limited permissions = %#v, want empty non-nil slice", limitedResp.Permissions)
+				}
+			})
+		}
+	})
+
+	t.Run("rejected on enterprise multi_realm mode", func(t *testing.T) {
+		f := newFixture(t, &Config{Tier: TierSimple})
+		if _, err := NewHandler(Config{Runtime: f.rt, Tier: TierEnterprise, ExposeSelfPermissions: true}); err == nil {
+			t.Fatal("expected ExposeSelfPermissions on enterprise multi_realm to fail")
+		}
+	})
+}

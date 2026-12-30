@@ -68,9 +68,10 @@ type Config struct {
 	// context. A principal or account ID alone is never sufficient.
 	// Without it the native system-realm authenticator and CSRF guard are used.
 	HostSecurity      func(http.Handler) http.Handler
-	CSRF              middleware.CSRFConfig
-	RequireTOTPStepUp bool
-	Features          FeatureFlags
+	CSRF                  middleware.CSRFConfig
+	RequireTOTPStepUp     bool
+	ExposeSelfPermissions bool // mount GET /self-permissions (single_realm system realm only; excluded from Operations())
+	Features              FeatureFlags
 	GeoLookup         func(ip string) *id.SessionGeo
 	OnMutation        func(context.Context, MutationEvent)
 }
@@ -139,6 +140,9 @@ func NewHandler(cfg Config) (*Handler, error) {
 		(cfg.Mode == ModeSingleRealm && cfg.RealmRouting == RealmRoutingPath) || (cfg.Mode == ModeMultiRealm && cfg.RealmID != id.SystemRealmID) {
 		return nil, errors.New("httpapi/admin: invalid realm configuration")
 	}
+	if cfg.ExposeSelfPermissions && (cfg.Mode != ModeSingleRealm || cfg.RealmID != id.SystemRealmID) {
+		return nil, errors.New("httpapi/admin: ExposeSelfPermissions requires single_realm mode on system realm")
+	}
 	h := &Handler{cfg: cfg, rt: rt}
 	h.invitations = rt.Invitations.WithAuthorizer(h.authorizeInvitation)
 	mux := http.NewServeMux()
@@ -170,6 +174,9 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 	// Mounted outside routes/h.operations so Operations() keeps permission-bearing domain routes only.
 	mux.HandleFunc("GET /capabilities", h.serveCapabilities)
+	if cfg.ExposeSelfPermissions {
+		mux.HandleFunc("GET /self-permissions", h.serveSelfPermissions)
+	}
 	if cfg.RealmRouting == RealmRoutingPath {
 		mux.HandleFunc("GET /realms/{realmId}/capabilities", h.serveCapabilities)
 	}

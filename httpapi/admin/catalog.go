@@ -10,6 +10,7 @@ import (
 	id "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store"
+	"github.com/fastabc/fastkit/httpx"
 )
 
 // Operation describes one route installed on a native admin handler.
@@ -94,4 +95,16 @@ func (h *Handler) SelfDisplayPermissions(ctx context.Context) ([]string, error) 
 		return nil, err
 	}
 	return out, nil
+}
+
+func (h *Handler) serveSelfPermissions(w http.ResponseWriter, r *http.Request) {
+	perms, err := h.SelfDisplayPermissions(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if perms == nil {
+		perms = []string{}
+	}
+	_ = httpx.WriteJSON(w, http.StatusOK, map[string]any{"permissions": perms})
 }

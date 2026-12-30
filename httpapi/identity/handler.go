@@ -31,6 +31,7 @@ type Config struct {
 	EnablePasswordChange     bool
 	DisableSelfRegister      bool // does not disable explicitly configured invitation redemption
 	DisablePersonalTokens    bool
+	DisableOAuthLinking      bool // omit all /auth/oauth/links* routes
 	AvatarHosts              []string // exact HTTPS authorities; empty allows only preset avatars
 	GeoLookup                func(ip string) *domainid.SessionGeo
 	OAuthLinkCallbackBaseURL string // optional base URL up to the handler mount prefix (e.g. "https://example.com/auth") used to build /oauth/links/{provider}/callback
@@ -47,6 +48,7 @@ type Handler struct {
 	realmID                  string
 	oauthLinkCallbackBaseURL string
 	oauthLinkReturnURL       string
+	caps                     AuthCapabilities
 	mux                      *http.ServeMux
 }
 
@@ -87,6 +89,17 @@ func NewHandler(cfg Config) (*Handler, error) {
 		realmID:                  strings.TrimSpace(cfg.RealmID),
 		oauthLinkCallbackBaseURL: strings.TrimRight(strings.TrimSpace(cfg.OAuthLinkCallbackBaseURL), "/"),
 		oauthLinkReturnURL:       returnURL,
+		caps: AuthCapabilities{
+			CookieOnly:            cfg.CookieOnly,
+			ProfileWriteEnabled:   cfg.EnableProfileWrite,
+			PasswordChangeEnabled: cfg.EnablePasswordChange,
+			RegistrationEnabled:   !cfg.DisableSelfRegister,
+			InvitationEnabled:     cfg.Invitations != nil,
+			PersonalTokensEnabled: !cfg.DisablePersonalTokens,
+			OAuthLinkingEnabled:   !cfg.DisableOAuthLinking,
+			PasswordEnabled:       true,
+			MFAEnabled:            true,
+		},
 		mux:                      http.NewServeMux(),
 	}
 	allowed := domainid.NewRealmSet(h.realmID)
@@ -130,12 +143,14 @@ func NewHandler(cfg Config) (*Handler, error) {
 		h.mux.Handle("GET /auth/tokens", session(h.handleListTokens))
 		h.mux.Handle("DELETE /auth/tokens/{id}", csrf(session(h.handleRevokeToken)))
 	}
-	h.mux.Handle("GET /auth/oauth/links", session(h.handleListOAuthLinks))
-	h.mux.Handle("POST /auth/oauth/links/{provider}/start", csrf(session(h.handleStartOAuthLink)))
-	h.mux.Handle("GET /auth/oauth/links/{provider}/callback", http.HandlerFunc(h.handleOAuthLinkCallback))
-	h.mux.Handle("POST /auth/oauth/links/{provider}/callback", http.HandlerFunc(h.handleOAuthLinkCallback))
-	h.mux.Handle("POST /auth/oauth/links/complete", csrf(session(h.handleCompleteOAuthLink)))
-	h.mux.Handle("DELETE /auth/oauth/links/{provider}", csrf(session(h.handleUnlinkOAuthIdentity)))
+	if !cfg.DisableOAuthLinking {
+		h.mux.Handle("GET /auth/oauth/links", session(h.handleListOAuthLinks))
+		h.mux.Handle("POST /auth/oauth/links/{provider}/start", csrf(session(h.handleStartOAuthLink)))
+		h.mux.Handle("GET /auth/oauth/links/{provider}/callback", http.HandlerFunc(h.handleOAuthLinkCallback))
+		h.mux.Handle("POST /auth/oauth/links/{provider}/callback", http.HandlerFunc(h.handleOAuthLinkCallback))
+		h.mux.Handle("POST /auth/oauth/links/complete", csrf(session(h.handleCompleteOAuthLink)))
+		h.mux.Handle("DELETE /auth/oauth/links/{provider}", csrf(session(h.handleUnlinkOAuthIdentity)))
+	}
 	return h, nil
 }
 
