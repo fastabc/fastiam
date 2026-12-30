@@ -2,6 +2,7 @@ package admin
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,15 +35,65 @@ func publicClient(v id.Client) clientView {
 }
 
 func (c *request) listClients() (any, error) {
+	qLower := strings.ToLower(strings.TrimSpace(c.query.Get("q")))
+	kindFilter := id.ClientKind(strings.TrimSpace(c.query.Get("kind")))
+	if kindFilter != "" {
+		switch kindFilter {
+		case id.ClientKindWeb, id.ClientKindSPA, id.ClientKindService, id.ClientKindM2M:
+		default:
+			return nil, invalidField("kind", "invalid client kind")
+		}
+	}
+	enabledFilter, err := parseBoolParam(c.query, "enabled")
+	if err != nil {
+		return nil, err
+	}
+	hasSort := c.query.Get("sort") != "" || c.query.Get("sort_by") != "" || c.query.Get("sort_dir") != ""
+	sortBy, sortDir, err := parseSort(c.query, "created_at", "desc", "name", "kind", "created_at")
+	if err != nil {
+		return nil, err
+	}
 	list, err := c.tx.ListClients(c.ctx, c.realm.ID)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]clientView, 0, len(list))
 	for _, v := range list {
+		if kindFilter != "" && v.Kind != kindFilter {
+			continue
+		}
+		if enabledFilter != nil && v.Enabled != *enabledFilter {
+			continue
+		}
+		if qLower != "" {
+			hay := strings.ToLower(strings.Join([]string{v.ID, v.Name, v.WorkloadSPIFFEURI}, " "))
+			if !strings.Contains(hay, qLower) {
+				continue
+			}
+		}
 		out = append(out, publicClient(v))
 	}
-	return pagex.NewPage(out), nil
+	if hasSort {
+		slices.SortFunc(out, func(a, b clientView) int {
+			var cmp int
+			switch sortBy {
+			case "name":
+				cmp = strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			case "kind":
+				cmp = strings.Compare(string(a.Kind), string(b.Kind))
+			default:
+				cmp = a.CreatedAt.Compare(b.CreatedAt)
+			}
+			if cmp == 0 {
+				cmp = strings.Compare(a.ID, b.ID)
+			}
+			if sortDir == "desc" {
+				return -cmp
+			}
+			return cmp
+		})
+	}
+	return slicePage(c, out), nil
 }
 
 func (c *request) clientPermissions(scope string, perms []string) error {
@@ -149,7 +200,7 @@ func (c *request) rotateClientSecret() (any, error) {
 }
 
 func (c *request) listIdPPresets() (any, error) {
-	return pagex.NewPage(c.rt.Identity.IdPs().OAuthProviderCatalog()), nil
+	return pagex.NewPage(c.rt.Identity.IdPs().ProviderCatalog()), nil
 }
 
 func publicProvider(p id.IdentityProvider) map[string]any {
@@ -178,15 +229,73 @@ func publicProvider(p id.IdentityProvider) map[string]any {
 }
 
 func (c *request) listIdPs() (any, error) {
+	qLower := strings.ToLower(strings.TrimSpace(c.query.Get("q")))
+	kindFilter := strings.ToLower(strings.TrimSpace(c.query.Get("kind")))
+	enabledFilter, err := parseBoolParam(c.query, "enabled")
+	if err != nil {
+		return nil, err
+	}
+	hasSort := c.query.Get("sort") != "" || c.query.Get("sort_by") != "" || c.query.Get("sort_dir") != ""
+	sortBy, sortDir, err := parseSort(c.query, "name", "asc", "name", "kind", "id")
+	if err != nil {
+		return nil, err
+	}
 	list, err := c.tx.ListIdentityProviders(c.ctx, c.realm.ID)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]map[string]any, 0, len(list))
+	filtered := make([]id.IdentityProvider, 0, len(list))
 	for _, p := range list {
+		if kindFilter != "" && strings.ToLower(string(p.Kind)) != kindFilter {
+			continue
+		}
+		if enabledFilter != nil && p.Enabled != *enabledFilter {
+			continue
+		}
+		if qLower != "" {
+			hay := strings.ToLower(strings.Join([]string{p.ID, p.Name, string(p.Kind)}, " "))
+			if !strings.Contains(hay, qLower) {
+				continue
+			}
+		}
+		filtered = append(filtered, p)
+	}
+	if hasSort {
+		slices.SortFunc(filtered, func(a, b id.IdentityProvider) int {
+			var cmp int
+			switch sortBy {
+			case "kind":
+				cmp = strings.Compare(string(a.Kind), string(b.Kind))
+			case "id":
+				cmp = strings.Compare(a.ID, b.ID)
+			default:
+				cmp = strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			}
+			if cmp == 0 {
+				cmp = strings.Compare(a.ID, b.ID)
+			}
+			if sortDir == "desc" {
+				return -cmp
+			}
+			return cmp
+		})
+	}
+	out := make([]map[string]any, 0, len(filtered))
+	for _, p := range filtered {
 		out = append(out, publicProvider(p))
 	}
-	return pagex.NewPage(out), nil
+	return slicePage(c, out), nil
+}
+
+func (c *request) testIdP() (any, error) {
+	idp, err := c.tx.GetIdentityProvider(c.ctx, c.realm.ID, strings.ToLower(strings.TrimSpace(c.id)))
+	if errors.Is(err, domain.ErrNotFound) {
+		return nil, iam.ErrIdPNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return c.rt.Identity.IdPs().TestProvider(c.ctx, idp, c.rt.Identity.OAuthClient()), nil
 }
 
 type providerConfig struct {

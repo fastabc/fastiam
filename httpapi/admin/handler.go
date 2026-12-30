@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -82,6 +81,7 @@ type Handler struct {
 	handler     http.Handler
 	operations  []Operation
 	invitations *iam.InvitationService
+	cursorCodec *pagex.CursorCodec
 }
 
 // PermissionDescriptors returns the platform permissions used by the handler.
@@ -143,7 +143,11 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.ExposeSelfPermissions && (cfg.Mode != ModeSingleRealm || cfg.RealmID != id.SystemRealmID) {
 		return nil, errors.New("httpapi/admin: ExposeSelfPermissions requires single_realm mode on system realm")
 	}
-	h := &Handler{cfg: cfg, rt: rt}
+	h := &Handler{
+		cfg:         cfg,
+		rt:          rt,
+		cursorCodec: pagex.NewCursorCodec(rt.Identity.TokenRing(), "fastiam-admin-cursor"),
+	}
 	h.invitations = rt.Invitations.WithAuthorizer(h.authorizeInvitation)
 	mux := http.NewServeMux()
 	for _, op := range routes {
@@ -151,9 +155,8 @@ func NewHandler(cfg Config) (*Handler, error) {
 		group, _, _ := strings.Cut(path[1:], "/")
 		f := cfg.Features
 		if group == "realms" && cfg.Mode == ModeSingleRealm ||
-			group == "groups" && !enabled(f.AllowGroups) ||
-			group == "roles" && method != "GET" && !enabled(f.AllowRolesWrite) ||
-			group == "permissions" && !enabled(f.AllowRolesWrite) ||
+			(group == "groups" || op.action == "listAccountGroups") && !enabled(f.AllowGroups) ||
+			(group == "roles" && method != "GET" || op.action == "listPermissionTree") && !enabled(f.AllowRolesWrite) ||
 			group == "grants" && !enabled(f.AllowGrants) ||
 			group == "clients" && !enabled(f.AllowClients) ||
 			group == "invitations" && !enabled(f.AllowInvitations) ||
@@ -174,11 +177,13 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 	// Mounted outside routes/h.operations so Operations() keeps permission-bearing domain routes only.
 	mux.HandleFunc("GET /capabilities", h.serveCapabilities)
+	mux.HandleFunc("GET /summary", h.serveSummary)
 	if cfg.ExposeSelfPermissions {
 		mux.HandleFunc("GET /self-permissions", h.serveSelfPermissions)
 	}
 	if cfg.RealmRouting == RealmRoutingPath {
 		mux.HandleFunc("GET /realms/{realmId}/capabilities", h.serveCapabilities)
+		mux.HandleFunc("GET /realms/{realmId}/summary", h.serveSummary)
 	}
 	h.handler = mux
 	if cfg.HostSecurity != nil {
@@ -256,7 +261,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, op route, group 
 	}
 	ctx := domain.WithRequestMeta(r.Context(), middleware.RequestMetaForRequest(r))
 	c := &request{Handler: h, ctx: ctx, r: r, op: op, group: group, id: r.PathValue("id"), actor: p, query: r.URL.Query(), write: write, now: time.Now().UTC()}
-	c.page, err = pagex.ParseQuery(r, pagex.Policy{})
+	c.page, err = pagex.ParseQuery(r, pagex.Policy{Modes: pagex.ModeOffset | pagex.ModeCursor})
 	if err != nil {
 		writeError(w, domain.ErrInvalid)
 		return
@@ -283,6 +288,13 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, op route, group 
 		if err != nil {
 			return err
 		}
+		if c.page.Cursor != "" {
+			off, decErr := decodeCursorOffset(h.cursorCodec, c.page.Cursor, c.realm.ID, op.action)
+			if decErr != nil {
+				return decErr
+			}
+			c.page.Offset = off
+		}
 		if c.write && !c.realm.Enabled {
 			return iam.ErrRealmDisabled
 		}
@@ -297,7 +309,11 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, op route, group 
 		case "realms", "auth-policy":
 			c.event.Kind = "iam.realm.updated"
 		}
-		if err := c.require(op.permission, c.realm.RootScopeID); err != nil {
+		if anyPerms := routeAnyPerms[op.action]; len(anyPerms) > 0 {
+			if err := c.requireAny(anyPerms, c.realm.RootScopeID); err != nil {
+				return err
+			}
+		} else if err := c.require(op.permission, c.realm.RootScopeID); err != nil {
 			return err
 		}
 		// InvitationService owns its transaction and repeats authorization there.
@@ -422,6 +438,23 @@ func (c *request) require(perm, scopeID string) error {
 	return nil
 }
 
+func (c *request) requireAny(perms []string, scopeID string) error {
+	reqs := make([]authz.PolicyRequest, len(perms))
+	for i, perm := range perms {
+		reqs[i] = authz.PolicyRequest{Principal: c.actor, Permission: perm, Target: authz.EvalTarget{ScopeID: scopeID}}
+	}
+	allowed, err := c.rt.Policy.CheckManyOnTx(c.ctx, c.tx, reqs)
+	if err != nil {
+		return err
+	}
+	for _, ok := range allowed {
+		if ok {
+			return nil
+		}
+	}
+	return iam.ErrForbidden
+}
+
 func (c *request) scope(scopeID string) (authz.ScopeNode, error) {
 	n, err := c.tx.GetScopeNode(c.ctx, scopeID)
 	if err != nil {
@@ -457,47 +490,4 @@ func (c *request) stepUp(action string) error {
 		return c.rt.Identity.ConsumeStepUpTokenTOTP(c.ctx, p.SessionID, p.RealmID, p.AccountID, action, c.id, c.r.Header.Get(iam.StepUpHeader))
 	}
 	return c.rt.ConsumeStepUp(c.ctx, c.r, action, c.id)
-}
-
-func writeError(w http.ResponseWriter, err error) {
-	is := func(es ...error) bool {
-		for _, e := range es {
-			if errors.Is(err, e) {
-				return true
-			}
-		}
-		return false
-	}
-	switch {
-	case is(iam.ErrUnauthorized, iam.ErrSessionExpired):
-		middleware.WriteError(w, 401, "ERR_UNAUTHORIZED", "authentication required")
-	case is(iam.ErrStepUpTOTPRequired):
-		middleware.WriteError(w, 403, "STEP_UP_TOTP_REQUIRED", "totp step-up required")
-	case is(iam.ErrStepUpRequired, iam.ErrStepUpInvalid):
-		middleware.WriteError(w, 403, "STEP_UP_REQUIRED", "step-up required")
-	case is(iam.ErrLastSystemAdmin):
-		middleware.WriteError(w, 409, "LAST_SYSTEM_ADMIN", "last system administrator")
-	case is(iam.ErrForbidden, domain.ErrForbidden, iam.ErrRealmDisabled, iam.ErrSystemRealmImmutable, policy.ErrPrivilegeEscalation, policy.ErrRealmDisabled, policy.ErrRealmMismatch, policy.ErrOutsideRealmScope, policy.ErrOutsideRoleScope, policy.ErrSystemRoleImmutable, domain.ErrPlatformReservedPermission, authz.ErrRootImmutable):
-		middleware.WriteError(w, 403, "ERR_FORBIDDEN", "action forbidden")
-	case is(domain.ErrNotFound, iam.ErrRealmNotFound, iam.ErrClientNotFound, iam.ErrIdPNotFound):
-		middleware.WriteError(w, 404, "ERR_NOT_FOUND", "resource not found")
-	case is(domain.ErrConflict, iam.ErrInvitationUnavailable, authz.ErrScopeAnchored, authz.ErrScopeMoveBlocked):
-		middleware.WriteError(w, 409, "ERR_CONFLICT", "conflicting resource or policy version")
-	case is(iam.ErrRateLimited):
-		var rl iam.RateLimitError
-		if errors.As(err, &rl) && rl.Retry > 0 {
-			secs := int((rl.Retry + time.Second - 1) / time.Second)
-			if secs < 1 {
-				secs = 1
-			}
-			w.Header().Set("Retry-After", strconv.Itoa(secs))
-		}
-		middleware.WriteError(w, http.StatusTooManyRequests, "ERR_RATE_LIMITED", "too many requests")
-	case is(httpx.ErrBodyTooLarge):
-		middleware.WriteError(w, 413, "ERR_PAYLOAD_TOO_LARGE", "request body too large")
-	case is(domain.ErrInvalid, httpx.ErrInvalidJSON, iam.ErrInvalidInvitation, iam.ErrInvalidClient, iam.ErrInvalidIdP, iam.ErrInvalidRealm, iam.ErrInvalidBoundary, iam.ErrInvalidRedirectURI, iam.ErrInvalidSPIFFEURI, policy.ErrInvalidPolicyWrite, policy.ErrInvalidCondition, policy.ErrRoleCycle, policy.ErrRoleScopeImmutable, policy.ErrScopeKindDisallowed, authz.ErrInvalidScopeKind, authz.ErrInvalidScopeID, authz.ErrInvalidScopePath, authz.ErrMaxDepthExceeded, authz.ErrScopeCycle):
-		middleware.WriteError(w, 400, "ERR_INVALID", "invalid request")
-	default:
-		middleware.WriteError(w, 503, "ERR_SERVICE_UNAVAILABLE", "service unavailable")
-	}
 }

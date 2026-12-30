@@ -132,6 +132,7 @@ func (c *request) listAdminSessions() (any, error) {
 		}
 		out.Total++
 	}
+	out.NextCursor = c.setNextCursor(out.Total, out.Offset, len(out.Items))
 	return out, nil
 }
 
@@ -407,7 +408,71 @@ func (h *Handler) authorizeInvitation(ctx context.Context, tx store.Store, actor
 }
 
 func (c *request) listInvitations() (any, error) {
-	return c.tx.PageInvitations(c.ctx, store.InvitationFilter{RealmID: c.realm.ID, Limit: c.page.Limit, Offset: c.page.Offset}, c.now)
+	q := c.query
+	statusFilter := id.InvitationStatus(strings.ToLower(strings.TrimSpace(q.Get("status"))))
+	switch statusFilter {
+	case "", id.InvitationPending, id.InvitationAccepted, id.InvitationRevoked, id.InvitationExpired:
+	default:
+		return nil, invalidField("status", "invalid invitation status")
+	}
+	qLower := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	hasSort := q.Get("sort") != "" || q.Get("sort_by") != "" || q.Get("sort_dir") != ""
+	sortBy, sortDir, err := parseSort(q, "issued_at", "desc", "issued_at", "expires_at", "email")
+	if err != nil {
+		return nil, err
+	}
+	f := store.InvitationFilter{RealmID: c.realm.ID, Status: statusFilter, Limit: c.page.Limit, Offset: c.page.Offset}
+	if qLower == "" && !hasSort {
+		page, err := c.tx.PageInvitations(c.ctx, f, c.now)
+		if err != nil {
+			return nil, err
+		}
+		page.NextCursor = c.setNextCursor(page.Total, page.Offset, len(page.Items))
+		return page, nil
+	}
+	var matched []id.Invitation
+	for offset, scanned := 0, 0; scanned < maxFilterScanRows; {
+		f.Limit, f.Offset = 200, offset
+		page, err := c.tx.PageInvitations(c.ctx, f, c.now)
+		if err != nil {
+			return nil, err
+		}
+		for _, inv := range page.Items {
+			scanned++
+			if qLower != "" {
+				hay := strings.ToLower(strings.Join([]string{inv.ID, inv.Email, inv.AccountID, inv.RoleID, inv.ScopeID}, " "))
+				if !strings.Contains(hay, qLower) {
+					continue
+				}
+			}
+			matched = append(matched, inv)
+		}
+		offset += len(page.Items)
+		if len(page.Items) == 0 || offset >= page.Total {
+			break
+		}
+	}
+	if hasSort {
+		slices.SortFunc(matched, func(a, b id.Invitation) int {
+			var cmp int
+			switch sortBy {
+			case "expires_at":
+				cmp = a.ExpiresAt.Compare(b.ExpiresAt)
+			case "email":
+				cmp = strings.Compare(strings.ToLower(a.Email), strings.ToLower(b.Email))
+			default:
+				cmp = a.IssuedAt.Compare(b.IssuedAt)
+			}
+			if cmp == 0 {
+				cmp = strings.Compare(a.ID, b.ID)
+			}
+			if sortDir == "desc" {
+				return -cmp
+			}
+			return cmp
+		})
+	}
+	return slicePage(c, matched), nil
 }
 
 func (c *request) invitation() (any, error) {

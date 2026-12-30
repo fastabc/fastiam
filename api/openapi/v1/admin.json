@@ -468,13 +468,34 @@
         "responses": { "201": { "description": "Created account", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMAccount" } } } } }
       }
     },
+    "/api/v1/accounts/batch": {
+      "post": {
+        "operationId": "batchAccounts", "x-fastiam-required-permission": "iam:accounts.write",
+        "summary": "Batch enable, disable, unlock, or assign accounts to a group with per-item results",
+        "responses": { "200": { "description": "Batch operation result" } }
+      }
+    },
     "/api/v1/accounts/{id}": {
+      "get": {
+        "operationId": "getAccount", "x-fastiam-required-permission": "iam:accounts.read",
+        "summary": "Get account detail including active session count and group memberships",
+        "parameters": [{ "$ref": "#/components/parameters/ID" }],
+        "responses": { "200": { "description": "Account detail", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMAccount" } } } } }
+      },
       "patch": {
         "operationId": "updateAccount", "x-fastiam-required-permission": "iam:accounts.write",
         "summary": "Update account profile, admin state, or attributes", "description": "Changing attributes also requires iam:bindings.write at the realm root. The actor must also be able to create every binding and grant the target account holds directly or through its groups; otherwise the request is rejected with 403.",
         "parameters": [{ "$ref": "#/components/parameters/ID" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateAccountRequest" } } } },
         "responses": { "200": { "description": "Updated account", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMAccount" } } } } }
+      }
+    },
+    "/api/v1/accounts/{id}/groups": {
+      "get": {
+        "operationId": "listAccountGroups", "x-fastiam-required-permission": "iam:groups.read",
+        "summary": "List groups that include the target account",
+        "parameters": [{ "$ref": "#/components/parameters/ID" }],
+        "responses": { "200": { "description": "Paged groups" } }
       }
     },
     "/api/v1/accounts/{id}/unlock": {
@@ -571,6 +592,12 @@
     },
     "/api/v1/bindings/preview": {
       "post": { "operationId": "previewBinding", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Preview policy binding blast radius", "responses": { "200": { "description": "Assignment preview", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMAssignmentPreview" } } } } } }
+    },
+    "/api/v1/bindings/batch": {
+      "post": { "operationId": "batchBindings", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Batch create policy bindings with per-item results", "responses": { "200": { "description": "Batch binding results" } } }
+    },
+    "/api/v1/bindings/batch-delete": {
+      "post": { "operationId": "batchDeleteBindings", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Batch delete policy bindings by ID with per-item results", "responses": { "200": { "description": "Batch binding delete results" } } }
     },
     "/api/v1/bindings/{id}": {
       "delete": { "operationId": "deleteBinding", "x-fastiam-required-permission": "iam:bindings.write", "summary": "Delete policy binding", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
@@ -704,6 +731,9 @@
         }
       }
     },
+    "/api/v1/sessions/batch-revoke": {
+      "post": { "operationId": "batchRevokeSessions", "x-fastiam-required-permission": "iam:sessions.write", "summary": "Administratively batch-revoke active sessions", "responses": { "200": { "description": "Batch session revoke results" } } }
+    },
     "/api/v1/sessions/{id}": {
       "delete": { "operationId": "revokeAdminSession", "x-fastiam-required-permission": "iam:sessions.write", "summary": "Administratively revoke a session", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Revoked" } } }
     },
@@ -732,6 +762,9 @@
     "/api/v1/idps/{id}": {
       "patch": { "operationId": "updateIdP", "x-fastiam-required-permission": "idp:providers.write", "summary": "Upsert or update a realm identity provider", "description": "Behaves as an upsert for id in the target realm.", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Saved identity provider", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IAMIdentityProvider" } } } } } },
       "delete": { "operationId": "deleteIdP", "x-fastiam-required-permission": "idp:providers.write", "summary": "Delete a realm identity provider", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "204": { "description": "Deleted" } } }
+    },
+    "/api/v1/idps/{id}/test": {
+      "post": { "operationId": "testIdP", "x-fastiam-required-permission": "idp:providers.write", "summary": "Test connectivity and configuration for an identity provider without exposing secrets", "parameters": [{ "$ref": "#/components/parameters/ID" }], "responses": { "200": { "description": "Connectivity test result" } } }
     },
     "/api/v1/idps/presets": {
       "get": { "operationId": "listIdPPresets", "x-fastiam-required-permission": "idp:providers.read", "summary": "List built-in OAuth2/OIDC provider presets ordered by global popularity with setup instructions and parameter key schemas", "responses": { "200": { "description": "Preset catalog descriptors" } } }

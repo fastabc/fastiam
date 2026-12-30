@@ -510,6 +510,20 @@
           "403": { "$ref": "#/components/responses/Forbidden" },
           "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
+      },
+      "delete": {
+        "operationId": "revokeOtherOwnSessions",
+        "summary": "Revoke all active sessions for the caller's account except the current session",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }, { "apiKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Count of revoked sessions",
+            "content": { "application/json": { "schema": { "type": "object", "required": ["revoked"], "properties": { "revoked": { "type": "integer" } } } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
       }
     },
     "/auth/sessions/{id}": {

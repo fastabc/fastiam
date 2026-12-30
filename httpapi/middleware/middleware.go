@@ -344,8 +344,14 @@ func isNonCookieRequest(r *http.Request) bool {
 
 // WriteError writes a standard JSON error envelope {"code": ..., "error": ...}.
 func WriteError(w http.ResponseWriter, status int, code, msg string) {
+	WriteErrorDetails(w, status, code, msg, nil)
+}
+
+// WriteErrorDetails writes a JSON error envelope with optional machine-readable details.
+func WriteErrorDetails(w http.ResponseWriter, status int, code, msg string, details map[string]any) {
 	_ = httpx.WriteJSON(w, status, struct {
-		Code  string `json:"code"`
-		Error string `json:"error"`
-	}{Code: code, Error: msg})
+		Code    string         `json:"code"`
+		Error   string         `json:"error"`
+		Details map[string]any `json:"details,omitempty"`
+	}{Code: code, Error: msg, Details: details})
 }

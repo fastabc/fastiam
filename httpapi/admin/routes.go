@@ -8,9 +8,16 @@ type route struct {
 	handle                      func(*request) (any, error)
 }
 
+var routeAnyPerms = map[string][]string{
+	"listPermissionTree": {"iam:roles.read", "client:apps.read", "iam:bindings.read"},
+}
+
 var routes = []route{
 	{"GET /accounts", "listAccounts", "iam:accounts.read", 200, (*request).listAccounts},
 	{"POST /accounts", "createAccount", "iam:accounts.write", 201, (*request).createAccount},
+	{"POST /accounts/batch", "batchAccounts", "iam:accounts.write", 200, (*request).batchAccounts},
+	{"GET /accounts/{id}", "getAccount", "iam:accounts.read", 200, (*request).getAccount},
+	{"GET /accounts/{id}/groups", "listAccountGroups", "iam:groups.read", 200, (*request).listAccountGroups},
 	{"PATCH /accounts/{id}", "updateAccount", "iam:accounts.write", 200, (*request).updateAccount},
 	{"POST /accounts/{id}/unlock", "unlockAccount", "iam:accounts.write", 200, (*request).unlockAccount},
 	{"POST /accounts/{id}/reset-password", "resetAccountPassword", "iam:accounts.write", 200, (*request).resetAccountPassword},
@@ -32,6 +39,8 @@ var routes = []route{
 	{"GET /permissions/tree", "listPermissionTree", "iam:roles.read", 200, (*request).listPermissionTree},
 	{"GET /bindings", "listBindings", "iam:bindings.read", 200, (*request).listBindings},
 	{"POST /bindings", "createBinding", "iam:bindings.write", 201, (*request).binding},
+	{"POST /bindings/batch", "batchBindings", "iam:bindings.write", 200, (*request).batchBindings},
+	{"POST /bindings/batch-delete", "batchDeleteBindings", "iam:bindings.write", 200, (*request).batchDeleteBindings},
 	{"POST /bindings/preview", "previewBinding", "iam:bindings.write", 200, (*request).binding},
 	{"DELETE /bindings/{id}", "deleteBinding", "iam:bindings.write", 204, (*request).deleteBinding},
 	{"GET /grants", "listGrants", "iam:bindings.read", 200, (*request).listGrants},
@@ -50,6 +59,7 @@ var routes = []route{
 	{"PATCH /realms/{id}", "updateRealm", "realm:config.write", 200, (*request).updateRealm},
 	{"GET /sessions", "listAdminSessions", "iam:sessions.read", 200, (*request).listAdminSessions},
 	{"GET /sessions/filters", "listSessionFilters", "iam:sessions.read", 200, (*request).listSessionFilters},
+	{"POST /sessions/batch-revoke", "batchRevokeSessions", "iam:sessions.write", 200, (*request).batchRevokeSessions},
 	{"DELETE /sessions/{id}", "revokeAdminSession", "iam:sessions.write", 204, (*request).revokeAdminSession},
 	{"GET /invitations", "listInvitations", "iam:invitations.read", 200, (*request).listInvitations},
 	{"POST /invitations", "createInvitation", "iam:invitations.write", 201, (*request).invitation},
@@ -63,6 +73,7 @@ var routes = []route{
 	{"POST /idps", "upsertIdP", "idp:providers.write", 200, (*request).saveIdP},
 	{"PATCH /idps/{id}", "updateIdP", "idp:providers.write", 200, (*request).saveIdP},
 	{"DELETE /idps/{id}", "deleteIdP", "idp:providers.write", 204, (*request).deleteIdP},
+	{"POST /idps/{id}/test", "testIdP", "idp:providers.write", 200, (*request).testIdP},
 	{"GET /idps/presets", "listIdPPresets", "idp:providers.read", 200, (*request).listIdPPresets},
 	{"GET /auth-policy", "getAuthPolicy", "realm:config.read", 200, (*request).getAuthPolicy},
 	{"PUT /auth-policy", "updateAuthPolicy", "realm:config.write", 200, (*request).updateAuthPolicy},

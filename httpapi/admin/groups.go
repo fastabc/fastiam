@@ -3,7 +3,9 @@ package admin
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
@@ -11,8 +13,28 @@ import (
 	"github.com/fastabc/fastiam/iam"
 	"github.com/fastabc/fastiam/store"
 	"github.com/fastabc/fastkit/cryptox"
-	"github.com/fastabc/fastkit/pagex"
 )
+
+type groupView struct {
+	ID          string    `json:"id"`
+	RealmID     string    `json:"realm_id"`
+	ScopeID     string    `json:"scope_id"`
+	ScopeName   string    `json:"scope_name,omitempty"`
+	ParentID    string    `json:"parent_id,omitempty"`
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	MemberCount int       `json:"member_count"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+func toGroupView(g id.Group, scopeName string) groupView {
+	return groupView{
+		ID: g.ID, RealmID: g.RealmID, ScopeID: g.ScopeID, ScopeName: scopeName,
+		ParentID: g.ParentID, Name: g.Name, Description: g.Description,
+		MemberCount: len(g.MemberIDs), CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt,
+	}
+}
 
 func (c *request) listGroups() (any, error) {
 	f := store.GroupFilter{RealmID: c.realm.ID, ScopeID: c.query.Get("scope_id"), Search: c.query.Get("q")}
@@ -21,14 +43,13 @@ func (c *request) listGroups() (any, error) {
 			return nil, err
 		}
 	}
-	groups, err := c.tx.ListGroups(c.ctx, f)
+	sortBy, sortDir, err := parseSort(c.query, "name", "asc", "name", "created_at", "member_count")
 	if err != nil {
 		return nil, err
 	}
-	type groupView struct {
-		id.Group
-		ScopeName   string `json:"scope_name,omitempty"`
-		MemberCount int    `json:"member_count"`
+	groups, err := c.tx.ListGroups(c.ctx, f)
+	if err != nil {
+		return nil, err
 	}
 	scopes := make(map[string]string, len(groups))
 	out := make([]groupView, 0, len(groups))
@@ -42,9 +63,29 @@ func (c *request) listGroups() (any, error) {
 			}
 			scopes[g.ScopeID] = scName
 		}
-		out = append(out, groupView{Group: g, ScopeName: scName, MemberCount: len(g.MemberIDs)})
+		out = append(out, toGroupView(g, scName))
 	}
-	return pagex.NewPage(out), nil
+	if c.query.Get("sort") != "" || c.query.Get("sort_by") != "" || c.query.Get("sort_dir") != "" {
+		slices.SortFunc(out, func(a, b groupView) int {
+			var cmp int
+			switch sortBy {
+			case "member_count":
+				cmp = a.MemberCount - b.MemberCount
+			case "created_at":
+				cmp = a.CreatedAt.Compare(b.CreatedAt)
+			default:
+				cmp = strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			}
+			if cmp == 0 {
+				cmp = strings.Compare(a.ID, b.ID)
+			}
+			if sortDir == "desc" {
+				return -cmp
+			}
+			return cmp
+		})
+	}
+	return slicePage(c, out), nil
 }
 
 type groupInput struct {
@@ -243,11 +284,18 @@ func (c *request) listGroupMembers() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	qLower := strings.ToLower(strings.TrimSpace(c.query.Get("q")))
 	out := make([]accountView, 0, len(ids))
 	for _, key := range ids {
 		a, err := c.tx.GetAccount(c.ctx, c.realm.ID, key)
 		if err != nil {
 			return nil, err
+		}
+		if qLower != "" {
+			hay := strings.ToLower(strings.Join([]string{a.ID, a.Email, a.Username, a.DisplayName}, " "))
+			if !strings.Contains(hay, qLower) {
+				continue
+			}
 		}
 		v, err := c.accountView(a)
 		if err != nil {
@@ -255,7 +303,7 @@ func (c *request) listGroupMembers() (any, error) {
 		}
 		out = append(out, v)
 	}
-	return pagex.NewPage(out), nil
+	return slicePage(c, out), nil
 }
 
 func (c *request) changeMembers() (any, error) {

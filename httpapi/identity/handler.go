@@ -119,6 +119,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		}))
 	}
 
+	h.mux.Handle("GET /auth/capabilities", http.HandlerFunc(h.handleCapabilities))
 	h.mux.Handle("POST /auth/login", http.HandlerFunc(h.handleLogin))
 	h.mux.Handle("POST /auth/register", http.HandlerFunc(h.handleRegister))
 	if cfg.Invitations != nil {
@@ -133,6 +134,8 @@ func NewHandler(cfg Config) (*Handler, error) {
 	h.mux.Handle("POST /auth/logout", csrf(session(h.handleLogout)))
 	h.mux.Handle("GET /auth/me", authn(http.HandlerFunc(h.handleMe)))
 	h.mux.Handle("GET /auth/sessions", session(h.handleListSessions))
+	h.mux.Handle("DELETE /auth/sessions", csrf(session(h.handleRevokeOtherSessions)))
+	h.mux.Handle("POST /auth/sessions/revoke-others", csrf(session(h.handleRevokeOtherSessions)))
 	h.mux.Handle("DELETE /auth/sessions/{id}", csrf(session(h.handleRevokeSession)))
 	h.mux.Handle("POST /auth/step-up", csrf(session(h.handleStepUp)))
 	h.mux.Handle("POST /auth/mfa/enroll", csrf(session(h.handleMFAEnroll)))
@@ -266,6 +269,38 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	_ = httpx.WriteJSON(w, http.StatusOK, pagex.NewPage(views))
 }
 
+func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
+	pwPolicy := domainid.DefaultPasswordPolicy()
+	if rm, err := h.auth.Realms().Get(r.Context(), h.realmID); err == nil {
+		if rm.AuthPolicy.PasswordPolicy.MinLength > 0 {
+			pwPolicy = rm.AuthPolicy.PasswordPolicy
+		}
+	}
+	type capabilitiesPayload struct {
+		AuthCapabilities
+		AvatarEnabled          bool                    `json:"avatar_enabled"`
+		AvatarCustomURLAllowed bool                    `json:"avatar_custom_url_allowed"`
+		PasswordPolicy         domainid.PasswordPolicy `json:"password_policy"`
+		TokenMaxTTLDays        int                     `json:"token_max_ttl_days"`
+	}
+	_ = httpx.WriteJSON(w, http.StatusOK, capabilitiesPayload{
+		AuthCapabilities:       h.caps,
+		AvatarEnabled:          h.caps.ProfileWriteEnabled,
+		AvatarCustomURLAllowed: h.profile != nil && len(h.profile.avatarHosts) > 0,
+		PasswordPolicy:         pwPolicy,
+		TokenMaxTTLDays:        365,
+	})
+}
+
+func (h *Handler) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
+	revoked, err := h.auth.RevokeOtherOwnSessions(r.Context())
+	if err != nil {
+		writeIAMError(w, err)
+		return
+	}
+	_ = httpx.WriteJSON(w, http.StatusOK, map[string]int{"revoked": revoked})
+}
+
 func (h *Handler) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	if err := h.auth.RevokeOwnCredential(r.Context(), domainid.AuthenticatedSession, r.PathValue("id")); err != nil {
 		writeIAMError(w, err)
@@ -352,13 +387,22 @@ func (h *Handler) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	p, _ := domainid.PrincipalFrom(r.Context())
 	var body struct {
-		Name        string   `json:"name"`
-		ScopeID     string   `json:"scope_id,omitempty"`
-		Permissions []string `json:"permissions,omitempty"`
+		Name          string   `json:"name"`
+		ScopeID       string   `json:"scope_id,omitempty"`
+		Permissions   []string `json:"permissions,omitempty"`
+		ExpiresInDays int      `json:"expires_in_days,omitempty"`
 	}
 	if err := httpx.DecodeJSON(w, r, 16<<10, &body, strictJSON); err != nil {
 		writeDecodeError(w, err)
 		return
+	}
+	if body.ExpiresInDays < 0 || body.ExpiresInDays > 365 {
+		writeIAMError(w, domain.ErrInvalid)
+		return
+	}
+	var ttl time.Duration
+	if body.ExpiresInDays > 0 {
+		ttl = time.Duration(body.ExpiresInDays) * 24 * time.Hour
 	}
 	raw, cred, err := h.auth.IssuePAT(r.Context(), domainid.TokenSpec{
 		RealmID:     p.RealmID,
@@ -366,6 +410,7 @@ func (h *Handler) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		Name:        body.Name,
 		ScopeID:     body.ScopeID,
 		Permissions: body.Permissions,
+		TTL:         ttl,
 	})
 	if err != nil {
 		writeIAMError(w, err)

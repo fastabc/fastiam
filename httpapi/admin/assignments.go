@@ -51,7 +51,7 @@ func (c *request) validateAssignment(a assignment) error {
 		}
 		base, ok := c.tx.(policy.SnapshotBaseVersionProvider)
 		if !c.write || !ok || base.PolicySnapshotBaseVersion() != want {
-			return domain.ErrConflict
+			return errPolicyVersionConflict
 		}
 	}
 	return nil
@@ -353,63 +353,6 @@ func (e *assignmentEnricher) wrapBinding(b authz.PolicyBinding, inheritedScope, 
 	}, nil
 }
 
-func (c *request) listBindings() (any, error) {
-	q := c.query
-	f := store.BindingFilter{RealmID: c.realm.ID, ScopeID: q.Get("scope_id"), SubjectType: authz.SubjectType(q.Get("subject_type")),
-		SubjectID: q.Get("subject_id"), RoleID: q.Get("role_id"), Limit: c.page.Limit, Offset: c.page.Offset}
-	if f.ScopeID != "" {
-		if err := c.at(f.ScopeID); err != nil {
-			return nil, err
-		}
-		if q.Get("include_ancestors") == "true" {
-			n, err := c.scope(f.ScopeID)
-			if err != nil {
-				return nil, err
-			}
-			ids := n.AncestorIDs()
-			f.ScopeIDs = ids[slices.Index(ids, c.realm.RootScopeID):]
-			f.ScopeID = ""
-		}
-	}
-	groups, err := c.inheritedGroups()
-	if err != nil {
-		return nil, err
-	}
-	enricher := newAssignmentEnricher(c)
-	if groups == nil && f.ScopeIDs == nil {
-		page, err := c.tx.PageBindings(c.ctx, f)
-		if err != nil {
-			return nil, err
-		}
-		out := pagex.Page[bindingView]{Total: page.Total, Items: make([]bindingView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
-		for _, b := range page.Items {
-			v, err := enricher.wrapBinding(b, false, false)
-			if err != nil {
-				return nil, err
-			}
-			out.Items = append(out.Items, v)
-		}
-		return out, nil
-	}
-	if groups != nil {
-		f.SubjectID = ""
-		f.SubjectType = ""
-	}
-	return filterPage(c, func(offset int) (pagex.Page[authz.PolicyBinding], error) {
-		f.Limit, f.Offset = 200, offset
-		return c.tx.PageBindings(c.ctx, f)
-	}, func(b authz.PolicyBinding) (bindingView, bool, error) {
-		parent := f.ScopeIDs != nil && b.ScopeID != q.Get("scope_id")
-		via := b.SubjectType == authz.SubjectTypeGroup && groups[b.SubjectID]
-		match := groups == nil || via || b.SubjectType == authz.SubjectTypeAccount && b.SubjectID == q.Get("subject_id")
-		if !match || (parent && !b.Inheritable) {
-			return bindingView{}, false, nil
-		}
-		v, err := enricher.wrapBinding(b, parent, via)
-		return v, true, err
-	})
-}
-
 type grantView struct {
 	authz.ResourceGrant
 	SubjectName      string `json:"subject_name,omitempty"`
@@ -436,49 +379,4 @@ func (e *assignmentEnricher) wrapGrant(g authz.ResourceGrant, inheritedSubject b
 		ScopeName:        scName,
 		InheritedSubject: inheritedSubject,
 	}, nil
-}
-
-func (c *request) listGrants() (any, error) {
-	q := c.query
-	f := store.GrantFilter{RealmID: c.realm.ID, ScopeID: q.Get("scope_id"), SubjectType: authz.SubjectType(q.Get("subject_type")),
-		SubjectID: q.Get("subject_id"), Limit: c.page.Limit, Offset: c.page.Offset}
-	if f.ScopeID != "" {
-		if err := c.at(f.ScopeID); err != nil {
-			return nil, err
-		}
-	}
-	groups, err := c.inheritedGroups()
-	if err != nil {
-		return nil, err
-	}
-	enricher := newAssignmentEnricher(c)
-	if groups == nil {
-		page, err := c.tx.PageGrants(c.ctx, f)
-		if err != nil {
-			return nil, err
-		}
-		out := pagex.Page[grantView]{Total: page.Total, Items: make([]grantView, 0, len(page.Items)), Limit: page.Limit, Offset: page.Offset}
-		for _, g := range page.Items {
-			v, err := enricher.wrapGrant(g, false)
-			if err != nil {
-				return nil, err
-			}
-			out.Items = append(out.Items, v)
-		}
-		return out, nil
-	}
-	f.SubjectID = ""
-	f.SubjectType = ""
-	return filterPage(c, func(offset int) (pagex.Page[authz.ResourceGrant], error) {
-		f.Limit, f.Offset = 200, offset
-		return c.tx.PageGrants(c.ctx, f)
-	}, func(g authz.ResourceGrant) (grantView, bool, error) {
-		via := g.SubjectType == authz.SubjectTypeGroup && groups[g.SubjectID]
-		match := via || g.SubjectType == authz.SubjectTypeAccount && g.SubjectID == q.Get("subject_id")
-		if !match {
-			return grantView{}, false, nil
-		}
-		v, err := enricher.wrapGrant(g, via)
-		return v, true, err
-	})
 }

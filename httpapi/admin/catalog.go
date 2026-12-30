@@ -33,7 +33,7 @@ func (h *Handler) Operations() []Operation {
 func (r route) describe(method, path string) Operation {
 	mutating := method != http.MethodGet && method != http.MethodHead
 	switch r.action {
-	case "previewBinding", "previewGrant", "dryRunRole", "explainPolicyDecision":
+	case "previewBinding", "previewGrant", "dryRunRole", "explainPolicyDecision", "testIdP":
 		mutating = false
 	}
 	return Operation{ID: r.action, Method: method, Path: path, Permission: r.permission, Mutating: mutating}

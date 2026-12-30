@@ -188,6 +188,7 @@ func (s *AuthService) Ephemeral() coord.EphemeralStore        { return s.ephemer
 func (s *AuthService) Limiter() coord.Limiter                 { return s.limiter }
 func (s *AuthService) TOTPIssuer() string                     { return s.totpIssuer }
 func (s *AuthService) SessionBinding() SessionBindingResolver { return s.sessionBinding }
+func (s *AuthService) OAuthClient() *oauth2.Client            { return s.oauthClient }
 
 // ListSessions returns active and historical sessions for an account within realmID.
 func (s *AuthService) ListSessions(ctx context.Context, realmID, accountID string) ([]domainid.Session, error) {

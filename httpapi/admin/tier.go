@@ -199,6 +199,8 @@ func (h *Handler) capabilitiesResponse() CapabilitiesResponse {
 			"auth_policy_write": enabled(f.AllowAuthPolicyWrite),
 			"simulator":         enabled(f.AllowSimulator),
 			"realms":            h.cfg.Mode == ModeMultiRealm,
+			"sessions":          true,
+			"audit":             true,
 		},
 	}
 }

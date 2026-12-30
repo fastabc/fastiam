@@ -1,7 +1,9 @@
 package admin
 
 import (
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
@@ -24,9 +26,29 @@ type roleInput struct {
 }
 
 type roleView struct {
-	authz.PolicyRole
-	Condition    string `json:"condition,omitempty"`
-	BindingCount int    `json:"binding_count"`
+	ID                string                  `json:"id"`
+	RealmID           string                  `json:"realm_id,omitempty"`
+	ScopeID           string                  `json:"scope_id"`
+	SystemRealmOnly   bool                    `json:"system_realm_only"`
+	AllowedScopeKinds []authz.ScopeKind       `json:"allowed_scope_kinds,omitempty"`
+	Name              string                  `json:"name"`
+	Description       string                  `json:"description,omitempty"`
+	BuiltIn           bool                    `json:"built_in"`
+	InheritsFrom      string                  `json:"inherits_from,omitempty"`
+	Rules             map[string]authz.Effect `json:"rules"`
+	Condition         string                  `json:"condition,omitempty"`
+	BindingCount      int                     `json:"binding_count"`
+	CreatedAt         time.Time               `json:"created_at"`
+	UpdatedAt         time.Time               `json:"updated_at"`
+}
+
+func makeRoleView(r authz.PolicyRole, bindingCount int) roleView {
+	return roleView{
+		ID: r.ID, RealmID: r.RealmID, ScopeID: r.ScopeID, SystemRealmOnly: r.SystemRealmOnly,
+		AllowedScopeKinds: r.AllowedScopeKinds, Name: r.Name, Description: r.Description,
+		BuiltIn: r.BuiltIn, InheritsFrom: r.InheritsFrom, Rules: r.Rules,
+		Condition: r.ConditionJSON, BindingCount: bindingCount, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
 }
 
 func (c *request) roleView(r authz.PolicyRole) (roleView, error) {
@@ -34,23 +56,73 @@ func (c *request) roleView(r authz.PolicyRole) (roleView, error) {
 	if err != nil {
 		return roleView{}, err
 	}
-	return roleView{PolicyRole: r, Condition: r.ConditionJSON, BindingCount: p.Total}, nil
+	return makeRoleView(r, p.Total), nil
 }
 
 func (c *request) listRoles() (any, error) {
-	roles, err := c.tx.ListRoles(c.ctx, store.RoleFilter{RealmID: c.realm.ID, IncludeShared: true, SystemRealmOnly: &c.realm.System})
+	qLower := strings.ToLower(strings.TrimSpace(c.query.Get("q")))
+	builtInFilter, err := parseBoolParam(c.query, "built_in")
 	if err != nil {
 		return nil, err
 	}
-	out := make([]roleView, 0, len(roles))
-	for _, r := range roles {
-		v, err := c.roleView(r)
+	scopeID := strings.TrimSpace(c.query.Get("scope_id"))
+	sortBy, sortDir, err := parseSort(c.query, "name", "asc", "name", "binding_count", "created_at")
+	if err != nil {
+		return nil, err
+	}
+	roles, err := c.tx.ListRoles(c.ctx, store.RoleFilter{RealmID: c.realm.ID, IncludeShared: true, ScopeID: scopeID, SystemRealmOnly: &c.realm.System})
+	if err != nil {
+		return nil, err
+	}
+	// Single-pass aggregation of binding counts across the realm eliminates N+1 PageBindings calls.
+	bindingCounts := make(map[string]int, len(roles))
+	for offset := 0; ; {
+		bp, err := c.tx.PageBindings(c.ctx, store.BindingFilter{RealmID: c.realm.ID, Limit: 200, Offset: offset})
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, v)
+		for _, b := range bp.Items {
+			bindingCounts[b.RoleID]++
+		}
+		offset += len(bp.Items)
+		if len(bp.Items) == 0 || offset >= bp.Total {
+			break
+		}
 	}
-	return pagex.NewPage(out), nil
+	out := make([]roleView, 0, len(roles))
+	for _, r := range roles {
+		if builtInFilter != nil && r.BuiltIn != *builtInFilter {
+			continue
+		}
+		if qLower != "" {
+			hay := strings.ToLower(strings.Join([]string{r.ID, r.Name, r.Description}, " "))
+			if !strings.Contains(hay, qLower) {
+				continue
+			}
+		}
+		out = append(out, makeRoleView(r, bindingCounts[r.ID]))
+	}
+	if c.query.Get("sort") != "" || c.query.Get("sort_by") != "" || c.query.Get("sort_dir") != "" {
+		slices.SortFunc(out, func(a, b roleView) int {
+			var cmp int
+			switch sortBy {
+			case "binding_count":
+				cmp = a.BindingCount - b.BindingCount
+			case "created_at":
+				cmp = a.CreatedAt.Compare(b.CreatedAt)
+			default:
+				cmp = strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			}
+			if cmp == 0 {
+				cmp = strings.Compare(a.ID, b.ID)
+			}
+			if sortDir == "desc" {
+				return -cmp
+			}
+			return cmp
+		})
+	}
+	return slicePage(c, out), nil
 }
 
 func (c *request) roleDraft(key string, in roleInput) (authz.PolicyRole, error) {
@@ -156,12 +228,46 @@ func (c *request) dryRunRole() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	enricher := newAssignmentEnricher(c)
+	type affectedAccountSample struct {
+		ID          string `json:"id"`
+		Email       string `json:"email"`
+		DisplayName string `json:"display_name"`
+	}
 	impacts := []map[string]string{}
 	accounts := map[string]bool{}
+	samples := []affectedAccountSample{}
 	for _, impact := range report.Impacts {
-		accounts[impact.AccountID] = true
+		accName, _, accEmail, err := enricher.subjectMeta(authz.SubjectTypeAccount, impact.AccountID)
+		if err != nil {
+			return nil, err
+		}
+		scName, err := enricher.scopeName(impact.ScopeID)
+		if err != nil {
+			return nil, err
+		}
+		if !accounts[impact.AccountID] {
+			accounts[impact.AccountID] = true
+			samples = append(samples, affectedAccountSample{ID: impact.AccountID, Email: accEmail, DisplayName: accName})
+		}
 		add := func(perm, before, after string) {
-			impacts = append(impacts, map[string]string{"account_id": impact.AccountID, "scope_id": impact.ScopeID, "permission": perm, "before": before, "after": after})
+			row := map[string]string{
+				"account_id": impact.AccountID,
+				"scope_id":   impact.ScopeID,
+				"permission": perm,
+				"before":     before,
+				"after":      after,
+			}
+			if accName != "" {
+				row["account_name"] = accName
+			}
+			if accEmail != "" {
+				row["account_email"] = accEmail
+			}
+			if scName != "" {
+				row["scope_name"] = scName
+			}
+			impacts = append(impacts, row)
 		}
 		for _, p := range impact.Gained {
 			add(p, "DENY", "ALLOW")
@@ -170,7 +276,14 @@ func (c *request) dryRunRole() (any, error) {
 			add(p, "ALLOW", "DENY")
 		}
 	}
-	return map[string]any{"impacts": impacts, "affected_accounts": len(accounts), "truncated": report.Truncated, "sampled_count": report.SampledCount}, nil
+	return map[string]any{
+		"impacts":                  impacts,
+		"affected_accounts":        len(accounts),
+		"affected_accounts_count":  len(accounts),
+		"sample_affected_accounts": samples,
+		"truncated":                report.Truncated,
+		"sampled_count":            report.SampledCount,
+	}, nil
 }
 
 func (c *request) listPermissionTree() (any, error) {
@@ -197,22 +310,20 @@ func (c *request) getEffectivePermissions() (any, error) {
 		return nil, err
 	}
 	perms := c.rt.Policy.Registry().List(c.realm.System)
-	reqs := make([]authz.PolicyRequest, len(perms))
-	for i, p := range perms {
-		reqs[i] = req
-		reqs[i].Permission = p.Code
-	}
-	allowed, err := c.rt.Policy.CheckManyOnSnapshot(c.ctx, c.tx, reqs)
+	report, err := c.rt.Policy.EffectiveAttributionOnSnapshot(c.ctx, c.tx, req, perms)
 	if err != nil {
 		return nil, err
 	}
-	out := []string{}
-	for i, ok := range allowed {
-		if ok {
-			out = append(out, perms[i].Code)
+	enricher := newAssignmentEnricher(c)
+	for i := range report.Entries {
+		for j := range report.Entries[i].Sources {
+			src := &report.Entries[i].Sources[j]
+			if sName, _, _, err := enricher.subjectMeta(src.SubjectType, src.SubjectID); err == nil && sName != "" {
+				src.SubjectName = sName
+			}
 		}
 	}
-	return map[string][]string{"permissions": out}, nil
+	return report, nil
 }
 
 func (c *request) explainPolicyDecision() (any, error) {
