@@ -1,5 +1,5 @@
 name: Set up reviewed FastRelease
-description: Install v0.2.0 with the official archive digest for this runner.
+description: Install v0.2.1 with the official archive digest for this runner.
 runs:
   using: composite
   steps:
@@ -8,16 +8,16 @@ runs:
       run: |
         set -euo pipefail
         case "$RUNNER_OS/$RUNNER_ARCH" in
-          Linux/X64)     digest=b1ee440ddb2d1240ba1721e59068438645a1c7ae885b007e946ed1a779e5eec9 ;;
-          macOS/ARM64)   digest=e2a9d1ad5382f3ee3347cb00f56c516e5a21b0348407033c3b5b3003a8debd26 ;;
-          macOS/X64)     digest=a107cc61cbaa006ee7453e97444e05b37c3eb926fa50531a38673660a22403cc ;;
-          Windows/X64)   digest=fcbcfe4e1c114b26409df2d0506e2e1c1d8ea7ec62a11d56a17874cfb332a6ef ;;
+          Linux/X64)     digest=14311dd6c04769b8d31e72bfb72208cabd30d2fa862327b4fd9458a6ca4dc68f ;;
+          macOS/ARM64)   digest=31e916f5de5fdb96e2af15864ad3f23dd9dc66990f3044fb5e0b5766d5258a91 ;;
+          macOS/X64)     digest=4da2f376f5cd5804122b53ccbc782b8b65ac234d7b7c92626165818c5efa27ad ;;
+          Windows/X64)   digest=417e253d1856f3f8f2ca674b81b766432597a7fb239cdacd4909efdb5f4267ed ;;
           *) echo "unreviewed FastRelease platform: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
         esac
         echo "sha256=$digest" >> "$GITHUB_OUTPUT"
-    - uses: fastabc/fastrelease@b7e9553648b8016e5998346945fa1141095b8cdd # v0.2.0
+    - uses: fastabc/fastrelease@c72e642f644891292cf5c7374e8e735837c72e74 # v0.2.1
       with:
-        version: v0.2.0
+        version: v0.2.1
         sha256: ${{ steps.archive.outputs.sha256 }}
     - shell: bash
-      run: test "$("$FASTRELEASE" version)" = v0.2.0
+      run: test "$("$FASTRELEASE" version)" = v0.2.1

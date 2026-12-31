@@ -1,7 +1,7 @@
 # FastIAM v0.4.0 发版
 
 本批次八个 SDK 统一目标 v0.4.0、最低 Go 1.26.0，上游 FastKit v0.4.0
-已发布。三个内部集成测试模块不打 tag。使用 FastRelease v0.2.0，
+已发布。三个内部集成测试模块不打 tag。使用 FastRelease v0.2.1，
 以[发布策略](../tools/release-policy.json)和[维护命令](../tools/README.md)为准。
 候选验收不代表公开发布。
 

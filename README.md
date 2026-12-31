@@ -267,7 +267,7 @@ includes credential kind and optional human-session MFA status.
 
 ```sh
 make test-native check GO=/path/to/go1.27.5
-# Read-only FastRelease v0.2.0 source rehearsal (uses the network; no tags or publication)
+# Read-only FastRelease v0.2.1 source rehearsal (uses the network; no tags or publication)
 make release-check GO=/path/to/go1.26.0
 ```
 

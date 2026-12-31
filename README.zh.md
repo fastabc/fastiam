@@ -241,7 +241,7 @@ SQL 适配器也支持 MariaDB、TiDB 方言，实际部署仍需对应环境验
 
 ```sh
 make test-native check GO=/path/to/go1.27.5
-# 通过 FastRelease v0.2.0 做联网只读源码演练（不创建标签或发布）
+# 通过 FastRelease v0.2.1 做联网只读源码演练（不创建标签或发布）
 make release-check GO=/path/to/go1.26.0
 ```
 

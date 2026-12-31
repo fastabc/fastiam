@@ -1,6 +1,6 @@
 # FastIAM release policy and maintenance tools
 
-Use FastRelease **v0.2.0**, Python 3, Go 1.26.0 (minimum) and Go 1.27.5
+Use FastRelease **v0.2.1**, Python 3, Go 1.26.0 (minimum) and Go 1.27.5
 (full native suite). Run from the repository root; set `FASTRELEASE` to an
 absolute verified binary if it is not on PATH. The [CI installer](../.github/actions/setup-fastrelease/action.yml)
 pins the official Action commit and archive SHA-256 **per runner OS/CPU**.

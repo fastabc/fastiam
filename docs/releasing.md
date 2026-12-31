@@ -2,7 +2,7 @@
 
 All eight publishable SDKs target v0.4.0 and Go 1.26.0. FastKit v0.4.0
 is a published upstream. The three internal integration-test modules are
-never tagged. Use FastRelease v0.2.0 and the committed [release policy](../tools/release-policy.json),
+never tagged. Use FastRelease v0.2.1 and the committed [release policy](../tools/release-policy.json),
 with [maintenance commands](../tools/README.md). A candidate is not a public release.
 
 ## Qualify the candidate
