@@ -1,7 +1,7 @@
 # FastIAM v0.4.0 发版
 
 本批次八个 SDK 统一目标 v0.4.0、最低 Go 1.26.0，上游 FastKit v0.4.0
-已发布。三个内部集成测试模块不打 tag。使用 FastRelease v0.1.5，
+已发布。三个内部集成测试模块不打 tag。使用 FastRelease v0.2.0，
 以[发布策略](../tools/release-policy.json)和[维护命令](../tools/README.md)为准。
 候选验收不代表公开发布。
 
@@ -17,14 +17,11 @@ SQLite/bbolt 使用临时数据，gRPC 使用本地真实 mTLS。
 make test-native check tools-check GO=/path/to/go1.27.5
 make test-native MATCH_GO=1 GO=/path/to/go1.26.0
 make fastrelease-check fastrelease-plan fastrelease-status fastrelease-stage-check
+make fastrelease-docs fastrelease-notes fastrelease-imports fastrelease-closure
 make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_API_GO=/path/to/go1.27.5
-evidence_dir="$(mktemp -d)"
-trap 'rm -rf "$evidence_dir"' EXIT
-export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
-go_bin=/path/to/go1.26.0
-report="$(make -s fastrelease-prefetch GO="$go_bin" VERSION=v0.4.0)"
-digest="$(printf '%s' "$report" | jq -er '.evidence_sha256')"
-make fastrelease-candidate GO="$go_bin" VERSION=v0.4.0 FASTRELEASE_EVIDENCE_SHA256="$digest"
+# 源码演练不等同于发布。正式分阶段候选需要指定版本及当前目标。
+make fastrelease-source GO=/path/to/go1.26.0
+make fastrelease-staged VERSION=vX.Y.Z RELEASE_TARGET=pdp/grpcpdp GO=/path/to/go1.26.0
 ```
 
 根依赖只允许 FastKit；GORM 不含实际 SQL 驱动。SQL 使用 Schema v1，

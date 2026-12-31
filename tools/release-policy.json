@@ -50,5 +50,118 @@
       "gorm.io/driver/sqlite",
       "modernc.org/sqlite"
     ]
+  },
+  "docs": {
+    "include": [
+      "."
+    ],
+    "exclude": {
+      "docs/plans/archive/": "Archived planning records"
+    },
+    "changelog": "CHANGELOG.md",
+    "github": "https://github.com/fastabc/fastiam",
+    "version_refs": [
+      {
+        "path": "README.md",
+        "modules": [
+          "github.com/fastabc/fastiam"
+        ]
+      },
+      {
+        "path": "README.zh.md",
+        "modules": [
+          "github.com/fastabc/fastiam"
+        ]
+      }
+    ]
+  },
+  "quality": {
+    "profiles": {
+      "root": {
+        "module": ".",
+        "packages": [
+          "./..."
+        ],
+        "goos": "linux",
+        "goarch": "amd64",
+        "cgo": false,
+        "tests": true,
+        "allow_package_prefixes": [
+          "github.com/fastabc/fastiam",
+          "github.com/fastabc/fastkit"
+        ],
+        "allow_modules": [
+          "github.com/fastabc/fastiam",
+          "github.com/fastabc/fastkit"
+        ]
+      }
+    },
+    "required_tests": {
+      "contracts": [
+        "github.com/fastabc/fastiam/httpapi/identity:TestMeResponseContract",
+        "github.com/fastabc/fastiam/httpapi/identity:TestIdentityResponseSchemasMatchWireFields",
+        "github.com/fastabc/fastiam/httpapi/identity:TestAdminBFFPolicyVocabulary",
+        "github.com/fastabc/fastiam/httpapi/admin:TestAdminOpenAPIRegistry",
+        "github.com/fastabc/fastiam/httpapi/admin:TestAdminMountsAndCredentialBoundaries",
+        "github.com/fastabc/fastiam/httpapi/admin:TestAdminRealmRoutingAndCommitEvents",
+        "github.com/fastabc/fastiam/httpapi/admin:TestOperationsNativeSecretRotation",
+        "github.com/fastabc/fastiam/httpapi/admin:TestOperationsLastSystemAdminGuard",
+        "github.com/fastabc/fastiam/httpapi/admin:TestOperationsSeparationOfAccountAndRoleAdministration",
+        "github.com/fastabc/fastiam/httpapi/identity:TestCookieOnlySelfServiceHTTP",
+        "github.com/fastabc/fastiam/httpapi/identity:TestAdminInviteToCookieOnlyIdentity",
+        "github.com/fastabc/fastiam/httpapi/identity:TestInviteOnlyRegistrationChecksAuthorityAtRedemption",
+        "github.com/fastabc/fastiam/httpapi/admin:TestAdminPageContracts",
+        "github.com/fastabc/fastiam/httpapi/identity:TestSelfSessionProjection",
+        "github.com/fastabc/fastiam/httpapi/admin:TestLoginEventPageEnrichment",
+        "github.com/fastabc/fastiam/httpapi/admin:TestAdminTiersAndCapabilities",
+        "github.com/fastabc/fastiam/httpapi/admin:TestSecurityFiltersAndFacets"
+      ],
+      "redis": [
+        "github.com/fastabc/fastiam/coord/redis:TestRedisCoordinatorLiveConformance",
+        "github.com/fastabc/fastiam/coord/redis:TestRedisCoordinatorLiveConformance/EphemeralSingleUseAndValidation",
+        "github.com/fastabc/fastiam/coord/redis:TestRedisCoordinatorLiveConformance/LimiterAtomicAndConfigReset",
+        "github.com/fastabc/fastiam/coord/redis:TestRedisCoordinatorLiveConformance/RevisionsMonotonicAndSpecialChannels",
+        "github.com/fastabc/fastiam/coord/redis:TestRedisCoordinatorLiveConformance/CloseRejectsFurtherOps"
+      ],
+      "sql": [
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/EngineIdentity",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/MigrationsAndPrefixIsolation",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/ConcurrentPolicyUpdates",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/ConsistentSnapshot",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/DefaultPrefix/PolicyRevocation",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/DefaultPrefix/ParityMatrix",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/DefaultPrefix/ExpiredUsage",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/DefaultPrefix/NestedPolicyRollback",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/DefaultPrefix/RealmsAndTxRollback",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/DefaultPrefix/PolicyVersionAndFence",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/CustomPrefix/PolicyRevocation",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/CustomPrefix/ParityMatrix",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/CustomPrefix/ExpiredUsage",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/CustomPrefix/NestedPolicyRollback",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/CustomPrefix/RealmsAndTxRollback",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestPostgresStore/CustomPrefix/PolicyVersionAndFence",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/EngineIdentity",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/MigrationsAndPrefixIsolation",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/ConcurrentPolicyUpdates",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/ConsistentSnapshot",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/DefaultPrefix/PolicyRevocation",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/DefaultPrefix/ParityMatrix",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/DefaultPrefix/ExpiredUsage",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/DefaultPrefix/NestedPolicyRollback",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/DefaultPrefix/RealmsAndTxRollback",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/DefaultPrefix/PolicyVersionAndFence",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/CustomPrefix/PolicyRevocation",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/CustomPrefix/ParityMatrix",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/CustomPrefix/ExpiredUsage",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/CustomPrefix/NestedPolicyRollback",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/CustomPrefix/RealmsAndTxRollback",
+        "github.com/fastabc/fastiam/store/gorm/internal/integrationtest:TestMySQLStore/CustomPrefix/PolicyVersionAndFence"
+      ],
+      "grpc": [
+        "github.com/fastabc/fastiam/pdp/grpcpdp:TestGRPCStoreAuthorityOwnerIDAndOrphanAttributes"
+      ]
+    }
   }
 }

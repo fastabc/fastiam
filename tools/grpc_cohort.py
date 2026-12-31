@@ -9,10 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-if __package__:
-    from .assert_tests import assert_tests
-else:
-    from assert_tests import assert_tests
+from pathlib import Path
 
 ROOT = "github.com/fastabc/fastiam"
 DIR = "pdp/grpcpdp"
@@ -27,7 +24,11 @@ def execute(go, cwd, env, modflags=()):
     if result.returncode:
         sys.stderr.buffer.write(result.stdout)
         raise subprocess.CalledProcessError(result.returncode, args)
-    assert_tests(result.stdout.splitlines(), [TEST])
+    # Read the policy from the CI/control checkout, not the downloaded SDK's cache.
+    subprocess.run([env.get("FASTRELEASE", "fastrelease"), "assert-tests",
+                    "--repo", str(Path(__file__).resolve().parents[1]),
+                    "--policy-path", "tools/release-policy.json", "--profile", "grpc", "--input", "-"],
+                   input=result.stdout, env=env, check=True)
     print("verified gRPC cohort: " + TEST, file=sys.stderr)
 
 

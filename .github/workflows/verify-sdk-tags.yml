@@ -57,10 +57,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
-        with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - uses: ./.github/actions/setup-fastrelease
       - name: Check tags, remote readback, and discover Go floors
         id: inspect
         env:
@@ -94,16 +91,15 @@ jobs:
             "$FASTRELEASE" status --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" --version "$SDK_VERSION" "${target_args[@]}" --remote-readback
           fi
 
-          # Group verified targets by the exact Go floor declared at each target's tagged commit.
-          pairs="$(
-            while IFS=$'\t' read -r dir commit; do
-              floor="$("$FASTRELEASE" modules --repo . --ref "$commit" --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
-                | jq -er --arg dir "$dir" '.modules[] | select(.dir == $dir) | .go')"
-              jq -nc --arg go "$floor" --arg dir "$dir" '{go: $go, dir: $dir}'
-            done < <(jq -r '. as $r | .checked[] | select(.dir as $d | ($r.targets | index($d)) != null) | "\(.dir)\t\(.commit)"' <<<"$check_report")
-          )"
-          matrix="$(jq -sc '{include: (group_by(.go) | map({go: .[0].go, targets: (map(.dir) | join(" "))}))}' <<<"$pairs")"
-          jq -e '.include | length > 0' <<<"$matrix" > /dev/null
+          # The checked tag/version determines selection. Every SDK gets its own tag's floor.
+          version="${SDK_VERSION:-${GITHUB_REF_NAME##*/}}"
+          mapfile -t dirs < <(jq -er '.targets[]' <<<"$check_report")
+          (( ${#dirs[@]} > 0 ))
+          args=()
+          for dir in "${dirs[@]}"; do args+=(--target "$dir"); done
+          inventory="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
+            --format github-matrix --published --role sdk --version "$version" "${args[@]}")"
+          matrix="$(jq -ce '{include: [.sdk_groups[] | {go, targets: (.targets | join(" "))}]} | select(.include | length > 0)' <<<"$inventory")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "policy-ref=$policy_ref" >> "$GITHUB_OUTPUT"
 
@@ -126,10 +122,7 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache: false
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
-        with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - uses: ./.github/actions/setup-fastrelease
       - name: Verify published consumer closure
         env:
           SDK_VERSION: ${{ inputs.version }}
@@ -141,35 +134,13 @@ jobs:
           if [[ -n "$POLICY_REF" ]]; then
             policy_ref_args=(--policy-ref "$POLICY_REF")
           fi
-          # The independent verifier consumes external artifacts from the Go
-          # cache, even with --network for the published module itself.
-          # Explicitly warm each selected target at its immutable tag; the
-          # public Go proxy and SumDB validate the external dependency closure.
-          # Never enable an Actions cache or copy synthetic candidate sums.
-          export GOPROXY=https://proxy.golang.org
-          export GOSUMDB=sum.golang.org GOPRIVATE='' GONOPROXY=none GONOSUMDB=''
+          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOPRIVATE='' GONOPROXY=none GONOSUMDB=''
           read -r -a dirs <<<"$TARGETS"
           target_args=()
-          for dir in "${dirs[@]}"; do
-            target_args+=(--target "$dir")
-            if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-              tag="$GITHUB_REF_NAME"
-            elif [[ "$dir" == "." ]]; then
-              tag="$SDK_VERSION"
-            else
-              tag="$dir/$SDK_VERSION"
-            fi
-            git rev-parse --verify "refs/tags/$tag^{commit}" >/dev/null
-            "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
-              --ref "refs/tags/$tag" --target "$dir" --network --go "$(command -v go)"
-          done
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            "$FASTRELEASE" verify --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
-              --tag "$GITHUB_REF_NAME" --published --network --trust-fixtures --go "$(command -v go)"
-          else
-            "$FASTRELEASE" verify --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
-              --version "$SDK_VERSION" "${target_args[@]}" --published --network --trust-fixtures --go "$(command -v go)"
-          fi
+          for dir in "${dirs[@]}"; do target_args+=(--target "$dir"); done
+          "$FASTRELEASE" qualify --repo . --policy-path tools/release-policy.json "${policy_ref_args[@]}" \
+            --published --version "${SDK_VERSION:-${GITHUB_REF_NAME##*/}}" "${target_args[@]}" \
+            --network --trust-fixtures --go "$(command -v go)" --timeout 25m
           # Check the actual released gRPC SDK zip, not the checked-out worktree.
           for dir in "${dirs[@]}"; do
             if [[ "$dir" == pdp/grpcpdp ]]; then
@@ -211,10 +182,7 @@ jobs:
         with:
           go-version: '1.27.5'
           cache: false
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
-        with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - uses: ./.github/actions/setup-fastrelease
       - name: Check all SDKs against the complete published baseline
         env:
           CANDIDATE: ${{ inputs.api_candidate }}

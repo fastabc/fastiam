@@ -34,8 +34,13 @@ class GRPCCohortTests(unittest.TestCase):
 
     def test_missing_named_test_fails_even_on_zero_exit(self):
         passed_package = b'{"Action":"pass","Package":"p"}\n'
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, passed_package)), self.assertRaises(ValueError):
-            gate.execute("go", ".", {})
+        rejection = subprocess.CalledProcessError(1, "assert-tests")
+        with patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess([], 0, passed_package), rejection]) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.execute("go", ".", {})
+            check = run.call_args
+            self.assertEqual(check.args[0][-4:], ["--profile", "grpc", "--input", "-"])
+            self.assertEqual(check.kwargs["input"], passed_package)
 
     def test_archive_verified_before_test(self):
         with patch.object(subprocess, "check_output", return_value=b'{}'), patch.object(gate, "check_pins") as pins:

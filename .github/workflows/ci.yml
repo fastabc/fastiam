@@ -36,19 +36,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
-        with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - uses: ./.github/actions/setup-fastrelease
       - name: Discover SDK Go floors
         id: inventory
         run: |
           set -euo pipefail
-          inventory="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json)"
-          sdk_floors="$(jq -c '[.modules[] | select(.role == "sdk") | .go] | unique' <<<"$inventory")"
+          inventory="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json --format github-matrix)"
+          sdk_floors="$(jq -c '.sdk_floors' <<<"$inventory")"
           echo "sdk-floors=$sdk_floors" >> "$GITHUB_OUTPUT"
           # Include test-only module floors, plus the toolchain for the full suite.
-          native_go="$(jq -c '[.modules[].go, "1.27.5"] | unique' <<<"$inventory")"
+          native_go="$(jq -c '(.minimum_floors + ["1.27.5"]) | unique' <<<"$inventory")"
           echo "native-go=$native_go" >> "$GITHUB_OUTPUT"
 
   # check, plan and status read the frozen commit and need no Go toolchain.
@@ -61,14 +58,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
-        with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - uses: ./.github/actions/setup-fastrelease
       - name: Run fastrelease check, plan, and status preview
         run: |
           set -euo pipefail
-          make fastrelease-check fastrelease-plan fastrelease-status
+          make fastrelease-check fastrelease-plan fastrelease-status FASTRELEASE_VERSION=auto
+          make fastrelease-docs fastrelease-notes fastrelease-imports
 
   checks:
     name: Checks (contracts, imports, tidy, docs, tools)
@@ -82,8 +77,9 @@ jobs:
         with:
           go-version: '1.27.5'
           cache-dependency-path: '**/go.sum'
+      - uses: ./.github/actions/setup-fastrelease
       - name: Run repository, contract, tidy, docs, and tool tests
-        run: make check
+        run: make check fastrelease-closure
       - name: Install workflow checker
         run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Run Python syntax and workflow lint checks
@@ -107,6 +103,7 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: '**/go.sum'
+      - uses: ./.github/actions/setup-fastrelease
       - name: Locate MinGW GCC for Windows race detector
         if: runner.os == 'Windows'
         shell: pwsh
@@ -160,6 +157,7 @@ jobs:
         with:
           go-version-file: coord/redis/go.mod
           cache-dependency-path: coord/redis/go.sum
+      - uses: ./.github/actions/setup-fastrelease
       - name: Require live Redis coordinator conformance suite
         env:
           FASTIAM_REDIS_ADDR: '127.0.0.1:6379'
@@ -168,11 +166,7 @@ jobs:
           : "${FASTIAM_REDIS_ADDR:?required}"
           log="$RUNNER_TEMP/fastiam-redis.json"
           python3 -B tools/source_go.py coord/redis test -race -count=1 -json -run '^TestRedisCoordinatorLiveConformance$' ./... > "$log" || { cat "$log" >&2; exit 1; }
-          python3 -B tools/assert_tests.py "$log" TestRedisCoordinatorLiveConformance \
-            TestRedisCoordinatorLiveConformance/EphemeralSingleUseAndValidation \
-            TestRedisCoordinatorLiveConformance/LimiterAtomicAndConfigReset \
-            TestRedisCoordinatorLiveConformance/RevisionsMonotonicAndSpecialChannels \
-            TestRedisCoordinatorLiveConformance/CloseRejectsFurtherOps
+          "$FASTRELEASE" assert-tests --policy-path tools/release-policy.json --profile redis --input "$log"
       - uses: actions/setup-go@v7
         with:
           go-version-file: store/gorm/internal/integrationtest/go.mod
@@ -187,18 +181,11 @@ jobs:
           : "${FASTIAM_MYSQL_DSN:?required}"
           log="$RUNNER_TEMP/fastiam-sql.json"
           python3 -B tools/source_go.py store/gorm/internal/integrationtest test -race -count=1 -json -run '^Test(Postgres|MySQL)Store$' ./... > "$log" || { cat "$log" >&2; exit 1; }
-          required=()
-          for backend in TestPostgresStore TestMySQLStore; do
-            required+=("$backend" "$backend/EngineIdentity" "$backend/MigrationsAndPrefixIsolation" "$backend/ConcurrentPolicyUpdates" "$backend/ConsistentSnapshot")
-            for prefix in DefaultPrefix CustomPrefix; do
-              required+=("$backend/$prefix/PolicyRevocation" "$backend/$prefix/ParityMatrix" "$backend/$prefix/ExpiredUsage" "$backend/$prefix/NestedPolicyRollback" "$backend/$prefix/RealmsAndTxRollback" "$backend/$prefix/PolicyVersionAndFence")
-            done
-          done
-          python3 -B tools/assert_tests.py "$log" "${required[@]}"
+          "$FASTRELEASE" assert-tests --policy-path tools/release-policy.json --profile sql --input "$log"
 
   # Qualify isolated SDK candidates once per declared SDK Go floor.
   fastrelease:
-    name: fastrelease candidate / go ${{ matrix.go }}
+    name: fastrelease source / go ${{ matrix.go }}
     needs: modules
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -215,25 +202,12 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: '**/go.sum'
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
-        with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
-      - name: Prefetch external cache and run fastrelease candidate
+      - uses: ./.github/actions/setup-fastrelease
+      - name: Rehearse frozen source (not a formal candidate or published verification)
         run: |
           set -euo pipefail
-          umask 077
-          evidence_dir="$(mktemp -d "$RUNNER_TEMP/fastrelease-sdk.XXXXXXXX")"
-          trap 'rm -rf -- "$evidence_dir"' EXIT
-          export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
-          go_bin="$(command -v go)"
-          make fastrelease-stage-check GO="$go_bin"
-          report="$(make -s fastrelease-prefetch GO="$go_bin")"
-          printf '%s\n' "$report"
-          digest="$(jq -er '.evidence_sha256' <<<"$report")"
-          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-          printf '%s  %s\n' "$digest" "$FASTRELEASE_EVIDENCE" | sha256sum --check --status
-          GOPROXY=off make fastrelease-candidate FASTRELEASE_EVIDENCE_SHA256="$digest" GO="$go_bin"
+          make fastrelease-stage-check GO="$(command -v go)"
+          make fastrelease-source GO="$(command -v go)"
 
   api-check:
     name: api-check
@@ -248,9 +222,6 @@ jobs:
         with:
           go-version: '1.27.5'
           cache-dependency-path: '**/go.sum'
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
-        with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - uses: ./.github/actions/setup-fastrelease
       - name: Check released API compatibility
         run: make fastrelease-api-check API_PREFETCH=1

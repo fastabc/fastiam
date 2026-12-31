@@ -2,7 +2,7 @@
 
 All eight publishable SDKs target v0.4.0 and Go 1.26.0. FastKit v0.4.0
 is a published upstream. The three internal integration-test modules are
-never tagged. Use FastRelease v0.1.5 and the committed [release policy](../tools/release-policy.json),
+never tagged. Use FastRelease v0.2.0 and the committed [release policy](../tools/release-policy.json),
 with [maintenance commands](../tools/README.md). A candidate is not a public release.
 
 ## Qualify the candidate
@@ -20,20 +20,16 @@ The gRPC cohort test exercises real mTLS on loopback.
 make test-native check tools-check GO=/path/to/go1.27.5
 make test-native MATCH_GO=1 GO=/path/to/go1.26.0
 make fastrelease-check fastrelease-plan fastrelease-status fastrelease-stage-check
+make fastrelease-docs fastrelease-notes fastrelease-imports fastrelease-closure
 make fastrelease-api-check API_PREFETCH=1 FASTRELEASE_API_GO=/path/to/go1.27.5
 ```
 
-On the exact signed candidate, check every independent SDK at Go 1.26.0
-using authenticated evidence in a private temporary directory:
+FastRelease binds prefetch to the exact consumer trial in a private temporary directory. Run the formal trial on the signed candidate, after its upstream tags are available:
 
 ```sh
-evidence_dir="$(mktemp -d)"
-trap 'rm -rf "$evidence_dir"' EXIT
-export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
-go_bin=/path/to/go1.26.0
-report="$(make -s fastrelease-prefetch GO="$go_bin" VERSION=v0.4.0)"
-digest="$(printf '%s' "$report" | jq -er '.evidence_sha256')"
-make fastrelease-candidate GO="$go_bin" VERSION=v0.4.0 FASTRELEASE_EVIDENCE_SHA256="$digest"
+# Branch/PR rehearsal only. A formal staged trial uses an explicit NEW version and target.
+make fastrelease-source GO=/path/to/go1.26.0
+make fastrelease-staged VERSION=vX.Y.Z RELEASE_TARGET=pdp/grpcpdp GO=/path/to/go1.26.0
 ```
 
 Root requires only FastKit. Keep SQL drivers outside GORM SDK and preserve the

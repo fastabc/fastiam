@@ -2,8 +2,8 @@
 .PHONY: help check check-zero-deps check-no-reverse-deps check-imports check-contracts \
 	docs-check tools-check tidy-check fmt-check release-check \
 	vet-all test-root test-submodules test-minimum test-source test-native test-all tidy test-tools module-matrix \
-	fastrelease-check fastrelease-plan fastrelease-status fastrelease-prefetch \
-	fastrelease-candidate fastrelease-verify fastrelease-api-check fastrelease-stage-check
+	fastrelease-check fastrelease-plan fastrelease-status \
+	fastrelease-verify fastrelease-api-check fastrelease-stage-check
 
 GO ?= go
 PYTHON ?= python3
@@ -15,21 +15,23 @@ FASTRELEASE ?= fastrelease
 FASTRELEASE_POLICY_PATH ?= tools/release-policy.json
 FASTRELEASE_POLICY_REF ?=
 FASTRELEASE_VERSION ?= $(VERSION)
-FASTRELEASE_BASE ?=
-FASTRELEASE_API_VERSION ?= $(VERSION)
-# Compare the named candidate with the previous complete published cohort.
-FASTRELEASE_BASE_VERSION ?= $(if $(filter v0.3.7,$(FASTRELEASE_API_VERSION)),v0.3.5,v0.3.7)
+FASTRELEASE_API_VERSION ?= $(if $(filter command line,$(origin VERSION)),$(VERSION),next-patch)
+# Compare current work with the complete released v0.4.0 cohort.
+FASTRELEASE_BASE_VERSION ?= $(if $(filter v0.3.7,$(FASTRELEASE_API_VERSION)),v0.3.5,$(if $(filter v0.4.0,$(FASTRELEASE_API_VERSION)),v0.3.7,v0.4.0))
 FASTRELEASE_API_GO ?= $(GO)
 FASTRELEASE_APIDIFF ?=
-FASTRELEASE_EVIDENCE ?=
-FASTRELEASE_EVIDENCE_SHA256 ?=
 API_PREFETCH ?= 0
 API_SKIP_PIN_ONLY ?= 0
 API_JOBS ?= 0
 GOENV = GOWORK=off GOPRIVATE="$(GOPRIVATE)" GOPROXY="$(GOPROXY)" GOTOOLCHAIN=local
 GORUN = $(GOENV) "$(GO)"
 MODULE_CHECKS = $(GOENV) "$(PYTHON)" -B tools/module_checks.py --go "$(GO)" --version "$(VERSION)"
-ASSERT_TESTS = PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B tools/assert_tests.py
+FASTRELEASE_REF ?= HEAD
+FR = "$(FASTRELEASE)"
+FR_POLICY = --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)"
+FR_SELECT = $(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--match-go)
+FR_TRIAL = --network --trust-fixtures --go "$(GO)" --timeout 25m
+export FASTRELEASE
 SUBMODULES := $(sort $(patsubst %/go.mod,%,$(wildcard */go.mod */*/go.mod */*/*/go.mod */*/*/*/go.mod)))
 
 help:
@@ -61,11 +63,7 @@ check-contracts:
 	$(PYTHON) -m json.tool api/openapi/v1/admin.json > /dev/null
 	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
 	$(GORUN) test -mod=readonly -race -count=1 -json ./httpapi/identity ./httpapi/admin > "$$log" || { cat "$$log" >&2; exit 1; }; \
-	$(ASSERT_TESTS) "$$log" TestMeResponseContract TestIdentityResponseSchemasMatchWireFields TestAdminBFFPolicyVocabulary TestAdminOpenAPIRegistry TestAdminMountsAndCredentialBoundaries TestAdminRealmRoutingAndCommitEvents \
-		TestOperationsNativeSecretRotation TestOperationsLastSystemAdminGuard TestOperationsSeparationOfAccountAndRoleAdministration \
-		TestCookieOnlySelfServiceHTTP TestAdminInviteToCookieOnlyIdentity TestInviteOnlyRegistrationChecksAuthorityAtRedemption \
-		TestAdminPageContracts TestSelfSessionProjection TestLoginEventPageEnrichment \
-		TestAdminTiersAndCapabilities TestSecurityFiltersAndFacets
+	$(FR) assert-tests $(FR_POLICY) --profile contracts --input "$$log"
 
 docs-check:
 	PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B tools/doc_links.py
@@ -85,7 +83,7 @@ fmt-check:
 check: check-zero-deps check-no-reverse-deps check-imports check-contracts tidy-check fmt-check docs-check test-tools
 
 # Read-only release gates via fastrelease (reads committed policy via --policy-path).
-release-check: check-zero-deps check-no-reverse-deps check-imports fastrelease-check fastrelease-candidate
+release-check: check-zero-deps check-no-reverse-deps fastrelease-imports fastrelease-closure fastrelease-check fastrelease-source
 
 fastrelease-check:
 	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
@@ -103,27 +101,33 @@ fastrelease-status:
 		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
 		--version "$(FASTRELEASE_VERSION)" $(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)")
 
-fastrelease-prefetch:
-	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" prefetch --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
-		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
-		$(if $(FASTRELEASE_EVIDENCE),--version "$(FASTRELEASE_VERSION)" --evidence-out "$(FASTRELEASE_EVIDENCE)") \
-		$(if $(FASTRELEASE_BASE),--base "$(FASTRELEASE_BASE)") \
-		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--match-go) --network --go "$(GO)"
+# Worktree checks remain for unstaged files; frozen gates bind the committed policy and tree.
+.PHONY: fastrelease-source fastrelease-staged fastrelease-docs fastrelease-notes fastrelease-imports fastrelease-closure fastrelease-ci-evidence
+fastrelease-source:
+	@$(FR) qualify $(FR_POLICY) --ref "$(FASTRELEASE_REF)" --source-mode --version auto $(FR_SELECT) $(FR_TRIAL)
 
-fastrelease-candidate:
-	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" candidate --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
-		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
-		--version "$(FASTRELEASE_VERSION)" \
-		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--match-go) \
-		$(if $(FASTRELEASE_EVIDENCE),--evidence "$(FASTRELEASE_EVIDENCE)" --evidence-sha256 "$(FASTRELEASE_EVIDENCE_SHA256)") \
-		--trust-fixtures --go "$(GO)"
+fastrelease-staged:
+	@$(FR) qualify $(FR_POLICY) --ref "$(FASTRELEASE_REF)" --staged --version "$(VERSION)" $(FR_SELECT) $(FR_TRIAL)
 
 fastrelease-verify:
-	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" verify --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
-		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
-		--version "$(VERSION)" \
-		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)",--match-go) \
-		--published --network --trust-fixtures --go "$(GO)"
+	@$(FR) qualify $(FR_POLICY) $(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") --published --version "$(VERSION)" $(FR_SELECT) $(FR_TRIAL)
+
+fastrelease-docs:
+	@$(FR) docs check $(FR_POLICY) --ref "$(FASTRELEASE_REF)" --version "$(VERSION)"
+
+fastrelease-notes:
+	@$(FR) notes extract $(FR_POLICY) --ref "$(FASTRELEASE_REF)" --component all --version "$(VERSION)"
+
+fastrelease-imports:
+	@$(FR) check imports $(FR_POLICY) --ref "$(FASTRELEASE_REF)" --tests
+
+fastrelease-closure:
+	@$(FR) check closure $(FR_POLICY) --ref "$(FASTRELEASE_REF)" --profile root --trust-source --go "$(GO)" --mod-cache "$$($(GORUN) env GOMODCACHE)"
+
+# Acceptance is explicit and read-only. A collection draft alone cannot prove an event's full ref.
+fastrelease-ci-evidence:
+	@test -n "$(CI_RUN_POLICY)" && test -n "$(CI_RUN_EVIDENCE)" || { echo "provide CI_RUN_POLICY and CI_RUN_EVIDENCE for the exact run/attempt" >&2; exit 2; }
+	@$(FR) ci-evidence --policy "$(CI_RUN_POLICY)" --evidence "$(CI_RUN_EVIDENCE)" $(if $(filter 1,$(CI_LIVE)),--github)
 
 fastrelease-api-check:
 	@set -eu; \
@@ -135,7 +139,7 @@ fastrelease-api-check:
 	fi; \
 	GOWORK=off GOTOOLCHAIN=local "$(PYTHON)" -B tools/reviewed_api.py "$(FASTRELEASE)" api-check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
 		$(if $(FASTRELEASE_POLICY_REF),--policy-ref "$(FASTRELEASE_POLICY_REF)") \
-		--base "$(FASTRELEASE_BASE_VERSION)" --version "$(FASTRELEASE_API_VERSION)" \
+		--base "$(FASTRELEASE_BASE_VERSION)" --version "$(FASTRELEASE_API_VERSION)" $(if $(API_REVIEWED_REPORT),--reviewed-report "$(API_REVIEWED_REPORT)" --reviewed-report-sha256 "$(API_REVIEWED_SHA256)") \
 		$(if $(RELEASE_TARGET),--target "$(RELEASE_TARGET)") \
 		$(if $(filter-out 0,$(API_JOBS)),--jobs "$(API_JOBS)") \
 		$(if $(filter 1,$(API_SKIP_PIN_ONLY)),--skip-pin-only) \
@@ -146,7 +150,7 @@ test-tools:
 	GO="$(GO)" PYTHONDONTWRITEBYTECODE=1 "$(PYTHON)" -B -m unittest discover -s tools/tests -v
 
 module-matrix:
-	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" modules --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)"
+	@GOWORK=off GOTOOLCHAIN=local "$(FASTRELEASE)" modules --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" --format github-matrix
 
 vet-all:
 	$(MODULE_CHECKS) vet
