@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/fastabc/fastiam v0.3.7
-	github.com/fastabc/fastkit v0.3.7
+	github.com/fastabc/fastkit v0.4.0
 	github.com/redis/go-redis/v9 v9.24.1
 )
 

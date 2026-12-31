@@ -66,13 +66,13 @@ type Config struct {
 	// middleware. It must set a verified FastIAM credential in the request
 	// context. A principal or account ID alone is never sufficient.
 	// Without it the native system-realm authenticator and CSRF guard are used.
-	HostSecurity      func(http.Handler) http.Handler
+	HostSecurity          func(http.Handler) http.Handler
 	CSRF                  middleware.CSRFConfig
 	RequireTOTPStepUp     bool
 	ExposeSelfPermissions bool // mount GET /self-permissions (single_realm system realm only; excluded from Operations())
 	Features              FeatureFlags
-	GeoLookup         func(ip string) *id.SessionGeo
-	OnMutation        func(context.Context, MutationEvent)
+	GeoLookup             func(ip string) *id.SessionGeo
+	OnMutation            func(context.Context, MutationEvent)
 }
 
 type Handler struct {
@@ -230,7 +230,7 @@ type request struct {
 	purged  []string
 }
 
-var strict = jsonx.Options{RequireObject: true, RejectNull: true, DuplicateKeys: jsonx.StructFold, MaxDepth: 32, DisallowUnknownFields: true}
+var strict = jsonx.StrictObject(32)
 
 func (c *request) decode(dst any) error {
 	c.decoded = true
@@ -350,6 +350,11 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, op route, group 
 	if err != nil {
 		writeError(w, err)
 		return
+	}
+	// Network I/O must not hold an authoritative store snapshot. The probe
+	// uses the configuration captured after authorization in that snapshot.
+	if probe, ok := result.(idpProbe); ok {
+		result = h.rt.Identity.IdPs().TestProvider(ctx, probe.provider, h.rt.Identity.OAuthClient())
 	}
 	if c.write {
 		if c.event.Kind == "iam.realm.updated" {

@@ -46,9 +46,6 @@ def check_pins(go, cwd, env, published=""):
     root, wire = versions.get(ROOT, ""), versions.get(WIRE, "")
     if not root or not wire or root != wire or (published and root != published):
         raise ValueError(f"gRPC SDK root/wire cohort mismatch: root={root} wire={wire} published={published}")
-    if not published and root == "v0.3.5":
-        # Stage one still pins the real older root; candidate source is always tested.
-        return
     if parse_version(root) < (0, 3, 7):
         raise ValueError(f"unexpected gRPC upstream pin: {root}")
     execute(go, cwd, env)

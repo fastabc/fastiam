@@ -1,6 +1,7 @@
 package oauth2
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -9,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -109,6 +111,37 @@ func TestDiscoverOIDCAndMultiAlgIDToken(t *testing.T) {
 	})
 	if prof, err := cl.VerifyIDToken(context.Background(), doc.JWKSURI, srv.URL, "client-1", "", edToken); err != nil || prof.Email != "u@example.test" || !prof.EmailVerified {
 		t.Fatalf("EdDSA VerifyIDToken: %+v err=%v", prof, err)
+	}
+}
+
+func TestDiscoveryAuthorizationCodeMetadata(t *testing.T) {
+	const issuer = "https://idp.example.test"
+	for _, tc := range []struct {
+		name    string
+		change  func(*OIDCDiscovery)
+		wantErr bool
+	}{
+		{"userinfo optional", func(*OIDCDiscovery) {}, false},
+		{"issuer must match exactly", func(d *OIDCDiscovery) { d.Issuer += " " }, true},
+		{"authorization required", func(d *OIDCDiscovery) { d.AuthorizationEndpoint = "" }, true},
+		{"token required", func(d *OIDCDiscovery) { d.TokenEndpoint = "" }, true},
+		{"jwks required", func(d *OIDCDiscovery) { d.JWKSURI = "" }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := OIDCDiscovery{Issuer: issuer, AuthorizationEndpoint: issuer + "/authorize", TokenEndpoint: issuer + "/token", JWKSURI: issuer + "/keys"}
+			tc.change(&doc)
+			body, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := NewClient(WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+			})}))
+			_, err = c.DiscoverOIDC(t.Context(), issuer)
+			if tc.wantErr && !errors.Is(err, ErrInvalidProviderConfig) || !tc.wantErr && err != nil {
+				t.Fatalf("DiscoverOIDC error: %v", err)
+			}
+		})
 	}
 }
 

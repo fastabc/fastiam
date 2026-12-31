@@ -211,6 +211,22 @@ func checkScopeBoundaries(
 	return trace, false, authz.PolicyDecision{}
 }
 
+// activeBindingRole is the shared eligibility gate for decisions and attribution.
+func (snap *policySnapshot) activeBindingRole(b *authz.PolicyBinding, node *authz.ScopeNode, targetID string, realm domainid.Realm, now time.Time, overrides map[string]compiledRole) (compiledRole, bool) {
+	if b.ScopeID != node.ID || (node.ID != targetID && !b.Inheritable) || !isTimeActive(now, b.StartsAt, b.ExpiresAt) {
+		return compiledRole{}, false
+	}
+	role, ok := snap.roleByID(b.RoleID, overrides)
+	if !ok || role.raw.SystemRealmOnly != realm.System || (role.raw.RealmID != "" && role.raw.RealmID != realm.ID) {
+		return compiledRole{}, false
+	}
+	rs, ok := snap.scopesByID[role.raw.ScopeID]
+	if !ok || !scope.IsWithinSubtree(node.Path, rs.Path) || (len(role.raw.AllowedScopeKinds) != 0 && !slices.Contains(role.raw.AllowedScopeKinds, node.Kind)) {
+		return compiledRole{}, false
+	}
+	return role, true
+}
+
 func (snap *policySnapshot) evaluatePolicyBindings(
 	realmObj domainid.Realm,
 	account domainid.Account,
@@ -229,27 +245,8 @@ func (snap *policySnapshot) evaluatePolicyBindings(
 		node := &ancestors[i]
 		for _, idx := range candidates {
 			b := &snap.allBindings[idx]
-			if b.ScopeID != node.ID || (node.ID != targetNode.ID && !b.Inheritable) {
-				continue
-			}
-			if !isTimeActive(now, b.StartsAt, b.ExpiresAt) {
-				continue
-			}
-			role, ok := snap.roleByID(b.RoleID, roleOverrides)
+			role, ok := snap.activeBindingRole(b, node, targetNode.ID, realmObj, now, roleOverrides)
 			if !ok {
-				continue
-			}
-			if role.raw.SystemRealmOnly != realmObj.System {
-				continue
-			}
-			if role.raw.RealmID != "" && role.raw.RealmID != realmObj.ID {
-				continue
-			}
-			roleScope, rsOK := snap.scopesByID[role.raw.ScopeID]
-			if !rsOK || !scope.IsWithinSubtree(node.Path, roleScope.Path) {
-				continue
-			}
-			if len(role.raw.AllowedScopeKinds) > 0 && !slices.Contains(role.raw.AllowedScopeKinds, node.Kind) {
 				continue
 			}
 			res := evaluateRoleChain(snap, roleOverrides, role.raw.ID, node.Path, realmObj.System, realmObj.ID, permission, evalCtx, wantTrace)
@@ -286,6 +283,36 @@ func (snap *policySnapshot) evaluatePolicyBindings(
 	return out, false, authz.PolicyDecision{}
 }
 
+// resourceGrantEffect is shared by enforcement and reporting. A malformed or
+// missing constraint must never let an allow through or disable a matching deny.
+func resourceGrantEffect(g *authz.ResourceGrant, accountID string, groups map[string]bool, perm string, now time.Time, target any, lookup func(string) ResourceConstraint) (authz.Effect, string) {
+	if !isTimeActive(now, g.StartsAt, g.ExpiresAt) || !matchesSubject(g.SubjectType, g.SubjectID, accountID, groups) || !MatchPattern(g.Action, perm) {
+		return "", ""
+	}
+	effect := authz.Effect(strings.ToUpper(string(g.Effect)))
+	if len(g.ConstraintJSON) == 0 {
+		return effect, ""
+	}
+	var c ResourceConstraint
+	if lookup != nil {
+		c = lookup(g.ResourceType)
+	}
+	rule, err := parseConstraint(c, g.ResourceType, []string{g.Action}, g.ConstraintJSON)
+	if err != nil || absentValue(target) {
+		if effect == authz.EffectDeny {
+			if err != nil {
+				return effect, "fail-closed invalid constraint"
+			}
+			return effect, "fail-closed missing constraint target"
+		}
+		return "", ""
+	}
+	if !rule.Covers(target) {
+		return "", ""
+	}
+	return effect, ""
+}
+
 func evaluateResourceGrants(
 	ctx context.Context,
 	st storage.Store,
@@ -311,64 +338,22 @@ func evaluateResourceGrants(
 	}
 	for j := range grants {
 		g := &grants[j]
-		if !isTimeActive(now, g.StartsAt, g.ExpiresAt) {
-			continue
-		}
-		if !matchesSubject(g.SubjectType, g.SubjectID, accountID, groupSet) {
-			continue
-		}
-		if !MatchPattern(g.Action, permission) {
-			continue
-		}
-		effect := authz.Effect(strings.ToUpper(string(g.Effect)))
-		if len(g.ConstraintJSON) > 0 {
-			var c ResourceConstraint
-			if lookupConstraint != nil {
-				c = lookupConstraint(g.ResourceType)
-			}
-			rule, parseErr := parseConstraint(c, g.ResourceType, []string{g.Action}, g.ConstraintJSON)
-			if parseErr != nil || absentValue(constraintTarget) {
-				if effect == authz.EffectDeny {
-					out.hasDeny = true
-					reasonTag := "fail-closed invalid constraint"
-					if parseErr == nil {
-						reasonTag = "fail-closed missing constraint target"
-					}
-					if !wantTrace {
-						if !wantReason {
-							return out, true, authz.PolicyDecision{Allowed: false, Revision: rev}, nil
-						}
-						return out, true, authz.PolicyDecision{
-							Allowed:  false,
-							Reason:   fmt.Sprintf("explicit DENY via resource_grant %s [%s]", g.ID, reasonTag),
-							Revision: rev,
-						}, nil
-					}
-					if out.denySource == "" {
-						out.denySource = fmt.Sprintf("resource_grant %s [%s]", g.ID, reasonTag)
-					}
-				}
-				continue
-			}
-			if !rule.Covers(constraintTarget) {
-				continue
-			}
-		}
+		effect, reason := resourceGrantEffect(g, accountID, groupSet, permission, now, constraintTarget, lookupConstraint)
 		switch effect {
 		case authz.EffectDeny:
 			out.hasDeny = true
-			if !wantTrace {
-				if !wantReason {
-					return out, true, authz.PolicyDecision{Allowed: false, Revision: rev}, nil
-				}
-				return out, true, authz.PolicyDecision{
-					Allowed:  false,
-					Reason:   fmt.Sprintf("explicit DENY via resource_grant %s (%s:%s)", g.ID, g.ResourceType, g.ResourceID),
-					Revision: rev,
-				}, nil
+			if !wantTrace && !wantReason {
+				return out, true, authz.PolicyDecision{Revision: rev}, nil
 			}
 			if out.denySource == "" {
-				out.denySource = fmt.Sprintf("resource_grant %s (%s:%s)", g.ID, g.ResourceType, g.ResourceID)
+				if reason != "" {
+					out.denySource = fmt.Sprintf("resource_grant %s [%s]", g.ID, reason)
+				} else {
+					out.denySource = fmt.Sprintf("resource_grant %s (%s:%s)", g.ID, g.ResourceType, g.ResourceID)
+				}
+			}
+			if !wantTrace {
+				return out, true, authz.PolicyDecision{Reason: "explicit DENY via " + out.denySource, Revision: rev}, nil
 			}
 		case authz.EffectAllow:
 			out.hasAllow = true

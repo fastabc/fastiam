@@ -31,7 +31,7 @@ type Config struct {
 	EnablePasswordChange     bool
 	DisableSelfRegister      bool // does not disable explicitly configured invitation redemption
 	DisablePersonalTokens    bool
-	DisableOAuthLinking      bool // omit all /auth/oauth/links* routes
+	DisableOAuthLinking      bool     // omit all /auth/oauth/links* routes
 	AvatarHosts              []string // exact HTTPS authorities; empty allows only preset avatars
 	GeoLookup                func(ip string) *domainid.SessionGeo
 	OAuthLinkCallbackBaseURL string // optional base URL up to the handler mount prefix (e.g. "https://example.com/auth") used to build /oauth/links/{provider}/callback
@@ -100,7 +100,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 			PasswordEnabled:       true,
 			MFAEnabled:            true,
 		},
-		mux:                      http.NewServeMux(),
+		mux: http.NewServeMux(),
 	}
 	allowed := domainid.NewRealmSet(h.realmID)
 	authn := middleware.Authenticate(h.auth, allowed, true)
@@ -135,7 +135,6 @@ func NewHandler(cfg Config) (*Handler, error) {
 	h.mux.Handle("GET /auth/me", authn(http.HandlerFunc(h.handleMe)))
 	h.mux.Handle("GET /auth/sessions", session(h.handleListSessions))
 	h.mux.Handle("DELETE /auth/sessions", csrf(session(h.handleRevokeOtherSessions)))
-	h.mux.Handle("POST /auth/sessions/revoke-others", csrf(session(h.handleRevokeOtherSessions)))
 	h.mux.Handle("DELETE /auth/sessions/{id}", csrf(session(h.handleRevokeSession)))
 	h.mux.Handle("POST /auth/step-up", csrf(session(h.handleStepUp)))
 	h.mux.Handle("POST /auth/mfa/enroll", csrf(session(h.handleMFAEnroll)))

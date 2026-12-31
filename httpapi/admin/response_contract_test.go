@@ -154,7 +154,7 @@ func TestListAuditsEnrichesAccountActorName(t *testing.T) {
 	}
 }
 
-func TestOpenAPIVersionsAlignedTo037(t *testing.T) {
+func TestOpenAPIVersionsMatchCandidate(t *testing.T) {
 	for _, name := range []string{"admin", "identity", "pdp"} {
 		raw, err := os.ReadFile("../../api/openapi/v1/" + name + ".json")
 		if err != nil {
@@ -168,8 +168,8 @@ func TestOpenAPIVersionsAlignedTo037(t *testing.T) {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			t.Fatalf("%s.json: %v", name, err)
 		}
-		if doc.Info.Version != "0.3.7" {
-			t.Errorf("%s.json info.version = %q, want 0.3.7", name, doc.Info.Version)
+		if doc.Info.Version != "0.4.0" {
+			t.Errorf("%s.json info.version = %q, want 0.4.0", name, doc.Info.Version)
 		}
 	}
 }

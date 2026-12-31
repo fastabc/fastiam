@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fastiam Identity API",
-    "version": "0.3.7",
+    "version": "0.4.0",
     "description": "Mountable pure net/http identity endpoints served by httpapi/identity. Login, permitted self-registration, configured invitation redemption and OAuth link callbacks are public. GET /auth/me accepts supported authenticated credentials (session cookie, Bearer, X-API-Key). All other endpoints require an active interactive human session. Cookie-authenticated state-changing requests enforce CSRF protection."
   },
   "components": {

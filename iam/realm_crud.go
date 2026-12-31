@@ -15,6 +15,9 @@ import (
 	storage "github.com/fastabc/fastiam/store"
 )
 
+// SeedRealmIfAbsent idempotently creates a business Realm only if it does not already exist.
+// Existing configurations are never overwritten. Retired IDs are skipped and
+// return the zero Realm, false, nil without advancing policy version.
 func (r *RealmRegistry) SeedRealmIfAbsent(ctx context.Context, spec domainid.RealmSpec) (domainid.Realm, bool, error) {
 	id := strings.ToLower(strings.TrimSpace(spec.ID))
 	if !realmIDPattern.MatchString(id) || id == domainid.SystemRealmID {

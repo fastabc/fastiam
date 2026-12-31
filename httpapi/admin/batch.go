@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
 	id "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/iam"
@@ -44,8 +43,8 @@ func (c *request) batchAccounts() (any, error) {
 		return nil, err
 	}
 	action := strings.ToLower(strings.TrimSpace(in.Action))
-	if !slices.Contains([]string{"enable", "disable", "unlock", "delete"}, action) {
-		return nil, invalidField("action", "must be enable, disable, unlock, or delete")
+	if !slices.Contains([]string{"enable", "disable", "unlock"}, action) {
+		return nil, invalidField("action", "must be enable, disable, or unlock")
 	}
 	ids := dedupeNonEmpty(in.AccountIDs)
 	if len(ids) == 0 || len(ids) > maxBatchSize {
@@ -55,50 +54,35 @@ func (c *request) batchAccounts() (any, error) {
 	succeeded := make([]string, 0, len(ids))
 	failed := []batchFailure{}
 	for _, accID := range ids {
-		var opErr error
-		switch action {
-		case "enable":
-			a, err := c.tx.GetAccount(c.ctx, c.realm.ID, accID)
-			if err != nil {
-				opErr = err
-			} else {
-				a.AdminState = id.AccountAdminEnabled
-				a.UpdatedAt = c.now
-				opErr = c.tx.UpdateAccount(c.ctx, a)
-			}
-		case "disable":
-			a, err := c.tx.GetAccount(c.ctx, c.realm.ID, accID)
-			if err != nil {
-				opErr = err
-			} else if err := c.lastAdmin(a.ID, ""); err != nil {
-				opErr = err
-			} else {
-				a.AdminState = id.AccountAdminDisabled
-				a.UpdatedAt = c.now
-				if err := c.tx.UpdateAccount(c.ctx, a); err != nil {
-					opErr = err
-				} else {
-					opErr = c.tx.RevokeAllAccountSessions(c.ctx, c.realm.ID, a.ID)
-				}
-			}
-		case "unlock":
-			_, opErr = c.rt.Identity.UnlockAccountOnTx(c.ctx, c.tx, c.realm.ID, accID)
-		case "delete":
-			a, err := c.tx.GetAccount(c.ctx, c.realm.ID, accID)
-			if err != nil {
-				opErr = err
-			} else if err := c.lastAdmin(a.ID, ""); err != nil {
-				opErr = err
-			} else if err := c.tx.RevokeAllAccountSessions(c.ctx, c.realm.ID, a.ID); err != nil {
-				opErr = err
-			} else {
-				opErr = c.tx.DeleteAccount(c.ctx, c.realm.ID, a.ID)
-			}
+		a, err := c.tx.GetAccount(c.ctx, c.realm.ID, accID)
+		if err == nil && action == "disable" {
+			err = c.lastAdmin(a.ID, "")
 		}
-		if opErr != nil {
-			m := mapAdminError(opErr)
+		if err != nil {
+			m := mapAdminError(err)
+			if m.status >= 500 {
+				return nil, err
+			}
 			failed = append(failed, batchFailure{ID: accID, Code: m.code, Error: m.msg})
 			continue
+		}
+		// Item-level failures above have made no changes. Once writes start,
+		// any failure must roll back the enclosing transaction.
+		if action == "unlock" {
+			_, err = c.rt.Identity.UnlockAccountOnTx(c.ctx, c.tx, c.realm.ID, accID)
+		} else {
+			a.AdminState = id.AccountAdminEnabled
+			if action == "disable" {
+				a.AdminState = id.AccountAdminDisabled
+			}
+			a.UpdatedAt = c.now
+			err = c.tx.UpdateAccount(c.ctx, a)
+			if err == nil && action == "disable" {
+				err = c.tx.RevokeAllAccountSessions(c.ctx, c.realm.ID, accID)
+			}
+		}
+		if err != nil {
+			return nil, err
 		}
 		succeeded = append(succeeded, accID)
 	}
@@ -138,6 +122,9 @@ func (c *request) batchRevokeSessions() (any, error) {
 			}
 			if err := c.tx.RevokeSession(c.ctx, c.realm.ID, s.ID); err != nil {
 				m := mapAdminError(err)
+				if m.status >= 500 {
+					return nil, err
+				}
 				failed = append(failed, batchFailure{ID: s.ID, Code: m.code, Error: m.msg})
 				continue
 			}
@@ -158,6 +145,9 @@ func (c *request) batchRevokeSessions() (any, error) {
 		}
 		if err := c.tx.RevokeSession(c.ctx, c.realm.ID, sid); err != nil {
 			m := mapAdminError(err)
+			if m.status >= 500 {
+				return nil, err
+			}
 			failed = append(failed, batchFailure{ID: sid, Code: m.code, Error: m.msg})
 			continue
 		}
@@ -176,16 +166,10 @@ type batchBindingItem struct {
 
 func (c *request) batchBindings() (any, error) {
 	var in struct {
-		Action     string             `json:"action"`
-		Items      []batchBindingItem `json:"items"`
-		BindingIDs []string           `json:"binding_ids"`
+		Items []batchBindingItem `json:"items"`
 	}
 	if err := c.decode(&in); err != nil {
 		return nil, err
-	}
-	action := strings.ToLower(strings.TrimSpace(in.Action))
-	if action == "delete" || (action == "" && len(in.BindingIDs) > 0 && len(in.Items) == 0) {
-		return c.deleteBindingsBatch(in.BindingIDs)
 	}
 	if len(in.Items) == 0 || len(in.Items) > maxBatchSize {
 		return nil, invalidField("items", "must contain 1..100 bindings")
@@ -194,9 +178,12 @@ func (c *request) batchBindings() (any, error) {
 	created := make([]bindingView, 0, len(in.Items))
 	succeeded := make([]string, 0, len(in.Items))
 	failed := []batchFailure{}
-	for idx, item := range in.Items {
+	for _, item := range in.Items {
 		if err := c.validateAssignment(item.assignment); err != nil {
 			m := mapAdminError(err)
+			if m.status >= 500 {
+				return nil, err
+			}
 			failed = append(failed, batchFailure{ID: item.Subject + ":" + item.Role, Code: m.code, Error: m.msg})
 			continue
 		}
@@ -213,6 +200,9 @@ func (c *request) batchBindings() (any, error) {
 		}
 		if err := c.rt.Policy.ValidateBindingWrite(c.ctx, c.tx, c.actor, b); err != nil {
 			m := mapAdminError(err)
+			if m.status >= 500 {
+				return nil, err
+			}
 			failed = append(failed, batchFailure{ID: item.Subject + ":" + item.Role, Code: m.code, Error: m.msg})
 			continue
 		}
@@ -223,10 +213,12 @@ func (c *request) batchBindings() (any, error) {
 		b.ID = key
 		if err := c.tx.CreateBinding(c.ctx, b); err != nil {
 			m := mapAdminError(err)
+			if m.status >= 500 {
+				return nil, err
+			}
 			failed = append(failed, batchFailure{ID: item.Subject + ":" + item.Role, Code: m.code, Error: m.msg})
 			continue
 		}
-		_ = idx
 		view, err := enricher.wrapBinding(b, false, false)
 		if err != nil {
 			return nil, err
@@ -259,6 +251,9 @@ func (c *request) deleteBindingsBatch(rawIDs []string) (any, error) {
 		b, err := c.tx.GetBinding(c.ctx, bid)
 		if err != nil {
 			m := mapAdminError(err)
+			if m.status >= 500 {
+				return nil, err
+			}
 			failed = append(failed, batchFailure{ID: bid, Code: m.code, Error: m.msg})
 			continue
 		}
@@ -269,23 +264,29 @@ func (c *request) deleteBindingsBatch(rawIDs []string) (any, error) {
 		}
 		if err := c.at(b.ScopeID); err != nil {
 			m := mapAdminError(err)
+			if m.status >= 500 {
+				return nil, err
+			}
 			failed = append(failed, batchFailure{ID: bid, Code: m.code, Error: m.msg})
 			continue
 		}
 		if err := c.lastAdmin("", b.ID); err != nil {
 			m := mapAdminError(err)
+			if m.status >= 500 {
+				return nil, err
+			}
 			failed = append(failed, batchFailure{ID: bid, Code: m.code, Error: m.msg})
 			continue
 		}
 		if err := c.tx.DeleteBinding(c.ctx, b.ID); err != nil {
 			m := mapAdminError(err)
+			if m.status >= 500 {
+				return nil, err
+			}
 			failed = append(failed, batchFailure{ID: bid, Code: m.code, Error: m.msg})
 			continue
 		}
 		succeeded = append(succeeded, bid)
-	}
-	if len(succeeded) == 0 && len(failed) == 0 {
-		return nil, domain.ErrInvalid
 	}
 	c.event.ResourceID = strings.Join(succeeded, ",")
 	return map[string]any{"deleted": len(succeeded), "succeeded": succeeded, "failed": failed}, nil

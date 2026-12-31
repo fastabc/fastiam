@@ -16,7 +16,7 @@ import (
 	"github.com/fastabc/fastkit/netx"
 )
 
-var strictJSON = httpx.WithJSONOptions(jsonx.Options{RequireObject: true, RejectNull: true, DuplicateKeys: jsonx.StructFold, DisallowUnknownFields: true, MaxDepth: 32})
+var strictJSON = httpx.WithJSONOptions(jsonx.StrictObject(32))
 
 // Check delivery before consuming an invitation or replacing a working session.
 func (h *Handler) sessionTransport(w http.ResponseWriter, r *http.Request) bool {

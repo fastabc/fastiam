@@ -211,11 +211,23 @@ func initializeSchema(ctx context.Context, q schemaDB, d Dialect, resolved store
 	return nil
 }
 
-func discardSchemaConn(conn *sql.Conn) {
+func discardSQLConn(conn *sql.Conn) {
 	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 }
 
-func initializeSQLite(ctx context.Context, db *sql.DB, resolved store.NormalizedTableOptions) error {
+// rollbackSQLite never returns a connection with uncertain transaction state
+// to the host pool. Cleanup must outlive a canceled request, but stay bounded.
+func rollbackSQLite(ctx context.Context, conn *sql.Conn) error {
+	clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := conn.ExecContext(clean, "ROLLBACK"); err != nil {
+		discardSQLConn(conn)
+		return fmt.Errorf("gormstore: rollback SQLite transaction: %w", err)
+	}
+	return nil
+}
+
+func initializeSQLite(ctx context.Context, db *sql.DB, resolved store.NormalizedTableOptions) (err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
@@ -227,10 +239,8 @@ func initializeSQLite(ctx context.Context, db *sql.DB, resolved store.Normalized
 	committed := false
 	defer func() {
 		if !committed {
-			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			if _, err := conn.ExecContext(clean, "ROLLBACK"); err != nil {
-				discardSchemaConn(conn)
+			if cleanupErr := rollbackSQLite(ctx, conn); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
 			}
 		}
 	}()
@@ -280,7 +290,7 @@ func initializeMySQLFamily(ctx context.Context, db *sql.DB, d Dialect, resolved 
 	lock := "fastiam_init_" + hex.EncodeToString(sum[:24])
 	var acquired sql.NullInt64
 	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 30)", lock).Scan(&acquired); err != nil {
-		discardSchemaConn(conn)
+		discardSQLConn(conn)
 		return fmt.Errorf("gormstore: acquire schema lock: %w", err)
 	}
 	if !acquired.Valid || acquired.Int64 != 1 {
@@ -297,7 +307,7 @@ func initializeMySQLFamily(ctx context.Context, db *sql.DB, d Dialect, resolved 
 			releaseErr = errors.New("schema lock not released")
 		}
 		if releaseErr != nil {
-			discardSchemaConn(conn)
+			discardSQLConn(conn)
 			err = errors.Join(err, fmt.Errorf("gormstore: release schema lock: %w", releaseErr))
 		}
 	}()

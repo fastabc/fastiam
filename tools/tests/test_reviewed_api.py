@@ -117,7 +117,7 @@ class ReviewedAPITest(unittest.TestCase):
 
     def test_candidate_and_subsequent_version_choose_distinct_baselines(self):
         root = Path(__file__).resolve().parents[2]
-        for version, base in [('v0.3.7', 'v0.3.5'), ('v0.3.8', 'v0.3.7')]:
+        for version, base in [('v0.3.7', 'v0.3.5'), ('v0.4.0', 'v0.3.7')]:
             with self.subTest(version=version):
                 preview = subprocess.check_output(
                     ['make', '-sn', 'fastrelease-api-check', 'API_PREFETCH=1', 'VERSION=' + version],

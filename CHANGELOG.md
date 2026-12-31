@@ -2,6 +2,15 @@
 
 All notable changes to `fastiam` are documented in this file.
 
+## [v0.4.0]
+
+- Align all 11 modules with Go 1.26.0 and the published FastKit v0.4.0 family; the eight SDKs retain staged publication and the three internal integration modules remain untagged.
+- Reuse FastKit object-store changes, network/address, strict JSON and coordination primitives. Keep KV transaction authority and fresh SQL Schema v1; prevent pooled SQLite connections from retaining failed transaction state.
+- Normalize realm initialization and preserve explicitly configured scope depth; correct effective resource attribution to include applicable grants and deny precedence.
+- Tighten LDAP cancellation and credential-vs-directory-error classification, OIDC issuer/endpoint discovery and IP matching.
+- Align native management summary, batch account/binding/session operations, cursor requests and account projections with OpenAPI v1 (0.4.0) and FastUI IAM contracts. Remove duplicate payload fields and the redundant self-session revoke route; preserve per-resource authorization and transaction failure semantics. IdP network probes execute outside the store snapshot. FastUI uses bounded cursor traversal for complete lookup lists, correct batch result reporting and explicit partial-statistics hints.
+- Prepare all current SDK installation and release instructions at v0.4.0. Candidate verification is distinct from publication.
+
 ## [v0.3.7]
 
 ### New API baseline (upgrade from v0.3.5, zero `Deprecated` shims)

@@ -1,6 +1,6 @@
 // Package geo bridges fastkit/geo geolocation, ASN, and GeoIP prefix loading
 // into FastIAM's SessionGeo, ipfilter, and ABAC env contracts while keeping
-// the root fastiam module on Go 1.25.0 with zero external dependencies.
+// the Geo database dependency out of the root FastIAM module.
 package geo
 
 import (
@@ -11,7 +11,6 @@ import (
 	"github.com/fastabc/fastiam/authkit/ipfilter"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	fkgeo "github.com/fastabc/fastkit/geo"
-	"github.com/fastabc/fastkit/netx"
 )
 
 // LookupSource abstracts both hot-reloading *fkgeo.Provider and immutable *fkgeo.DB.
@@ -21,7 +20,7 @@ type LookupSource interface {
 }
 
 // SessionLookup builds a SessionGeo lookup callback for httpapi/identity and
-// httpapi/admin. It strictly parses a single IP via fastkit/netx.ParseRemoteAddr
+// httpapi/admin. It strictly parses a single IP via fastkit/geo.LookupPublicRemote
 // (never comma-splitting XFF via geo.ParseClientIP), skips non-public addresses,
 // and combines City + ASN data into SessionGeo (falling back to city for ASN if
 // asn is nil and city carries ASN records).
@@ -30,28 +29,11 @@ func SessionLookup(city, asn LookupSource) func(ip string) *domainid.SessionGeo 
 		return nil
 	}
 	return func(rawIP string) *domainid.SessionGeo {
-		addr, err := netx.ParseRemoteAddr(rawIP)
-		if err != nil || fkgeo.IsNonPublicAddr(addr) {
+		loc, a, ok := fkgeo.LookupPublicRemote(rawIP, city, asn)
+		if !ok {
 			return nil
 		}
-		var out domainid.SessionGeo
-		if city != nil {
-			loc := city.LookupLocation(addr)
-			out.Country = loc.Country
-			out.CountryCode = loc.CountryCode
-			out.Region = loc.Region
-			out.City = loc.City
-			if asn == nil {
-				a := city.LookupASN(addr)
-				out.ASN = a.Number
-				out.ASNOrg = a.Org
-			}
-		}
-		if asn != nil {
-			a := asn.LookupASN(addr)
-			out.ASN = a.Number
-			out.ASNOrg = a.Org
-		}
+		out := domainid.SessionGeo{Country: loc.Country, CountryCode: loc.CountryCode, Region: loc.Region, City: loc.City, ASN: a.Number, ASNOrg: a.Org}
 		if out == (domainid.SessionGeo{}) {
 			return nil
 		}

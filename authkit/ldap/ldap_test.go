@@ -106,6 +106,62 @@ func writeLDAPResult(conn net.Conn, msgID int, opTag byte, code int, diag string
 	_, _ = conn.Write(berWrap(0x30, msg.Bytes()))
 }
 
+// A canceled login must neither wait for the directory's I/O timeout nor
+// count as a rejected password when the directory stalls during the user bind.
+func TestCancelPendingUserBind(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	bindSeen := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, _, err := readBERPacket(conn); err != nil {
+			return
+		}
+		writeSearchEntry(conn, 1, "uid=test,dc=example", nil)
+		writeLDAPResult(conn, 1, 0x65, 0, "")
+		if _, _, err := readBERPacket(conn); err != nil {
+			return
+		}
+		close(bindSeen)
+		<-release
+	}()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := Authenticate(ctx, Config{
+			Enabled: true, Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port,
+			BaseDN: "dc=example", AllowLoopback: true,
+		}, "test", "unit-test-password")
+		result <- err
+	}()
+	select {
+	case <-bindSeen:
+	case err := <-result:
+		t.Fatalf("login ended before user bind: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("directory did not receive the user bind")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("expected cancellation, not rejected credentials: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancel did not interrupt the active LDAP operation")
+	}
+}
+
 func TestLDAPAuthenticateGroupsFilterValidationAndTLS(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

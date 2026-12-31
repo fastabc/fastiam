@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fastiam PDP API",
-    "version": "0.3.7",
+    "version": "0.4.0",
     "description": "Fail-closed TLS 1.3 mTLS HTTP Policy Decision Point served by pdp.DecisionService.Handler. Every request requires a verified TLS 1.3 client certificate carrying a single SPIFFE URI SAN and an Authorization: Bearer <token> header."
   },
   "security": [{ "mTLS": [], "bearerAuth": [] }],

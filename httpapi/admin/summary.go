@@ -3,7 +3,6 @@ package admin
 import (
 	"math"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +31,7 @@ type summaryRoles struct {
 }
 
 type summaryResponse struct {
+	Truncated             bool             `json:"truncated,omitempty"`
 	Accounts              *summaryAccounts `json:"accounts,omitempty"`
 	GroupsCount           *int             `json:"groups_count,omitempty"`
 	Roles                 *summaryRoles    `json:"roles,omitempty"`
@@ -39,18 +39,15 @@ type summaryResponse struct {
 	ClientsCount          *int             `json:"clients_count,omitempty"`
 	RecentFailedLogins24h *int             `json:"recent_failed_logins_24h,omitempty"`
 	ExpiringBindings7d    *int             `json:"expiring_bindings_7d,omitempty"`
-	AccountsTotal         *int             `json:"accounts_total,omitempty"`
-	AccountsActive        *int             `json:"accounts_active,omitempty"`
-	AccountsLocked        *int             `json:"accounts_locked,omitempty"`
-	MFAEnrolledRate       *float64         `json:"mfa_enrolled_rate,omitempty"`
-	ActiveSessions        *int             `json:"active_sessions,omitempty"`
-	PendingInvitations    *int             `json:"pending_invitations,omitempty"`
-	IdPsEnabled           *int             `json:"idps_enabled,omitempty"`
-	ClientsTotal          *int             `json:"clients_total,omitempty"`
+
+	MFAEnrolledRate    *float64 `json:"mfa_enrolled_rate,omitempty"`
+	ActiveSessions     *int     `json:"active_sessions,omitempty"`
+	PendingInvitations *int     `json:"pending_invitations,omitempty"`
+	IdPsEnabled        *int     `json:"idps_enabled,omitempty"`
 }
 
-func intPtr(v int) *int             { return &v }
-func floatPtr(v float64) *float64   { return &v }
+func intPtr(v int) *int           { return &v }
+func floatPtr(v float64) *float64 { return &v }
 
 func (h *Handler) resolveDiscoveryRealm(r *http.Request) (string, error) {
 	values := r.Header.Values("X-FastUI-Realm")
@@ -140,10 +137,16 @@ func (h *Handler) serveSummary(w http.ResponseWriter, r *http.Request) {
 		if can["iam:accounts.read"] {
 			accStats := summaryAccounts{}
 			humanTotal := 0
+			complete := true
 			for offset := 0; ; {
 				page, err := tx.PageAccounts(ctx, store.AccountFilter{RealmID: realm.ID, Limit: 200, Offset: offset})
 				if err != nil {
 					return err
+				}
+				if page.Total > maxFilterScanRows {
+					complete = false
+					res.Truncated = true
+					break
 				}
 				for _, a := range page.Items {
 					accStats.Total++
@@ -161,19 +164,18 @@ func (h *Handler) serveSummary(w http.ResponseWriter, r *http.Request) {
 					} else {
 						humanTotal++
 					}
-					creds, err := tx.ListCredentials(ctx, realm.ID, a.ID, id.CredentialTypeTOTP)
-					if err != nil {
-						return err
-					}
-					for _, cred := range creds {
-						if cred.RevokedAt == nil && cred.SecretHash != "" {
+					if a.Kind != id.AccountKindService {
+						enrolled, err := accountMFAEnabled(ctx, tx, realm.ID, a.ID)
+						if err != nil {
+							return err
+						}
+						if enrolled {
 							accStats.MFAEnabled++
-							break
 						}
 					}
 				}
 				offset += len(page.Items)
-				if len(page.Items) == 0 || offset >= page.Total || offset >= maxFilterScanRows {
+				if len(page.Items) == 0 || offset >= page.Total {
 					break
 				}
 			}
@@ -181,11 +183,11 @@ func (h *Handler) serveSummary(w http.ResponseWriter, r *http.Request) {
 			if humanTotal > 0 {
 				rate = math.Round((float64(accStats.MFAEnabled)/float64(humanTotal))*10000) / 10000
 			}
-			res.Accounts = &accStats
-			res.AccountsTotal = intPtr(accStats.Total)
-			res.AccountsActive = intPtr(accStats.Enabled)
-			res.AccountsLocked = intPtr(accStats.Locked)
-			res.MFAEnrolledRate = floatPtr(rate)
+			if complete {
+				res.Accounts = &accStats
+
+				res.MFAEnrolledRate = floatPtr(rate)
+			}
 		}
 
 		if enabled(f.AllowGroups) && can["iam:groups.read"] {
@@ -250,7 +252,7 @@ func (h *Handler) serveSummary(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			res.ClientsCount = intPtr(len(clients))
-			res.ClientsTotal = intPtr(len(clients))
+
 		}
 
 		if can["audit:logs.read"] {
@@ -269,11 +271,17 @@ func (h *Handler) serveSummary(w http.ResponseWriter, r *http.Request) {
 
 		if can["iam:bindings.read"] {
 			expiring := 0
+			complete := true
 			horizon := now.Add(7 * 24 * time.Hour)
 			for offset := 0; ; {
 				page, err := tx.PageBindings(ctx, store.BindingFilter{RealmID: realm.ID, Limit: 200, Offset: offset})
 				if err != nil {
 					return err
+				}
+				if page.Total > maxFilterScanRows {
+					complete = false
+					res.Truncated = true
+					break
 				}
 				for _, b := range page.Items {
 					if b.ExpiresAt != nil && b.ExpiresAt.After(now) && !b.ExpiresAt.After(horizon) {
@@ -281,13 +289,14 @@ func (h *Handler) serveSummary(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				offset += len(page.Items)
-				if len(page.Items) == 0 || offset >= page.Total || offset >= maxFilterScanRows {
+				if len(page.Items) == 0 || offset >= page.Total {
 					break
 				}
 			}
-			res.ExpiringBindings7d = intPtr(expiring)
+			if complete {
+				res.ExpiringBindings7d = intPtr(expiring)
+			}
 		}
-		_ = slices.Sort[[]string]
 		return nil
 	})
 	if err != nil {

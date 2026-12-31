@@ -273,7 +273,10 @@ func (c *Coordinator) Reset(ctx context.Context, k string) error {
 
 var publishScript = goredis.NewScript(`
 local old = redis.call("GET", KEYS[1])
-if old and (#old ~= 19 or not string.match(old, "^%d+$")) then return redis.error_reply("invalid revision") end
+if old and (#old ~= 19 or not string.match(old, "^%d+$") or
+ old == "0000000000000000000" or old > "9223372036854775807") then
+ return redis.error_reply("invalid revision")
+end
 if not old or old < ARGV[1] then
  redis.call("SET", KEYS[1], ARGV[1])
  if ARGV[2] and ARGV[2] ~= "" then
@@ -295,7 +298,7 @@ func (c *Coordinator) PublishRevision(ctx context.Context, channel coord.Revisio
 
 func parseRevision(v string) (int64, error) {
 	n, err := strconv.ParseInt(v, 10, 64)
-	if err != nil || n <= 0 || len(v) != 19 {
+	if err != nil || n <= 0 || len(v) != 19 || v[0] == '+' {
 		return 0, errors.New("redis: malformed revision")
 	}
 	return n, nil

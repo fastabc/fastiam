@@ -18,7 +18,8 @@ class GRPCCohortTests(unittest.TestCase):
             return run.call_count
 
     def test_source_stage_and_real_pins(self):
-        self.assertEqual(self.pins(self.manifest("v0.3.5", "v0.3.5")), 0)
+        with self.assertRaises(ValueError):
+            self.pins(self.manifest("v0.3.5", "v0.3.5"))
         for version in ("v0.3.7", "v0.4.0"):
             self.assertEqual(self.pins(self.manifest(version, version)), 1)
             self.assertEqual(self.pins(self.manifest(version, version), version), 1)

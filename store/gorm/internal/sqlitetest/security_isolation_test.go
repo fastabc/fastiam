@@ -9,6 +9,7 @@ import (
 	"github.com/fastabc/fastiam/domain/authz"
 	domainid "github.com/fastabc/fastiam/domain/identity"
 	"github.com/fastabc/fastiam/store"
+	gormstore "github.com/fastabc/fastiam/store/gorm"
 )
 
 func TestGORMRejectsEmptyRealmIDIsolationAndSnapshotWrites(t *testing.T) {
@@ -98,5 +99,34 @@ func TestGORMRejectsEmptyRealmIDIsolationAndSnapshotWrites(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("WithSnapshot: %v", err)
+	}
+}
+
+func TestSQLiteFailedRollbackDiscardsPinnedConnection(t *testing.T) {
+	st := openTestSQLite(t, store.TableOptions{}, 1)
+	ctx := t.Context()
+	// TEMP objects identify this physical connection. A real constraint
+	// can cause SQLite itself to roll back before FastIAM does its cleanup.
+	db := st.DB().WithContext(ctx)
+	if err := db.Exec("CREATE TEMP TABLE conn_marker(id INTEGER PRIMARY KEY)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO conn_marker VALUES (1)").Error; err != nil {
+		t.Fatal(err)
+	}
+	var cause error
+	err := st.WithTx(ctx, func(tx store.Store) error {
+		cause = tx.(*gormstore.Store).DB().Exec("INSERT OR ROLLBACK INTO conn_marker VALUES (1)").Error
+		return cause
+	})
+	if cause == nil || !errors.Is(err, cause) {
+		t.Fatalf("lost original transaction error: %v (cause %v)", err, cause)
+	}
+	var remaining int
+	if err := db.Raw("SELECT count(*) FROM sqlite_temp_master WHERE name='conn_marker'").Scan(&remaining).Error; err != nil || remaining != 0 {
+		t.Fatalf("uncertain connection reused: temp tables=%d err=%v", remaining, err)
+	}
+	if err := st.WithTx(ctx, func(store.Store) error { return nil }); err != nil {
+		t.Fatalf("fresh write transaction: %v", err)
 	}
 }

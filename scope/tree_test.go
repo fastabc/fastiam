@@ -104,6 +104,11 @@ func TestStandardAndUnrestrictedSchemas(t *testing.T) {
 	if _, err := unr.CreateNode(ctx, authz.ScopeNode{ID: "any_1", ParentID: authz.RootScopeID, Kind: "custom_thing", Slug: "c1", Name: "C1"}); err != nil {
 		t.Fatalf("unrestricted create failed: %v", err)
 	}
+	for _, kind := range []authz.ScopeKind{"", " padded "} {
+		if _, err := unr.CreateNode(ctx, authz.ScopeNode{ID: "invalid_kind", Kind: kind, Slug: "invalid"}); !errors.Is(err, authz.ErrInvalidScopeKind) {
+			t.Fatalf("unrestricted schema accepted noncanonical kind %q: %v", kind, err)
+		}
+	}
 }
 
 func TestCreateNodeCustomIDAndPath(t *testing.T) {

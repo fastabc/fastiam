@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"slices"
 
 	"github.com/fastabc/fastiam/domain"
 	"github.com/fastabc/fastiam/domain/authz"
@@ -43,7 +42,7 @@ type EffectiveAttributionReport struct {
 }
 
 // EffectiveAttributionOnSnapshot evaluates all perms for req on a single committed snapshot,
-// returning allowed permission codes plus binding/role attribution and boundary-clipping info.
+// returning allowed permission codes plus binding and resource-grant attribution and boundary-clipping info.
 func (e *Engine) EffectiveAttributionOnSnapshot(
 	ctx context.Context,
 	tx storage.Store,
@@ -89,7 +88,7 @@ func (e *Engine) EffectiveAttributionOnSnapshot(
 	if !realmObj.System && snap.realmBoundaryErr[realmObj.ID] != nil {
 		return report, nil
 	}
-	if req.Principal.CredentialKind == "oauth_client_credentials" &&
+	if req.Principal.CredentialKind == domainid.AuthenticatedClientCredentials &&
 		(req.Principal.Ceiling == nil || !req.Principal.Ceiling.ExactScope) {
 		return report, nil
 	}
@@ -120,24 +119,8 @@ func (e *Engine) EffectiveAttributionOnSnapshot(
 		node := ancestors[i]
 		for _, idx := range candidates {
 			b := &snap.allBindings[idx]
-			if b.ScopeID != node.ID || (node.ID != targetNode.ID && !b.Inheritable) {
-				continue
-			}
-			if !isTimeActive(now, b.StartsAt, b.ExpiresAt) {
-				continue
-			}
-			role, exists := snap.rolesByID[b.RoleID]
-			if !exists || role.raw.SystemRealmOnly != realmObj.System {
-				continue
-			}
-			if role.raw.RealmID != "" && role.raw.RealmID != realmObj.ID {
-				continue
-			}
-			roleScope, rsOK := snap.scopesByID[role.raw.ScopeID]
-			if !rsOK || !scope.IsWithinSubtree(node.Path, roleScope.Path) {
-				continue
-			}
-			if len(role.raw.AllowedScopeKinds) > 0 && !slices.Contains(role.raw.AllowedScopeKinds, node.Kind) {
+			role, ok := snap.activeBindingRole(b, &node, targetNode.ID, realmObj, now, nil)
+			if !ok {
 				continue
 			}
 			active = append(active, activeBinding{
@@ -150,9 +133,19 @@ func (e *Engine) EffectiveAttributionOnSnapshot(
 		}
 	}
 
+	// Scope-only attribution has no resource grants. For a concrete resource,
+	// load its grants once for all permissions, from the very same snapshot.
+	var grants []authz.ResourceGrant
+	if resource := req.Target.Resource; resource != nil {
+		grants, err = tx.ListGrantsForResource(ctx, realmObj.ID, targetNode.ID, resource.Type, resource.ID)
+		if err != nil {
+			return EffectiveAttributionReport{}, err
+		}
+	}
+
 	for _, p := range perms {
 		if err := ctx.Err(); err != nil {
-			return report, err
+			return EffectiveAttributionReport{}, err
 		}
 		code := p.Code
 		if !realmObj.System && domain.IsPlatformReservedWith(code, snap.reservedResourcePrefixes) {
@@ -200,6 +193,24 @@ func (e *Engine) EffectiveAttributionOnSnapshot(
 			if res.effect == authz.EffectDeny {
 				denySources = append(denySources, src)
 			} else if res.effect == authz.EffectAllow {
+				allowSources = append(allowSources, src)
+			}
+		}
+
+		for i := range grants {
+			g := &grants[i]
+			effect, _ := resourceGrantEffect(g, acc.ID, groupSet, code, now, req.Target.ConstraintTarget, e.lookupConstraint)
+			if effect != authz.EffectAllow && effect != authz.EffectDeny {
+				continue
+			}
+			src := EffectiveSource{Kind: "grant", ID: g.ID, SubjectType: g.SubjectType, SubjectID: g.SubjectID, ScopeID: targetNode.ID, ScopeName: targetNode.Name}
+			if g.SubjectType == authz.SubjectTypeGroup {
+				src.InheritedSubject = true
+				src.ViaGroupID = g.SubjectID
+			}
+			if effect == authz.EffectDeny {
+				denySources = append(denySources, src)
+			} else {
 				allowSources = append(allowSources, src)
 			}
 		}

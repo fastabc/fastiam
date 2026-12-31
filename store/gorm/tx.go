@@ -88,8 +88,7 @@ func (t *sqliteImmediateTx) Commit() error {
 }
 
 func (t *sqliteImmediateTx) Rollback() error {
-	_, err := t.conn.ExecContext(context.WithoutCancel(t.ctx), "ROLLBACK")
-	return err
+	return rollbackSQLite(t.ctx, t.conn)
 }
 
 func (s *Store) withSQLiteImmediateTx(ctx context.Context, fn func(store.Store) error) (err error) {
@@ -112,7 +111,9 @@ func (s *Store) withSQLiteImmediateTx(ctx context.Context, fn func(store.Store) 
 	committed := false
 	defer func() {
 		if !committed {
-			_ = txPool.Rollback()
+			if cleanupErr := txPool.Rollback(); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
 		}
 	}()
 	txDB := s.db.Session(&gorm.Session{NewDB: true, Initialized: true, Context: ctx})

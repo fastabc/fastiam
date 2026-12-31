@@ -287,6 +287,9 @@ func (c *request) listIdPs() (any, error) {
 	return slicePage(c, out), nil
 }
 
+// idpProbe contains a privately captured configuration and is never returned on the wire.
+type idpProbe struct{ provider id.IdentityProvider }
+
 func (c *request) testIdP() (any, error) {
 	idp, err := c.tx.GetIdentityProvider(c.ctx, c.realm.ID, strings.ToLower(strings.TrimSpace(c.id)))
 	if errors.Is(err, domain.ErrNotFound) {
@@ -295,7 +298,7 @@ func (c *request) testIdP() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.rt.Identity.IdPs().TestProvider(c.ctx, idp, c.rt.Identity.OAuthClient()), nil
+	return idpProbe{provider: idp}, nil
 }
 
 type providerConfig struct {

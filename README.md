@@ -10,7 +10,7 @@ English | [中文](README.zh.md)
 
 FastIAM gives your application identity, authentication, realm isolation,
 RBAC + ABAC authorization and policy decisions without requiring a separate
-IAM server. It uses Go 1.25.0+; the core depends only on the standard library
+IAM server. It uses Go 1.26.0+; the core depends only on the standard library
 and [FastKit](https://github.com/fastabc/fastkit). Database drivers, Redis,
 Argon2id and gRPC are optional modules.
 
@@ -48,26 +48,17 @@ vocabulary. The host owns business objects and resource relationships.
 
 ## Getting started
 
-FastIAM v0.3.7 uses FastKit v0.3.7. Root and GORM require Go 1.25.0. The
-wire, Redis, Argon2, gRPC server, PDP client and Geo modules require Go 1.26.0.
+FastIAM v0.4.0 uses FastKit v0.4.0. All eight SDK modules require Go 1.26.0.
 
 ```sh
-go get github.com/fastabc/fastiam@v0.3.7
+go get github.com/fastabc/fastiam@v0.4.0
 ```
 
 Optional modules use the same version independently, for example
-`go get github.com/fastabc/fastiam/store/gorm@v0.3.7` or
-`go get github.com/fastabc/fastiam/authkit/geo@v0.3.7`. Tags are published in
+`go get github.com/fastabc/fastiam/store/gorm@v0.4.0` or
+`go get github.com/fastabc/fastiam/authkit/geo@v0.4.0`. Tags are published in
 dependency order; check the [published tags](https://github.com/fastabc/fastiam/tags)
 for each module before installing it.
-
-**Upgrading from v0.3.5:** `v0.3.7` establishes a clean API baseline (no
-`Deprecated` shims). Replace `domain.Page`/`domain.NewPage` with
-`fastkit/pagex`, `domain.NormalizeIP` with `fastkit/netx.ParseRemoteAddr`,
-`middleware.NormalizeAuthority` with `fastkit/netx.ParseAuthority`, and
-`middleware.CSRF` with `middleware.NewCSRF`. See the
-[v0.3.7 changelog](CHANGELOG.md#v037) for the complete removal list and
-`authkit/geo` / `bbolt` additions.
 
 ### Embed a single realm
 
@@ -247,7 +238,7 @@ are unavailable).
   Set `store.TableOptions` for table prefix or PostgreSQL schema isolation.
   Use SQL persistence and optional Redis coordination for multi-instance hosts.
   If migrations are managed separately, start with `Options.AutoMigrate: false`
-  and require `st.VerifySchema(ctx)` before serving. FastIAM v0.3.7 uses a new,
+  and require `st.VerifySchema(ctx)` before serving. FastIAM v0.4.0 uses a new,
   consolidated SQL Schema v1 (`gormstore.CurrentSchemaVersion == 1`).
   Verification is read-only: require `meta:schema_version=1` in the namespace's
   `sys_kv` table, all 18 core tables, and no legacy migration table. It does
@@ -277,7 +268,6 @@ includes credential kind and optional human-session MFA status.
 ```sh
 make test-native check GO=/path/to/go1.27.5
 # Offline read-only release gate via fastrelease v0.1.5 (requires fastrelease; no tags or publication)
-make release-check GO=/path/to/go1.25.0
 make release-check GO=/path/to/go1.26.0
 ```
 

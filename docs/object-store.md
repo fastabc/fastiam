@@ -7,7 +7,7 @@ etcd, encryption and its keys belong to the host. `ObjectStoreBackend` uses
 `objstore.Range{KeysOnly: true}` when validating unchanged cached state, avoiding
 payload copies and decryption on cache hits. The internal conformance module
 `store/kv/internal/bbolttest` verifies `storetest.Run`, `coordtest.Run`,
-`KeysOnly`, and `WatchFrom` against `fastkit/objstore/bbolt v0.3.7`.
+`KeysOnly`, and `WatchFrom` against `fastkit/objstore/bbolt v0.4.0`.
 
 ```go
 // objects is an already-open objstore.Store, owned by the host.
@@ -54,7 +54,12 @@ defer iamStore.Close()
   and login appends retry bounded, definite CAS conflicts only (not duplicates,
   fence loss or uncertain I/O). Direct out-of-band changes to IAM-owned keys
   are not supported.
-  Upgrade all writers together: stop older SDK writers before enabling v0.3.5+
+  Hosts composing IAM changes with other domain changes in one atomic
+  transaction may use `kv.ObjectChanges`; pass the validated `iamStore.Prefix()`
+  (the prefix comparison is literal), preserve the expected revisions and
+  count the entire combined host write set against the backend limit. This
+  helper does not submit or fence the transaction.
+  Upgrade all writers together: stop older SDK writers before enabling current
   writers against an existing namespace. Older writers do not participate in
   the generation protocol. Back up the namespace first and validate the
   authoritative records before resuming; do not mix old and new writers.

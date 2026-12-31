@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/mail"
@@ -62,7 +63,6 @@ func (o *createInvitationOption) UnmarshalJSON(data []byte) error {
 
 type createAccountResponse struct {
 	accountView
-	Account    *accountView   `json:"account,omitempty"`
 	Invitation *id.Invitation `json:"invitation,omitempty"`
 	InviteURL  string         `json:"invite_url,omitempty"`
 }
@@ -74,17 +74,19 @@ func (c *request) accountView(a id.Account) (accountView, error) {
 		State: v.AdminState, Status: v.EffectiveStatus, LockedUntil: a.LockedUntil,
 		Attributes: a.Attributes, CreatedAt: a.CreatedAt, LastLoginAt: a.LastLoginAt,
 	}
-	creds, err := c.tx.ListCredentials(c.ctx, c.realm.ID, a.ID, id.CredentialTypeTOTP)
+	var err error
+	out.MFA, err = accountMFAEnabled(c.ctx, c.tx, c.realm.ID, a.ID)
+	return out, err
+}
+
+func accountMFAEnabled(ctx context.Context, tx store.Store, realmID, accountID string) (bool, error) {
+	creds, err := tx.ListCredentials(ctx, realmID, accountID, id.CredentialTypeTOTP)
 	if err != nil {
-		return out, err
+		return false, err
 	}
-	for _, cred := range creds {
-		if cred.RevokedAt == nil && cred.SecretHash != "" {
-			out.MFA = true
-			break
-		}
-	}
-	return out, nil
+	return slices.ContainsFunc(creds, func(cred id.Credential) bool {
+		return cred.RevokedAt == nil && cred.SecretHash != ""
+	}), nil
 }
 
 var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,62}$`)
@@ -250,7 +252,6 @@ func (c *request) createAccount() (any, error) {
 	}
 	return createAccountResponse{
 		accountView: view,
-		Account:     &view,
 		Invitation:  invPtr,
 		InviteURL:   inviteURL,
 	}, nil

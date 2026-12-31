@@ -253,3 +253,23 @@ func TestCoordinatorRejectsInvalidDurableRecordsAndOverflow(t *testing.T) {
 		t.Error("malformed revision record silently overwritten")
 	}
 }
+
+func TestPublishRevisionDoesNotRewriteAnEqualOrOlderReceipt(t *testing.T) {
+	ctx := t.Context()
+	st := memory.New()
+	defer st.Close()
+	c, err := New(st, Config{Scope: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, rev := range []int64{4, 4, 1} {
+		if err := c.PublishRevision(ctx, coord.PolicyRevision, rev); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := st.Get(ctx, c.revisionKey(coord.PolicyRevision))
+		if err != nil || obj.Revision != 1 {
+			t.Fatalf("publish %d: got storage revision %d, error %v", rev, obj.Revision, err)
+		}
+	}
+}

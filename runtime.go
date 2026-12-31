@@ -48,7 +48,13 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 	}
 	schema := cfg.ScopeSchema
 	if schema.Name == "" && len(schema.AllowedChildren) == 0 {
+		// An unnamed schema still uses the enterprise kind hierarchy. Preserve
+		// a host-supplied depth bound instead of silently replacing it.
+		maxDepth := schema.MaxDepth
 		schema = authz.EnterpriseScopeSchema()
+		if maxDepth > 0 {
+			schema.MaxDepth = maxDepth
+		}
 	}
 	scopes := scope.NewService(st, schema)
 	if cfg.AnchorGuard != nil {
@@ -146,7 +152,7 @@ func NewMultiRealm(st store.Store, cfg MultiRealmConfig) (*Runtime, error) {
 
 // NewSingleRealm constructs a streamlined single-realm Runtime with optional flat ScopeKinds.
 func NewSingleRealm(st store.Store, cfg SingleRealmConfig) (*Runtime, error) {
-	realmID := strings.TrimSpace(cfg.RealmID)
+	realmID := strings.ToLower(strings.TrimSpace(cfg.RealmID))
 	if realmID == "" {
 		realmID = domainid.SystemRealmID
 	}
@@ -188,12 +194,18 @@ func NewSingleRealm(st store.Store, cfg SingleRealmConfig) (*Runtime, error) {
 		return nil, err
 	}
 	if realmID != domainid.SystemRealmID {
-		if _, _, err := rt.Realms.SeedRealmIfAbsent(context.Background(), domainid.RealmSpec{
+		seeded, _, err := rt.Realms.SeedRealmIfAbsent(context.Background(), domainid.RealmSpec{
 			ID:          realmID,
 			Name:        realmID,
 			RootScopeID: authz.RootScopeID,
 			Boundary:    cfg.Boundary,
-		}); err != nil {
+		})
+		// Seeding intentionally skips retired realms. A runtime bound to one
+		// cannot serve requests and must not report successful startup.
+		if err == nil && seeded.ID == "" {
+			err = store.ErrRealmRetired
+		}
+		if err != nil {
 			rt.stopRevisionSync()
 			return nil, err
 		}

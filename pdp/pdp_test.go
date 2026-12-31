@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -344,7 +345,6 @@ type metricFunc func(op, outcome string)
 func (f metricFunc) ObservePDPCheck(op, outcome string) { f(op, outcome) }
 
 func TestNewHTTPHandlerObserveDeciderTrustedDomainsAndMethod405(t *testing.T) {
-	ctx := t.Context()
 	st := memory.New()
 	eng := policy.NewEngine(st, nil)
 	svc, err := pdp.NewStoreService(st, eng, staticStoreAuthn{})
@@ -363,54 +363,67 @@ func TestNewHTTPHandlerObserveDeciderTrustedDomainsAndMethod405(t *testing.T) {
 		t.Fatal(err)
 	}
 	// POST to /api/v1/pdp/forward with valid trusted mTLS + Bearer must return 405 Method Not Allowed.
-	trustedCert := makePeerCert(t, "spiffe://trusted.local/ns/x/sa/y")
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/pdp/forward", nil)
 	req.Header.Set("Authorization", "Bearer tok")
-	req.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true, PeerCertificates: []*x509.Certificate{trustedCert}, VerifiedChains: [][]*x509.Certificate{{trustedCert}}}
+	req.TLS = makeSPIFFEState(t, "spiffe://trusted.local/ns/x/sa/y", time.Now().Add(time.Hour))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /api/v1/pdp/forward = %d, want 405", rec.Code)
 	}
 	// Foreign SPIFFE trust domain must be rejected with 403.
-	foreignCert := makePeerCert(t, "spiffe://evil.local/ns/x/sa/y")
 	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/pdp/forward", nil)
 	req2.Header.Set("Authorization", "Bearer tok")
 	req2.Header.Set("X-Forwarded-Method", "GET")
 	req2.Header.Set("X-Forwarded-Uri", "/ok")
-	req2.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true, PeerCertificates: []*x509.Certificate{foreignCert}, VerifiedChains: [][]*x509.Certificate{{foreignCert}}}
+	req2.TLS = makeSPIFFEState(t, "spiffe://evil.local/ns/x/sa/y", time.Now().Add(time.Hour))
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusForbidden {
 		t.Fatalf("foreign SPIFFE domain = %d, want 403", rec2.Code)
 	}
-	_ = ctx
+	if len(seenOutcomes) != 0 {
+		t.Errorf("transport rejections reached the decider: %v", seenOutcomes)
+	}
 }
 
-func makePeerCert(t *testing.T, spiffe string) *x509.Certificate {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+func TestHTTPCheckJSONContract(t *testing.T) {
+	svc, err := pdp.New(stubAuthority{decisions: []decision.Decision{decision.Allow}, rev: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := url.Parse(spiffe)
+	h, err := svc.Handler()
 	if err != nil {
 		t.Fatal(err)
 	}
-	tpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: spiffe},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		URIs:         []*url.URL{u},
+	tlsState := makeSPIFFEState(t, "spiffe://example.test/edge", time.Now().Add(time.Hour))
+	const media = "application/json"
+	const q = `{"scope_id":"root","permission":"app:doc.read"}`
+	for _, tc := range []struct {
+		route string
+		types []string
+		body  string
+		want  int
+	}{
+		{"check", []string{media}, q, http.StatusOK},
+		{"check", nil, q, http.StatusUnsupportedMediaType},
+		{"check", []string{media, "text/plain"}, q, http.StatusUnsupportedMediaType},
+		{"batch-check", []string{media, media}, `{"checks":[` + q + `]}`, http.StatusUnsupportedMediaType},
+		{"check", []string{"application/json; charset"}, q, http.StatusUnsupportedMediaType},
+		{"check", []string{media}, `{"scope_id":"root","SCOPE_ID":"root","permission":"app:doc.read"}`, http.StatusBadRequest},
+		{"batch-check", []string{media}, `{"checks":[` + q + `],"CHECKS":[` + q + `]}`, http.StatusBadRequest},
+		{"check", []string{media}, `{"scope_id":"root","permission":"app:doc.read","resource_type":"doc","resource_id":"one","resource_attributes":{"Key":"a","key":"b"}}`, http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/pdp/"+tc.route, strings.NewReader(tc.body))
+		req.TLS = tlsState
+		req.Header.Set("Authorization", "Bearer token")
+		for _, typ := range tc.types {
+			req.Header.Add("Content-Type", typ)
+		}
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req)
+		if res.Code != tc.want {
+			t.Errorf("%s %q %s: status=%d want=%d", tc.route, tc.types, tc.body, res.Code, tc.want)
+		}
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cert
 }

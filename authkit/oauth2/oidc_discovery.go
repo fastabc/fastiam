@@ -88,8 +88,14 @@ func (c *Client) DiscoverOIDC(ctx context.Context, issuerURL string) (OIDCDiscov
 			return OIDCDiscovery{}, fmt.Errorf("oauth2: invalid oidc discovery document: %w", err)
 		}
 		// OpenID Connect Discovery 1.0 §4.3 requires exact issuer string equality.
-		if strings.TrimSpace(doc.Issuer) != rawIss {
+		if doc.Issuer != rawIss {
 			return OIDCDiscovery{}, fmt.Errorf("%w: discovery issuer mismatch", ErrInvalidProviderConfig)
+		}
+		// FastIAM uses the authorization code flow. Discovery alone is not a
+		// successful connection check if that flow cannot authorize, exchange or
+		// verify tokens. UserInfo is optional.
+		if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" {
+			return OIDCDiscovery{}, fmt.Errorf("%w: discovery requires authorization_endpoint, token_endpoint and jwks_uri", ErrInvalidProviderConfig)
 		}
 		for _, ep := range []string{doc.AuthorizationEndpoint, doc.TokenEndpoint, doc.UserInfoEndpoint, doc.JWKSURI} {
 			if ep != "" {

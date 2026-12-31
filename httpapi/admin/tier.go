@@ -211,32 +211,9 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	values := r.Header.Values("X-FastUI-Realm")
-	if len(values) > 1 {
-		writeError(w, iam.ErrForbidden)
-		return
-	}
-	header := strings.TrimSpace(r.Header.Get("X-FastUI-Realm"))
-	query := r.URL.Query()
-	for _, vs := range query {
-		if len(vs) > 1 {
-			writeError(w, domain.ErrInvalid)
-			return
-		}
-	}
-	selector := query.Get("realm_id")
-	target := h.cfg.RealmID
-	if h.cfg.Mode == ModeMultiRealm {
-		if path := r.PathValue("realmId"); path != "" {
-			target = path
-		} else if header != "" {
-			target = header
-		} else if selector != "" {
-			target = selector
-		}
-	}
-	if header != "" && header != target || selector != "" && selector != target {
-		writeError(w, iam.ErrForbidden)
+	target, err := h.resolveDiscoveryRealm(r)
+	if err != nil {
+		writeError(w, err)
 		return
 	}
 

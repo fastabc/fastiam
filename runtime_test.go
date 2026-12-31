@@ -144,3 +144,53 @@ func TestRuntimeInvalidAuthConfigDoesNotSeedStore(t *testing.T) {
 		t.Fatalf("unexpected policy revision %d -> %d, err=%v", before, rev, err)
 	}
 }
+
+func TestRuntimeRealmSeedAndDepthConfiguration(t *testing.T) {
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	hasher := password.PBKDF2Hasher{Iterations: password.MinPBKDF2Iterations}
+	t.Run("single realm uses canonical ID and rejects retired default", func(t *testing.T) {
+		st := memory.New()
+		cfg := fastiam.SingleRealmConfig{SigningSecret: secret, Hasher: hasher, RealmID: "  Sales  ", Boundary: []string{"orders:items.read"}}
+		rt, err := fastiam.NewSingleRealm(st, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		if err := rt.RecordAudit(t.Context(), "report.read", "report", domainid.Principal{}); err != nil {
+			t.Fatal(err)
+		}
+		page, err := st.PageAudits(t.Context(), store.AuditEventFilter{RealmID: "sales", Action: "report.read"})
+		if err != nil || page.Total != 1 {
+			t.Fatalf("audit using canonical bound realm: total=%d err=%v", page.Total, err)
+		}
+		if err := rt.Realms.DeleteRealm(t.Context(), "sales"); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := fastiam.NewSingleRealm(st, cfg)
+		if reopened != nil || !errors.Is(err, store.ErrRealmRetired) {
+			t.Fatalf("startup with retired configured realm: runtime=%v err=%v", reopened != nil, err)
+		}
+	})
+	t.Run("multi realm preserves enterprise defaults and configured depth limit", func(t *testing.T) {
+		rt, err := fastiam.NewMultiRealm(memory.New(), fastiam.MultiRealmConfig{
+			SigningSecret: secret, Hasher: hasher, ScopeSchema: authz.ScopeSchema{MaxDepth: 1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		newNode := func(id, parent, kind string) error {
+			_, err := rt.Scopes.CreateNode(t.Context(), authz.ScopeNode{ID: id, ParentID: parent, Kind: authz.ScopeKind(kind), Slug: id, Name: id})
+			return err
+		}
+		if err := newNode("project", authz.RootScopeID, "project"); !errors.Is(err, authz.ErrInvalidScopeKind) {
+			t.Fatalf("unexpected default kind policy: %v", err)
+		}
+		if err := newNode("org", authz.RootScopeID, "org"); err != nil {
+			t.Fatal(err)
+		}
+		if err := newNode("folder", "org", "folder"); !errors.Is(err, authz.ErrMaxDepthExceeded) {
+			t.Fatalf("configured depth not enforced: %v", err)
+		}
+	})
+}

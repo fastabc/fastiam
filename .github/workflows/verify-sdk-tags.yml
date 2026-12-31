@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Existing SDK version (e.g. v0.3.7)
+        description: Existing SDK version (e.g. v0.4.0)
         required: true
         type: string
       targets:

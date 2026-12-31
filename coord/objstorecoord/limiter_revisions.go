@@ -130,6 +130,8 @@ func decodeRevision(data []byte) (int64, error) {
 	return rec.Revision, nil
 }
 
+var errRevisionUnchanged = errors.New("objstorecoord: revision already current")
+
 func (c *Coordinator) PublishRevision(ctx context.Context, channel coord.RevisionChannel, rev int64) error {
 	if !channel.Valid() || rev <= 0 {
 		return coord.ErrInvalidInput
@@ -137,42 +139,24 @@ func (c *Coordinator) PublishRevision(ctx context.Context, channel coord.Revisio
 	if err := c.check(ctx); err != nil {
 		return err
 	}
-	k := c.revisionKey(channel)
-	for range c.maxRetries {
+	_, err := objstore.UpdateJSON(ctx, c.st, c.revisionKey(channel), c.maxRetries, func(record *revisionRecord, exists bool) error {
 		if err := c.check(ctx); err != nil {
 			return err
 		}
-		var curObjRev int64
-		var curVal int64
-		obj, err := c.st.Get(ctx, k)
-		if err == nil {
-			curObjRev = obj.Revision
-			curVal, err = decodeRevision(obj.Data)
-			if err != nil {
-				return err
-			}
-		} else if !errors.Is(err, objstore.ErrNotFound) {
-			return err
+		if exists && record.Revision <= 0 {
+			return errors.New("objstorecoord: invalid revision record")
 		}
-		if rev <= curVal {
-			return nil
+		if rev <= record.Revision {
+			// Stop the CAS loop without rewriting the row or notifying watchers.
+			return errRevisionUnchanged
 		}
-		raw, err := json.Marshal(revisionRecord{Revision: rev})
-		if err != nil {
-			return err
-		}
-		_, applyErr := c.st.Apply(ctx, []objstore.Change{{
-			Object: objstore.Object{Key: k, Revision: curObjRev, Data: raw},
-		}})
-		if applyErr == nil {
-			return nil
-		}
-		if errors.Is(applyErr, objstore.ErrConflict) && !objstore.IsFenceRejected(applyErr) {
-			continue
-		}
-		return applyErr
+		record.Revision = rev
+		return nil
+	})
+	if errors.Is(err, errRevisionUnchanged) {
+		return nil
 	}
-	return objstore.ErrConflict
+	return err
 }
 
 func (c *Coordinator) SubscribeRevisions(ctx context.Context, channel coord.RevisionChannel) (<-chan int64, error) {

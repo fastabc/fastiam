@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -146,4 +147,40 @@ func TestCloseWaitsForRevisionHub(t *testing.T) {
 	default:
 		t.Fatal("Close returned with an active backend subscription")
 	}
+}
+
+func TestRedisRevisionRepresentation(t *testing.T) {
+	ctx := t.Context()
+	// GET and Lua must agree about whether an existing value is valid.
+	// Otherwise a bad high-water mark can silently suppress all notifications.
+	malformed := []string{"+000000000000000001", "0000000000000000000", "9223372036854775808", "00000000000000000x1"}
+	for _, raw := range malformed {
+		if _, err := parseRevision(raw); err == nil {
+			t.Errorf("accepted malformed revision %q", raw)
+		}
+	}
+	if got, err := parseRevision("9223372036854775807"); got != math.MaxInt64 || err != nil {
+		t.Fatalf("max revision %d, %v", got, err)
+	}
+	t.Run("LiveMonotonicPublication", func(t *testing.T) {
+		addr := os.Getenv("FASTIAM_REDIS_ADDR")
+		if addr == "" {
+			t.Skip("FASTIAM_REDIS_ADDR not set")
+		}
+		c, err := New(ctx, Options{Prefix: "test-revision-format", Redis: goredis.Options{Addr: addr}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		key := c.revKey(coord.PolicyRevision)
+		defer c.db.Del(ctx, key)
+		for _, raw := range malformed {
+			if err := c.db.Set(ctx, key, raw, time.Minute).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.PublishRevision(ctx, coord.PolicyRevision, 2); err == nil {
+				t.Errorf("reported success on malformed stored revision %q", raw)
+			}
+		}
+	})
 }

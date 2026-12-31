@@ -9,7 +9,7 @@
 **面向 Go 应用的嵌入式身份认证与权限管理基座。**
 
 FastIAM 提供身份认证、Realm 隔离、RBAC + ABAC 权限策略和统一授权决策，
-无需强制部署一套独立 IAM 服务。要求 Go 1.25.0+，核心仅依赖标准库及
+无需强制部署一套独立 IAM 服务。要求 Go 1.26.0+，核心仅依赖标准库及
 [FastKit](https://github.com/fastabc/fastkit)；SQL、Redis、Argon2id、gRPC
 通过独立可选模块接入。
 
@@ -47,25 +47,17 @@ FastIAM 是可嵌入的库，而非完整的独立后台应用。业务资源、
 
 ## 快速接入
 
-FastIAM v0.3.7 依赖 FastKit v0.3.7。根 SDK 和 GORM 最低需要 Go 1.25.0；
-协议、Redis、Argon2、gRPC 服务端、PDP 客户端和 Geo 模块最低需要 Go 1.26.0。
+FastIAM v0.4.0 依赖 FastKit v0.4.0，八个 SDK 最低均为 Go 1.26.0。
 
 ```sh
-go get github.com/fastabc/fastiam@v0.3.7
+go get github.com/fastabc/fastiam@v0.4.0
 ```
 
 可选模块独立安装并使用相同版本，例如
-`go get github.com/fastabc/fastiam/store/gorm@v0.3.7` 或
-`go get github.com/fastabc/fastiam/authkit/geo@v0.3.7`。
+`go get github.com/fastabc/fastiam/store/gorm@v0.4.0` 或
+`go get github.com/fastabc/fastiam/authkit/geo@v0.4.0`。
 各 SDK 标签按依赖顺序分阶段发布，请先核对对应模块的
 [公开标签](https://github.com/fastabc/fastiam/tags)。
-
-**从 v0.3.5 升级：** `v0.3.7` 建立全新 API 基线（不保留 `Deprecated` 垫片）。
-请将 `domain.Page`/`domain.NewPage` 替换为 `fastkit/pagex`，
-`domain.NormalizeIP` 替换为 `fastkit/netx.ParseRemoteAddr`，
-`middleware.NormalizeAuthority` 替换为 `fastkit/netx.ParseAuthority`，
-`middleware.CSRF` 替换为 `middleware.NewCSRF`。完整移除清单与
-`authkit/geo` / `bbolt` 支持见 [v0.3.7 更新记录](CHANGELOG.md#v037)。
 
 ### 单 Realm 接入
 
@@ -221,7 +213,7 @@ enforce 在不能取得远端授权决策时默认拒绝。
 - **SQL**：由宿主注入 GORM 数据库驱动，通过 `gormstore.New` 初始化。
   可用 `store.TableOptions` 配置表前缀或 PostgreSQL Schema。
   宿主独立管理迁移时，设置 `Options.AutoMigrate: false`，并在启动服务前
-  调用 `st.VerifySchema(ctx)`。FastIAM v0.3.7 使用归并后的全新 SQL
+  调用 `st.VerifySchema(ctx)`。FastIAM v0.4.0 使用归并后的全新 SQL
   Schema v1（`gormstore.CurrentSchemaVersion == 1`）。校验只读取对应
   命名空间 `sys_kv` 表的 `meta:schema_version=1` 标记，确认全部 18 张核心表存在、
   不存在旧迁移表；不执行 DDL，也不逐项检查物理列和索引。
@@ -250,7 +242,6 @@ SQL 适配器也支持 MariaDB、TiDB 方言，实际部署仍需对应环境验
 ```sh
 make test-native check GO=/path/to/go1.27.5
 # 通过 fastrelease v0.1.5 执行离线只读发版门禁（需安装 fastrelease，不创建标签或发布）
-make release-check GO=/path/to/go1.25.0
 make release-check GO=/path/to/go1.26.0
 ```
 

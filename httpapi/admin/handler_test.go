@@ -112,9 +112,10 @@ func TestAdminOpenAPIRegistry(t *testing.T) {
 				continue
 			}
 			key := strings.ToUpper(method) + " " + strings.TrimPrefix(path, "/api/v1")
-			if key == "GET /capabilities" {
-				if schema.OperationID != "getCapabilities" || schema.Permission != "" || schema.Responses["200"] == nil {
-					t.Errorf("invalid /capabilities schema: %+v", schema)
+			if key == "GET /capabilities" || key == "GET /summary" {
+				want := map[string]string{"GET /capabilities": "getCapabilities", "GET /summary": "getSummary"}[key]
+				if schema.OperationID != want || schema.Permission != "" || schema.Responses["200"] == nil {
+					t.Errorf("invalid discovery schema %s: %+v", key, schema)
 				}
 				continue
 			}

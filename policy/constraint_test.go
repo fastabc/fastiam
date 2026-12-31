@@ -3,6 +3,7 @@ package policy_test
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -66,39 +67,52 @@ func TestResourceConstraintGrantEnforcement(t *testing.T) {
 	eng.RegisterConstraint(nsConstraint{})
 
 	p := domainid.Principal{RealmID: "r1", AccountID: "acc1"}
-	allowedProd, err := eng.Check(ctx, authz.PolicyRequest{
-		Principal: p, Permission: "cfg:item.read", Now: now,
-		Target: authz.EvalTarget{
-			ScopeID:          authz.RootScopeID,
-			Resource:         &authz.ResourceRef{Type: "appconfig", ID: "cfg1"},
-			ConstraintTarget: "prod",
-		},
-	})
-	if err != nil || !allowedProd {
-		t.Fatalf("prod constraint should allow: allowed=%v err=%v", allowedProd, err)
+	// The public effective report must honor the same constraints and DENY
+	// precedence as enforcement, even for a user with an independent role.
+	check := func(resource string, target any, allowed bool, sourceKind, sourceID string) {
+		t.Helper()
+		req := authz.PolicyRequest{Principal: p, Permission: "cfg:item.read", Now: now,
+			Target: authz.EvalTarget{ScopeID: authz.RootScopeID, ConstraintTarget: target},
+		}
+		if resource != "" {
+			req.Target.Resource = &authz.ResourceRef{Type: "appconfig", ID: resource}
+		}
+		err := st.WithSnapshot(ctx, func(tx store.Store) error {
+			decs, _, err := eng.CheckDecisionsOnSnapshot(ctx, tx, []authz.PolicyRequest{req})
+			if err != nil {
+				return err
+			}
+			report, err := eng.EffectiveAttributionOnSnapshot(ctx, tx, req, []authz.Permission{{Code: req.Permission}})
+			if err != nil {
+				return err
+			}
+			if decs[0].Allowed != allowed || slices.Contains(report.Permissions, req.Permission) != allowed {
+				t.Errorf("resource=%q target=%v: allowed=%v effective=%v want=%v", resource, target, decs[0].Allowed, report.Permissions, allowed)
+			}
+			if sourceKind == "" {
+				if len(report.Entries) != 0 {
+					t.Errorf("unexpected attribution: %+v", report.Entries)
+				}
+				return nil
+			}
+			wantEffect := authz.EffectDeny
+			if allowed {
+				wantEffect = authz.EffectAllow
+			}
+			if len(report.Entries) != 1 || report.Entries[0].Effect != wantEffect || len(report.Entries[0].Sources) != 1 {
+				t.Errorf("resource=%q target=%v: wrong attribution %+v", resource, target, report.Entries)
+			} else if src := report.Entries[0].Sources[0]; src.Kind != sourceKind || src.ID != sourceID || src.SubjectID != p.AccountID || src.ScopeID != req.Target.ScopeID {
+				t.Errorf("resource=%q target=%v: wrong source %+v", resource, target, src)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	allowedDev, err := eng.Check(ctx, authz.PolicyRequest{
-		Principal: p, Permission: "cfg:item.read", Now: now,
-		Target: authz.EvalTarget{
-			ScopeID:          authz.RootScopeID,
-			Resource:         &authz.ResourceRef{Type: "appconfig", ID: "cfg1"},
-			ConstraintTarget: "dev",
-		},
-	})
-	if err != nil || allowedDev {
-		t.Fatalf("dev constraint must deny: allowed=%v err=%v", allowedDev, err)
-	}
-	// Missing target must fail closed when grant carries ConstraintJSON.
-	allowedNil, err := eng.Check(ctx, authz.PolicyRequest{
-		Principal: p, Permission: "cfg:item.read", Now: now,
-		Target: authz.EvalTarget{
-			ScopeID:  authz.RootScopeID,
-			Resource: &authz.ResourceRef{Type: "appconfig", ID: "cfg1"},
-		},
-	})
-	if err != nil || allowedNil {
-		t.Fatalf("nil constraint target must fail closed: allowed=%v err=%v", allowedNil, err)
-	}
+	check("cfg1", "prod", true, "grant", "g1")
+	check("cfg1", "dev", false, "", "")
+	check("cfg1", nil, false, "", "")
 
 	// F02: constrained DENY grant must fail closed when ConstraintTarget is absent (including typed nil).
 	if _, err := st.WithPolicyTx(ctx, func(tx store.Store) error {
@@ -126,26 +140,9 @@ func TestResourceConstraintGrantEnforcement(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		name   string
-		target any
-		want   bool
-	}{
-		{"dev allowed", "dev", true},
-		{"prod denied", "prod", false},
-		{"nil fail-closed", nil, false},
-		{"typed nil fail-closed", (*string)(nil), false},
-	} {
-		dec, err := eng.CheckDecision(ctx, authz.PolicyRequest{
-			Principal: p, Permission: "cfg:item.read", Now: now,
-			Target: authz.EvalTarget{
-				ScopeID:          authz.RootScopeID,
-				Resource:         &authz.ResourceRef{Type: "appconfig", ID: "cfg2"},
-				ConstraintTarget: tc.target,
-			},
-		})
-		if err != nil || dec.Allowed != tc.want {
-			t.Fatalf("deny grant %s: dec=%+v err=%v want=%v", tc.name, dec, err, tc.want)
-		}
-	}
+	check("cfg2", "dev", true, "binding", "b_read")
+	check("cfg2", "prod", false, "grant", "g_deny_prod")
+	check("cfg2", nil, false, "grant", "g_deny_prod")
+	check("cfg2", (*string)(nil), false, "grant", "g_deny_prod")
+	check("", nil, true, "binding", "b_read")
 }

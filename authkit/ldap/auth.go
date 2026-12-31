@@ -79,7 +79,10 @@ func Authenticate(ctx context.Context, cfg Config, identifier, password string) 
 		return UserInfo{}, ErrUserNotFound
 	}
 	if err := conn.simpleBind(entry.dn, password); err != nil {
-		return UserInfo{}, ErrInvalidCredentials
+		if errors.Is(err, errBindRejected) {
+			return UserInfo{}, ErrInvalidCredentials
+		}
+		return UserInfo{}, errx.SafeError("ldap: user bind failed", err)
 	}
 
 	groups := collectGroups(entry.attrValues(cfg.GroupAttr), nil)
@@ -164,9 +167,11 @@ func collectGroups(primary, extra []string) []string {
 // --- Minimal RFC 4511 LDAPv3 BER Client (Pure Go Stdlib) ---
 
 type clientConn struct {
-	raw   net.Conn
-	r     *bufio.Reader
-	msgID int
+	raw        net.Conn
+	r          *bufio.Reader
+	msgID      int
+	ctx        context.Context
+	stopCancel func() bool
 }
 
 func buildTLSConfig(cfg Config) *tls.Config {
@@ -210,25 +215,40 @@ func dial(ctx context.Context, cfg Config) (*clientConn, error) {
 		_ = raw.Close()
 		return nil, err
 	}
+	// Cancel established I/O too: DialContext and HandshakeContext alone do not
+	// interrupt the subsequent LDAP reads. Capture the underlying TCP socket,
+	// not c.raw, which may become a TLS connection during StartTLS.
+	socket := raw
+	c := &clientConn{ctx: ctx, raw: raw, r: bufio.NewReader(raw),
+		stopCancel: context.AfterFunc(ctx, func() { _ = socket.Close() })}
 	if cfg.UseTLS {
 		tlsConn := tls.Client(raw, buildTLSConfig(cfg))
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			_ = raw.Close()
-			return nil, errx.SafeError("ldap: TLS handshake failed", err)
+			_ = c.Close()
+			return nil, errx.SafeError("ldap: TLS handshake failed", c.ioError(err))
 		}
-		raw = tlsConn
-	}
-	c := &clientConn{raw: raw, r: bufio.NewReader(raw)}
-	if !cfg.UseTLS && cfg.StartTLS {
+		c.raw = tlsConn
+		c.r.Reset(tlsConn)
+	} else if cfg.StartTLS {
 		if err := c.startTLS(ctx, cfg); err != nil {
-			_ = raw.Close()
-			return nil, err
+			_ = c.Close()
+			return nil, c.ioError(err)
 		}
 	}
 	return c, nil
 }
 
-func (c *clientConn) Close() error { return c.raw.Close() }
+func (c *clientConn) Close() error {
+	c.stopCancel()
+	return c.raw.Close()
+}
+
+func (c *clientConn) ioError(err error) error {
+	if err != nil && c.ctx.Err() != nil {
+		return c.ctx.Err()
+	}
+	return err
+}
 
 func (c *clientConn) nextID() int {
 	c.msgID++
@@ -263,6 +283,8 @@ func (c *clientConn) startTLS(ctx context.Context, cfg Config) error {
 	return nil
 }
 
+var errBindRejected = errors.New("ldap: bind credentials rejected")
+
 func (c *clientConn) simpleBind(dn, password string) error {
 	var buf bytes.Buffer
 	buf.Write(berInteger(3))                   // version = 3
@@ -279,6 +301,9 @@ func (c *clientConn) simpleBind(dn, password string) error {
 		return fmt.Errorf("ldap: unexpected bind response tag 0x%x", opTag)
 	}
 	if code, msg := parseLDAPResult(body); code != 0 {
+		if code == 49 { // LDAP invalidCredentials; transport failures are not bad passwords.
+			return errBindRejected
+		}
 		return errx.SafeError(fmt.Sprintf("ldap: bind failed (code %d)", code), fmt.Errorf("ldap: bind error %d: %s", code, msg))
 	}
 	return nil
@@ -298,12 +323,7 @@ func (e searchEntry) attr(name string) string {
 }
 
 func (e searchEntry) attrValues(name string) []string {
-	for k, vals := range e.attrs {
-		if strings.EqualFold(k, name) {
-			return vals
-		}
-	}
-	return nil
+	return e.attrs[strings.ToLower(name)]
 }
 
 func (c *clientConn) search(baseDN, filterStr string, attrs []string, maxEntries int) ([]searchEntry, error) {
@@ -392,13 +412,13 @@ func (c *clientConn) writeMessage(id int, protocolOp []byte) error {
 	body.Write(berInteger(id))
 	body.Write(protocolOp)
 	_, err := c.raw.Write(berWrap(0x30, body.Bytes()))
-	return err
+	return c.ioError(err)
 }
 
 func (c *clientConn) readMessage() (byte, []byte, error) {
 	tag, payload, err := readBERPacket(c.r)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, c.ioError(err)
 	}
 	if tag != 0x30 {
 		return 0, nil, fmt.Errorf("ldap: expected SEQUENCE (0x30), got 0x%x", tag)

@@ -272,7 +272,6 @@ func (r *RealmRegistry) EnsureSystemRealm(ctx context.Context, basePath string) 
 			AuthPolicy:    domainid.DefaultAuthPolicy(),
 			SessionPolicy: domainid.DefaultSessionPolicy(domainid.SystemRealmID, basePath),
 		}
-		sys.SessionPolicy.CookiePath = NormalizeCookiePath(basePath)
 		if err := tx.CreateRealm(ctx, sys); err != nil && !errors.Is(err, domain.ErrConflict) {
 			return err
 		}
@@ -289,7 +288,3 @@ func (r *RealmRegistry) EnsureSystemRealm(ctx context.Context, basePath string) 
 	r.Invalidate()
 	return result.Clone(), nil
 }
-
-// SeedRealmIfAbsent idempotently creates a business Realm only if it does not already exist.
-// Existing configurations are never overwritten. Retired IDs are skipped and
-// return the zero Realm, false, nil without advancing policy version.

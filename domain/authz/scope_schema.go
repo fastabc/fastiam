@@ -89,6 +89,9 @@ func (s ScopeSchema) EffectiveMaxDepth() int {
 
 // ValidateChild checks whether childKind is allowed directly under parentKind.
 func (s ScopeSchema) ValidateChild(parentKind, childKind string) error {
+	if !ScopeKind(parentKind).Valid() || !ScopeKind(childKind).Valid() {
+		return ErrInvalidScopeKind
+	}
 	if len(s.AllowedChildren) == 0 {
 		return nil
 	}

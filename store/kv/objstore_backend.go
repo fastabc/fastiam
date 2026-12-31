@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 	"sync"
 
@@ -24,6 +22,19 @@ type ObjectStoreConfig struct {
 	Kind  string
 }
 
+func (cfg ObjectStoreConfig) normalized() (ObjectStoreConfig, error) {
+	if cfg.Scope == "" || cfg.Scope != strings.TrimSpace(cfg.Scope) || cfg.Kind != strings.TrimSpace(cfg.Kind) {
+		return ObjectStoreConfig{}, fmt.Errorf("%w: explicit object-store namespace required", domain.ErrInvalid)
+	}
+	if cfg.Kind == "" {
+		cfg.Kind = DefaultObjStoreKind
+	}
+	if err := (objstore.Key{Scope: cfg.Scope, Kind: cfg.Kind, Name: "probe"}).Validate(); err != nil {
+		return ObjectStoreConfig{}, fmt.Errorf("%w: invalid object-store namespace", domain.ErrInvalid)
+	}
+	return cfg, nil
+}
+
 // ObjectStoreBackend borrows an object store. Close stops only this adapter's watches.
 type ObjectStoreBackend struct {
 	st          objstore.Store
@@ -39,14 +50,12 @@ var _ Backend = (*ObjectStoreBackend)(nil)
 // NewObjectStoreBackend borrows st. The host owns its lifecycle and must reuse
 // the same scope, kind and kv.WithPrefix across restarts and replicas.
 func NewObjectStoreBackend(st objstore.Store, cfg ObjectStoreConfig) (*ObjectStoreBackend, error) {
-	if st == nil || cfg.Scope == "" || cfg.Scope != strings.TrimSpace(cfg.Scope) || cfg.Kind != strings.TrimSpace(cfg.Kind) {
-		return nil, fmt.Errorf("%w: object store and explicit namespace required", domain.ErrInvalid)
+	if st == nil {
+		return nil, fmt.Errorf("%w: object store required", domain.ErrInvalid)
 	}
-	if cfg.Kind == "" {
-		cfg.Kind = DefaultObjStoreKind
-	}
-	if err := (objstore.Key{Scope: cfg.Scope, Kind: cfg.Kind, Name: "probe"}).Validate(); err != nil {
-		return nil, fmt.Errorf("%w: invalid object-store namespace", domain.ErrInvalid)
+	cfg, err := cfg.normalized()
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ObjectStoreBackend{st: st, scope: cfg.Scope, kind: cfg.Kind, ctx: ctx, cancel: cancel}, nil
@@ -106,38 +115,11 @@ func (b *ObjectStoreBackend) CommitCAS(ctx context.Context, prefix string, expec
 	if b.ctx.Err() != nil {
 		return domain.ErrConflict
 	}
-	keys := make(map[string]struct{}, len(expected)+len(changes))
-	for k := range expected {
-		if !strings.HasPrefix(k, prefix) {
-			return domain.ErrInvalid
-		}
-		keys[k] = struct{}{}
+	ops, err := ObjectChanges(ObjectStoreConfig{Scope: b.scope, Kind: b.kind}, prefix, expected, changes, objstore.MaxTransactionChanges(b.st))
+	if err != nil || len(ops) == 0 {
+		return err
 	}
-	for k := range changes {
-		if !strings.HasPrefix(k, prefix) {
-			return domain.ErrInvalid
-		}
-		keys[k] = struct{}{}
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	// A backend limit includes read-only checks as well as writes. Never
-	// split an IAM transaction into partially observable batches.
-	if n := objstore.MaxTransactionChanges(b.st); n > 0 && len(keys) > n {
-		return objstore.ErrTransactionTooLarge
-	}
-	ops := make([]objstore.Change, 0, len(keys))
-	for _, k := range slices.Sorted(maps.Keys(keys)) {
-		rev, check := expected[k]
-		data, write := changes[k]
-		op := objstore.Change{Object: objstore.Object{Key: b.key(k), Revision: rev, Data: data}, Unconditional: !check}
-		// Deleting an expected-absent key is only an absence assertion.
-		op.CheckOnly = !write || (data == nil && check && rev == 0)
-		op.Delete = data == nil && !op.CheckOnly
-		ops = append(ops, op)
-	}
-	_, err := b.st.Apply(ctx, ops)
+	_, err = b.st.Apply(ctx, ops)
 	if errors.Is(err, objstore.ErrConflict) && !objstore.IsFenceRejected(err) {
 		return domain.ErrConflict
 	}

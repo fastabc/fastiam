@@ -53,27 +53,26 @@ func New(cfg Config) (*Matcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !cfg.Enabled {
-		return &Matcher{enabled: false}, nil
-	}
-	return &Matcher{enabled: true, set: ruleset.CompileIPSet(prefixes)}, nil
+	return compile(cfg.Enabled, prefixes), nil
 }
 
 // NewFromPrefixes compiles pre-parsed netip.Prefix entries (such as output from
 // fastkit/geo.LoadGeoIPPrefixes) into an immutable IPSet allowlist matcher.
 // Invalid or zoned prefixes are rejected regardless of enabled.
 func NewFromPrefixes(enabled bool, prefixes []netip.Prefix) (*Matcher, error) {
-	clean := make([]netip.Prefix, 0, len(prefixes))
 	for _, p := range prefixes {
 		if !p.IsValid() || p.Addr().Zone() != "" {
 			return nil, fmt.Errorf("ipfilter: invalid prefix %q", p.String())
 		}
-		clean = append(clean, p)
 	}
+	return compile(enabled, prefixes), nil
+}
+
+func compile(enabled bool, prefixes []netip.Prefix) *Matcher {
 	if !enabled {
-		return &Matcher{enabled: false}, nil
+		return &Matcher{}
 	}
-	return &Matcher{enabled: true, set: ruleset.CompileIPSet(clean)}, nil
+	return &Matcher{enabled: true, set: ruleset.CompileIPSet(prefixes)}
 }
 
 // Enabled reports whether allowlist enforcement is turned on.
@@ -87,10 +86,7 @@ func (m *Matcher) Allow(addr netip.Addr) bool {
 	if m == nil || !m.enabled {
 		return true
 	}
-	if !addr.IsValid() || addr.Zone() != "" || m.set == nil {
-		return false
-	}
-	return m.set.Contains(addr.Unmap())
+	return m.ContainsAddr(addr)
 }
 
 // Allowed reports whether remoteIP is permitted by the allowlist policy.
@@ -136,7 +132,7 @@ func (m *Matcher) Contains(remoteIP string) bool {
 
 // ContainsAddr strictly checks whether addr matches at least one configured IP or CIDR.
 func (m *Matcher) ContainsAddr(addr netip.Addr) bool {
-	if m == nil || !m.enabled || !addr.IsValid() || m.set == nil {
+	if m == nil || !m.enabled || !addr.IsValid() || addr.Zone() != "" || m.set == nil {
 		return false
 	}
 	return m.set.Contains(addr.Unmap())

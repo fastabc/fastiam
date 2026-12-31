@@ -9,7 +9,7 @@ GO ?= go
 PYTHON ?= python3
 GOPROXY ?= direct
 GOPRIVATE ?= github.com/fastabc/*
-VERSION ?= v0.3.7
+VERSION ?= v0.4.0
 RELEASE_TARGET ?=
 FASTRELEASE ?= fastrelease
 FASTRELEASE_POLICY_PATH ?= tools/release-policy.json
@@ -17,8 +17,7 @@ FASTRELEASE_POLICY_REF ?=
 FASTRELEASE_VERSION ?= $(VERSION)
 FASTRELEASE_BASE ?=
 FASTRELEASE_API_VERSION ?= $(VERSION)
-# v0.3.7 is the baseline for later releases. Its own cutover must compare
-# the candidate to the previous complete, published cohort (never to itself).
+# Compare the named candidate with the previous complete published cohort.
 FASTRELEASE_BASE_VERSION ?= $(if $(filter v0.3.7,$(FASTRELEASE_API_VERSION)),v0.3.5,v0.3.7)
 FASTRELEASE_API_GO ?= $(GO)
 FASTRELEASE_APIDIFF ?=
@@ -159,9 +158,7 @@ test-root: check-zero-deps check-no-reverse-deps
 test-submodules:
 	$(MODULE_CHECKS) --submodules pinned
 
-# At the reviewed v0.3.7 first stage, two previously published pin combinations
-# are known to be uncompilable. They receive full source tests, not a skip.
-# Every other module remains independently tested at its exact Go floor.
+# Every module remains independently tested at its exact Go floor.
 test-minimum:
 	$(MODULE_CHECKS) --minimum pinned
 

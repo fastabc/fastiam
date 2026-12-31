@@ -15,14 +15,10 @@ else:
     import source_go
 
 ROOT = Path(__file__).resolve().parents[1]
-CUTOVER = "v0.3.7"
-PREVIOUS = "v0.3.5"
-# The only SDKs with confirmed compile-time incompatibility against the
-# previously published cohort: Geo fields/prefix constructor and GORM Page.
-SOURCE_REQUIRED = frozenset({"authkit/geo", "store/gorm"})
-# Exact dependency graph for the two-phase cutover. It must not silently
-# become a per-module exception or a mixed-version stage.
-CUTOVER_DEPS = {
+CANDIDATE = "v0.4.0"
+PREVIOUS = "v0.3.7"
+# Exact dependency graph for the staged SDK release. No mixed cohort.
+SDK_DEPS = {
     ".": set(), "api/gen/authzv1": set(),
     "authkit/geo": {"."}, "coord/redis": {"."}, "hasher/argon2": {"."},
     "pdp/grpcpdp": {".", "api/gen/authzv1"}, "sdk/pdpclient": {"api/gen/authzv1"},
@@ -44,13 +40,15 @@ def load(go, root, env):
 
 
 def stage(version, policy, manifests):
-    if version != CUTOVER:
+    if version != CANDIDATE:
         # This is not a generic permission to omit pinned tests.
         return "normal"
     paths = {policy["module"] + ("/" + d if d != "." else ""): d
              for d, role in policy["roles"].items() if role == "sdk"}
-    if set(paths.values()) != set(CUTOVER_DEPS):
-        raise ValueError("v0.3.7 SDK inventory changed; review the cutover")
+    if set(paths.values()) != set(SDK_DEPS):
+        raise ValueError(f"{version}: SDK inventory changed; review the release plan")
+    if any(manifest["Go"] != "1.26.0" for manifest in manifests.values()):
+        raise ValueError(f"{version}: every module must declare Go 1.26.0")
     cohort_pins = set()
     for path, directory in paths.items():
         manifest = manifests[directory]
@@ -58,14 +56,14 @@ def stage(version, policy, manifests):
             raise ValueError(f"{directory}: unexpected SDK path or replace")
         deps = {paths[r["Path"]]: r["Version"] for r in manifest.get("Require") or []
                 if r["Path"] in paths}
-        if set(deps) != CUTOVER_DEPS[directory]:
+        if set(deps) != SDK_DEPS[directory]:
             raise ValueError(f"{directory}: unexpected intra-SDK dependency graph")
         cohort_pins.update(deps.values())
     if cohort_pins == {PREVIOUS}:
         return "root-wire-first"
-    if cohort_pins == {CUTOVER}:
+    if cohort_pins == {CANDIDATE}:
         return "all-published-pins"
-    raise ValueError(f"v0.3.7 SDKs must use one complete {PREVIOUS} or {CUTOVER} cohort; got {sorted(cohort_pins)}")
+    raise ValueError(f"{version} SDKs must use one complete {PREVIOUS} or {CANDIDATE} cohort; got {sorted(cohort_pins)}")
 
 
 def run(go, version, mode, minimum=False, submodules=False, root=ROOT):
@@ -84,16 +82,14 @@ def run(go, version, mode, minimum=False, submodules=False, root=ROOT):
         if minimum and manifest["Go"] != floor:
             continue
         count += 1
-        source_only = phase == "root-wire-first" and directory in SOURCE_REQUIRED
-        if mode != "source" and not source_only:
+        if mode != "source":
             print(f"=== pinned ({phase}): {directory} ===", flush=True)
             subprocess.run([go, "vet", "-mod=readonly", "./..."], cwd=root / directory, env=env, check=True)
             if mode != "vet":
                 subprocess.run([go, "test", "-mod=readonly", "-race", "-count=1", "./..."],
                                cwd=root / directory, env=env, check=True)
-        if source_only or (directory != "." and mode in {"native", "source"}):
-            label = "source (v0.3.5 pin is not source-compatible; stage one)" if source_only else "source"
-            print(f"=== {label}: {directory} ===", flush=True)
+        if directory != "." and mode in {"native", "source"}:
+            print(f"=== source: {directory} ===", flush=True)
             source_go.run(directory, "vet" if mode == "vet" else "check", [], go, root)
     if not count:
         raise ValueError(f"no modules selected for Go {floor}")

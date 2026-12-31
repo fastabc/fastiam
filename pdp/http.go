@@ -12,6 +12,7 @@ import (
 
 	"github.com/fastabc/fastiam/pdp/decision"
 	"github.com/fastabc/fastkit/httpx"
+	"github.com/fastabc/fastkit/jsonx"
 )
 
 const (
@@ -94,6 +95,7 @@ func NewHTTPHandler(decider decision.Decider, opts ...HTTPOption) (http.Handler,
 	if cfg.invalid {
 		return nil, decision.ErrInvalid
 	}
+	decodeOptions := httpx.WithJSONOptions(jsonx.StrictObject(0))
 	forward := make(map[routeKey]decision.CheckInput, len(cfg.routes))
 	for _, r := range cfg.routes {
 		if !decision.ValidWorkloadURI(r.URI) || r.Method == "" || !strings.HasPrefix(r.Path, "/") || path.Clean(r.Path) != r.Path || !r.Target.Valid() {
@@ -181,7 +183,13 @@ func NewHTTPHandler(decider decision.Decider, opts ...HTTPOption) (http.Handler,
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); typ != "application/json" {
+		// Content-Type is a singleton: do not let header ordering select the decoder.
+		types := r.Header.Values("Content-Type")
+		if len(types) != 1 {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		if typ, _, mediaErr := mime.ParseMediaType(types[0]); mediaErr != nil || typ != "application/json" {
 			w.WriteHeader(http.StatusUnsupportedMediaType)
 			return
 		}
@@ -191,9 +199,9 @@ func NewHTTPHandler(decider decision.Decider, opts ...HTTPOption) (http.Handler,
 		single := r.URL.Path == "/api/v1/pdp/check"
 		if single {
 			batch.Checks = make([]decision.CheckInput, 1)
-			err = httpx.DecodeJSON(w, r, decision.MaxMessageBytes, &batch.Checks[0])
+			err = httpx.DecodeJSON(w, r, decision.MaxMessageBytes, &batch.Checks[0], decodeOptions)
 		} else {
-			err = httpx.DecodeJSON(w, r, decision.MaxMessageBytes, &batch)
+			err = httpx.DecodeJSON(w, r, decision.MaxMessageBytes, &batch, decodeOptions)
 		}
 		if err != nil {
 			if errors.Is(err, httpx.ErrBodyTooLarge) {
