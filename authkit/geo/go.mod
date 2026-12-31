@@ -3,7 +3,7 @@ module github.com/fastabc/fastiam/authkit/geo
 go 1.26.0
 
 require (
-	github.com/fastabc/fastiam v0.3.7
+	github.com/fastabc/fastiam v0.4.0
 	github.com/fastabc/fastkit/geo v0.4.0
 )
 

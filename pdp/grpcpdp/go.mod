@@ -3,8 +3,8 @@ module github.com/fastabc/fastiam/pdp/grpcpdp
 go 1.26.0
 
 require (
-	github.com/fastabc/fastiam v0.3.7
-	github.com/fastabc/fastiam/api/gen/authzv1 v0.3.7
+	github.com/fastabc/fastiam v0.4.0
+	github.com/fastabc/fastiam/api/gen/authzv1 v0.4.0
 	google.golang.org/grpc v1.86.0
 )
 
